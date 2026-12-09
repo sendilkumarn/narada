@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a reproducible problem with Narada.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security vulnerabilities, follow the reporting instructions in the repository's SECURITY.md.
+        Remove credentials, tokens, private URLs, and sensitive request data from your report.
+  - type: input
+    id: version
+    attributes:
+      label: Narada version
+      description: Include the output of `narada --version` and your commit SHA if built from a checkout.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the operating system, CPU architecture, and whether you used Docker.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the commands and any relevant sanitized configuration.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Include a short sanitized error or log excerpt if available.
+    validations:
+      required: true

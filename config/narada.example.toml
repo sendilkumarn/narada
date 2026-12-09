@@ -1,0 +1,9 @@
+[server]
+host = "127.0.0.1"
+port = 4000
+shutdown_timeout_seconds = 30
+max_request_body_bytes = 1048576
+
+[logging]
+level = "info"
+format = "json"

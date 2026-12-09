@@ -1,0 +1,16 @@
+# Include only the workspace inputs used by the build.
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+
+**/target
+**/.env
+**/.env.*
+**/narada.toml
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.log

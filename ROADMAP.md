@@ -1,0 +1,78 @@
+# Narada roadmap
+
+This roadmap is provisional. Specify and review each future milestone
+independently before implementation.
+
+## Milestone 1 — Project foundation
+
+Cargo workspace, HTTP server, typed configuration, structured logging,
+testing, CI, Docker packaging, and project documentation. This is the scope
+of version 0.1.0.
+
+## Milestone 2 — OpenAI native integration
+
+- Shared HTTP transport and connection pooling
+- Native OpenAI Chat Completions passthrough
+- Streaming and cancellation
+- Provider credentials and minimal gateway authentication before exposing inference endpoints
+- Integration tests with mock upstream providers
+
+## Milestone 3 — Anthropic native integration
+
+- Anthropic Messages API with native request handling and streaming
+- Provider-specific error handling
+- Capability modeling
+
+## Milestone 4 — Protocol translation
+
+- Internal protocol representation and OpenAI-to-Anthropic translation
+- Streaming event translation and tool calling
+- Capability validation
+
+## Milestone 5 — Routing and resilience
+
+- Model aliases and provider deployments
+- Priority and weighted routing
+- Retries, fallbacks, and circuit breakers
+
+## Milestone 6 — Authentication and authorization
+
+- Virtual API keys and key rotation
+- Permissions and model access restrictions
+- Organizations, teams, and tenant isolation
+
+## Milestone 7 — Metering
+
+- Token usage accounting and versioned model pricing
+- Cost calculation and usage events
+- Request and attempt identifiers
+
+## Milestone 8 — Policies and budgets
+
+- Rate limiting and concurrency limits
+- Budget reservations and reconciliation
+- Usage quotas
+
+## Milestone 9 — Control plane
+
+- SQLite standalone storage and a management API
+- Persistent provider configuration and API key management
+- Audit logs
+
+## Milestone 10 — Operations and production hardening
+
+- Administration dashboard, OpenTelemetry, and metrics
+- Security hardening and compatibility testing
+- Reproducible benchmarks
+
+## Milestone 11 — Distributed deployment
+
+- PostgreSQL
+- Distributed rate limiting and budget enforcement
+- Horizontal scaling and high availability
+
+## Milestone 12 — Extensibility
+
+- Provider extension mechanisms and plugin architecture
+- Potential WebAssembly integration
+- Advanced routing and ecosystem integrations

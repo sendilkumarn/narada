@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+
+# Local configuration and credentials
+narada.toml
+narada.*.toml
+!config/narada.example.toml
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
