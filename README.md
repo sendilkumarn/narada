@@ -2,6 +2,12 @@
 
 **One gateway. Every model.**
 
+> [!NOTE]
+> **Status: early foundation (Milestone 1).** Narada 0.1.0 runs an HTTP
+> server with health, readiness, and version endpoints but does not yet
+> proxy model requests. OpenAI integration is planned for Milestone 2. See
+> the [roadmap](ROADMAP.md).
+
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
 secure inference, and centralized AI governance. Planned integrations span

@@ -42,7 +42,7 @@ jobs:
   dependencies:
     name: Dependency audit
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +50,42 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Install cargo-deny
-        run: cargo install cargo-deny --version '=0.22.0' --locked
+        # Installs a checksum-verified prebuilt release instead of compiling.
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-deny@0.22.0
       - name: Check dependency advisories, licenses, and sources
         run: cargo deny --locked check
+
+  container:
+    name: Container smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --tag narada:ci .
+      - name: Start container
+        run: docker run --detach --name narada --publish 127.0.0.1:4000:4000 narada:ci
+      - name: Check endpoints
+        run: |
+          for attempt in $(seq 1 30); do
+            curl --fail --silent http://127.0.0.1:4000/ready && break
+            if [ "$attempt" -eq 30 ]; then
+              echo "Narada did not become ready" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:4000/health
+          curl --fail --silent --show-error http://127.0.0.1:4000/version
+      - name: Stop gracefully
+        run: |
+          docker stop --timeout 35 narada
+          exit_code="$(docker inspect --format '{{.State.ExitCode}}' narada)"
+          test "$exit_code" -eq 0 || { echo "Narada exited with $exit_code" >&2; exit 1; }
+      - name: Show container logs
+        if: always()
+        run: docker logs narada || true
