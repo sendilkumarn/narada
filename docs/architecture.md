@@ -4,16 +4,18 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–4)
+## Implemented architecture (Milestones 1–5)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
-enabled provider's adapter and upstream transport, and binds an HTTP listener.
-The Axum router is constructed separately from listener binding and exposes
-liveness, readiness, version metadata, native routes for enabled providers
-(`POST /v1/chat/completions` when OpenAI or Anthropic is enabled,
-`POST /v1/messages` when Anthropic is enabled), and OpenAI-to-Anthropic
-translation on `POST /v1/chat/completions`.
+enabled provider's adapter and upstream transport, builds the model alias table
+and checks that every deployment's provider is enabled, and binds an HTTP
+listener. The Axum router is constructed separately from listener binding and
+exposes liveness, readiness, version metadata, native routes for enabled
+providers (`POST /v1/chat/completions` when OpenAI or Anthropic is enabled,
+`POST /v1/messages` when Anthropic is enabled), OpenAI-to-Anthropic translation
+on `POST /v1/chat/completions`, and model routing with retries, fallbacks, and
+circuit breakers on both inference routes.
 
 Middleware assigns a gateway-generated request ID, bounds the request body,
 and records the method, matched route template, response status, and
@@ -23,15 +25,16 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 4 runs
+until multiple crates have a concrete shared responsibility. Milestone 5 runs
 without a database or remote telemetry. The implemented modules preserve clear
 boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
-  `providers.openai`, `providers.anthropic`, and `translation`
-  (`translation.default_max_tokens`), with independent per-provider enablement.
-  Secrets are loaded only from environment variables and redacted in `Debug`
-  output.
+  `providers.openai`, `providers.anthropic`, `translation`
+  (`translation.default_max_tokens`), `routing` (`max_attempts`,
+  `breaker_failure_threshold`, `breaker_cooldown_seconds`), and `[[models]]`
+  aliases, with independent per-provider enablement. Secrets are loaded only
+  from environment variables and redacted in `Debug` output.
 - `auth`: Static gateway key set and middleware with a per-route set of
   accepted credential headers (`Authorization: Bearer` on OpenAI; `x-api-key`
   or `Authorization: Bearer` on Anthropic), using constant-time comparison
@@ -56,15 +59,31 @@ boundaries:
   used features (`Streaming`, `ToolUse`, `ImageInput`) and validates them
   against both the target provider's declared capabilities and the translator's
   supported features.
+- `routing`: Model alias resolution, attempt planning, circuit breakers, and
+  outcome classification:
+  - `routing::plan`: Alias table, per-route deployment eligibility, priority
+    grouping, weighted random ordering (with injected randomness for
+    deterministic tests), attempt cycling up to `routing.max_attempts`, and
+    exponential backoff on repeated deployments.
+  - `routing::breaker`: In-memory per-deployment (`provider`, `model`) circuit
+    breaker state machine (`Closed`, `Open`, `HalfOpen`) with single-probe
+    permits and Tokio-clock cooldowns.
+  - `routing::outcome`: Classification of transport errors and upstream status
+    codes as retryable or final before response headers are sent.
 - `routes::inference`: Capability-driven route mounting that wires
-  authentication, provider adapters, transports, error dialects, and
-  translation. On `POST /v1/chat/completions`, when Anthropic is enabled, the
-  handler buffers the body up to `server.max_request_body_bytes` and selects
-  translation for `anthropic/<model>` requests while forwarding other requests
-  to OpenAI byte-for-byte (or returning `400 model_not_supported` when OpenAI
-  is disabled). When Anthropic is disabled, chat requests stream to OpenAI
-  unparsed and unbuffered. Each upstream exchange emits one `info` event with
-  `mode` (`native` or `translated`).
+  authentication, provider adapters, transports, error dialects, translation,
+  and routing. When a route needs to inspect `model` (on
+  `POST /v1/chat/completions` when Anthropic is enabled or any alias exists,
+  and on `POST /v1/messages` when any alias has an Anthropic deployment), the
+  handler buffers the body up to `server.max_request_body_bytes` and resolves
+  aliases before `anthropic/` translation and native passthrough. Routed
+  requests execute the attempt loop from `routing::plan`, consulting and
+  updating `routing::breaker` and `routing::outcome`, rewriting the top-level
+  `model` per deployment, and stopping retries once response headers are sent.
+  Unrouted requests keep Milestone 2–4 behavior, streaming unbuffered when no
+  inspection is needed. Each upstream attempt emits one `info` event with
+  `mode` (`native` or `translated`), plus `alias`, `deployment_model`, and
+  `attempt` on routed requests.
 
 ## Planned data and control planes
 
@@ -94,11 +113,13 @@ flowchart LR
     Adapter -->|Usage events| Control
 ```
 
-The diagram depicts the planned system. Only the HTTP foundation, static
-gateway authentication, per-provider upstream transports, provider error
-dialects, capability declarations and validation, native OpenAI Chat
-Completions and Anthropic Messages passthrough, and OpenAI-to-Anthropic
-protocol translation are implemented.
+The diagram depicts the planned system. The HTTP foundation, static gateway
+authentication, per-provider upstream transports, provider error dialects,
+capability declarations and validation, native OpenAI Chat Completions and
+Anthropic Messages passthrough, OpenAI-to-Anthropic protocol translation, and
+model routing with aliases, retries, fallbacks, and in-memory circuit breakers
+are implemented; policy enforcement, usage metering, and the control plane are
+planned.
 
 ### Provider protocols and transport
 

@@ -32,15 +32,26 @@ impl fmt::Debug for Secret {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     pub(crate) logging: LoggingConfig,
-    #[serde(skip)]
     pub(crate) gateway: GatewayConfig,
     pub(crate) providers: ProvidersConfig,
     pub(crate) translation: TranslationConfig,
+    pub(crate) routing: RoutingConfig,
+    models: Vec<ModelConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileConfig {
+    server: ServerConfig,
+    logging: LoggingConfig,
+    providers: ProvidersConfig,
+    translation: TranslationConfig,
+    routing: RoutingConfig,
+    models: Vec<FileModelConfig>,
 }
 
 const DEFAULT_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
@@ -84,6 +95,236 @@ impl TranslationConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RoutingConfig {
+    max_attempts: u32,
+    breaker_failure_threshold: u32,
+    breaker_cooldown_seconds: u64,
+}
+
+impl Default for RoutingConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            breaker_failure_threshold: 5,
+            breaker_cooldown_seconds: 30,
+        }
+    }
+}
+
+impl RoutingConfig {
+    pub(crate) fn max_attempts(&self) -> u32 {
+        self.max_attempts
+    }
+
+    pub(crate) fn breaker_failure_threshold(&self) -> u32 {
+        self.breaker_failure_threshold
+    }
+
+    pub(crate) fn breaker_cooldown(&self) -> Duration {
+        Duration::from_secs(self.breaker_cooldown_seconds)
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.max_attempts,
+            &lookup,
+            "NARADA_ROUTING_MAX_ATTEMPTS",
+            "an integer from 1 to 10",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.breaker_failure_threshold,
+            &lookup,
+            "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+            "an integer from 1 to 100",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.breaker_cooldown_seconds,
+            &lookup,
+            "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+            "an integer from 1 to 3600",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (valid, message) in [
+            (
+                (1..=10).contains(&self.max_attempts),
+                "routing.max_attempts must be between 1 and 10",
+            ),
+            (
+                (1..=100).contains(&self.breaker_failure_threshold),
+                "routing.breaker_failure_threshold must be between 1 and 100",
+            ),
+            (
+                (1..=3600).contains(&self.breaker_cooldown_seconds),
+                "routing.breaker_cooldown_seconds must be between 1 and 3600",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ModelConfig {
+    name: String,
+    deployments: Vec<DeploymentConfig>,
+}
+
+impl ModelConfig {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn deployments(&self) -> &[DeploymentConfig] {
+        &self.deployments
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DeploymentConfig {
+    provider: DeploymentProvider,
+    model: String,
+    priority: u8,
+    weight: u16,
+}
+
+impl DeploymentConfig {
+    pub(crate) fn provider(&self) -> DeploymentProvider {
+        self.provider
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    pub(crate) fn weight(&self) -> u16 {
+        self.weight
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DeploymentProvider {
+    OpenAi,
+    Anthropic,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileModelConfig {
+    name: String,
+    #[serde(default)]
+    deployments: Vec<FileDeploymentConfig>,
+}
+
+impl FileModelConfig {
+    fn validate(
+        self,
+        index: usize,
+        seen: &mut HashSet<String>,
+    ) -> Result<ModelConfig, ConfigError> {
+        if !(1..=128).contains(&self.name.len())
+            || !self.name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
+            })
+        {
+            return Err(ConfigError::InvalidModel {
+                path: format!("models[{index}].name"),
+                expected: "1 to 128 characters from A-Z, a-z, 0-9, '.', '_', ':', or '-'",
+            });
+        }
+        if !seen.insert(self.name.clone()) {
+            return Err(ConfigError::InvalidModel {
+                path: format!("models[{index}].name"),
+                expected: "a unique model alias name",
+            });
+        }
+        if !(1..=16).contains(&self.deployments.len()) {
+            return Err(ConfigError::InvalidModel {
+                path: format!("models[{index}].deployments"),
+                expected: "1 to 16 deployments",
+            });
+        }
+
+        let deployments = self
+            .deployments
+            .into_iter()
+            .enumerate()
+            .map(|(deployment_index, deployment)| deployment.validate(index, deployment_index))
+            .collect::<Result<_, _>>()?;
+        Ok(ModelConfig {
+            name: self.name,
+            deployments,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDeploymentConfig {
+    provider: String,
+    model: String,
+    #[serde(default)]
+    priority: i64,
+    #[serde(default = "default_deployment_weight")]
+    weight: i64,
+}
+
+fn default_deployment_weight() -> i64 {
+    1
+}
+
+impl FileDeploymentConfig {
+    fn validate(
+        self,
+        model_index: usize,
+        deployment_index: usize,
+    ) -> Result<DeploymentConfig, ConfigError> {
+        let invalid = |field, expected| ConfigError::InvalidModel {
+            path: format!("models[{model_index}].deployments[{deployment_index}].{field}"),
+            expected,
+        };
+        let provider =
+            parse_enum(&self.provider).map_err(|_| invalid("provider", "openai or anthropic"))?;
+        if !(1..=256).contains(&self.model.len())
+            || !self.model.as_bytes().iter().all(u8::is_ascii_graphic)
+        {
+            return Err(invalid("model", "1 to 256 visible ASCII characters"));
+        }
+        let priority = u8::try_from(self.priority)
+            .ok()
+            .filter(|value| *value <= 100)
+            .ok_or_else(|| invalid("priority", "an integer from 0 to 100"))?;
+        let weight = u16::try_from(self.weight)
+            .ok()
+            .filter(|value| (1..=1000).contains(value))
+            .ok_or_else(|| invalid("weight", "an integer from 1 to 1000"))?;
+
+        Ok(DeploymentConfig {
+            provider,
+            model: self.model,
+            priority,
+            weight,
+        })
     }
 }
 
@@ -472,9 +713,18 @@ pub(crate) enum ConfigError {
     NonUnicodeEnv(&'static str),
     #[error("invalid configuration: {0}")]
     InvalidSetting(&'static str),
+    #[error("invalid {path}; expected {expected}")]
+    InvalidModel {
+        path: String,
+        expected: &'static str,
+    },
 }
 
 impl Config {
+    pub(crate) fn models(&self) -> &[ModelConfig] {
+        &self.models
+    }
+
     pub(crate) fn openai_enablement(&self) -> ProviderEnablement {
         self.providers.openai.enablement(&self.gateway)
     }
@@ -554,16 +804,18 @@ impl Config {
         config.providers.openai.apply_env_overrides(&lookup)?;
         config.providers.anthropic.apply_env_overrides(&lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
+        config.routing.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
         config.providers.anthropic.validate()?;
         config.translation.validate()?;
+        config.routing.validate()?;
         Ok(config)
     }
 
     fn parse_file(path: &Path, input: &str) -> Result<Self, ConfigError> {
-        toml::from_str(input).map_err(|error| {
+        let file: FileConfig = toml::from_str(input).map_err(|error| {
             // TOML diagnostics can include source lines and invalid values.
             let prefix = error
                 .span()
@@ -581,6 +833,23 @@ impl Config {
                 line,
                 column,
             }
+        })?;
+
+        let mut seen = HashSet::new();
+        let models = file
+            .models
+            .into_iter()
+            .enumerate()
+            .map(|(index, model)| model.validate(index, &mut seen))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            server: file.server,
+            logging: file.logging,
+            providers: file.providers,
+            translation: file.translation,
+            routing: file.routing,
+            models,
+            ..Self::default()
         })
     }
 }
@@ -787,6 +1056,8 @@ mod tests {
             example.translation.default_max_tokens(),
             defaults.translation.default_max_tokens()
         );
+        assert_eq!(routing_values(&example), routing_values(&defaults));
+        assert!(example.models().is_empty());
     }
 
     #[test]
@@ -824,7 +1095,7 @@ mod tests {
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
         ];
-        let provider_names = [
+        let default_names = [
             "NARADA_OPENAI_BASE_URL",
             "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
             "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
@@ -836,16 +1107,19 @@ mod tests {
             "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
             "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
+            "NARADA_ROUTING_MAX_ATTEMPTS",
+            "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+            "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
         ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
-        let mut expected = [secret_names.as_slice(), provider_names.as_slice()].concat();
+        let mut expected = [secret_names.as_slice(), default_names.as_slice()].concat();
         commented_names.sort_unstable();
         expected.sort_unstable();
         assert_eq!(commented_names, expected);
 
         let default_overrides: Vec<_> = commented
             .into_iter()
-            .filter(|(name, _)| provider_names.contains(name))
+            .filter(|(name, _)| default_names.contains(name))
             .collect();
         let defaults_from_env = Config::load_with_env(None, env_from(&default_overrides)).unwrap();
         let config = Config::load_with_env(None, env_from(&pairs)).unwrap();
@@ -871,6 +1145,8 @@ mod tests {
                 defaults.translation.default_max_tokens()
             );
             assert!(example.gateway.api_keys.is_empty());
+            assert_eq!(routing_values(&example), routing_values(&defaults));
+            assert!(example.models().is_empty());
         }
     }
 
@@ -1010,11 +1286,320 @@ mod tests {
         }
 
         let unknown_input = "[translation]\nunknown = 'toml-sentinel-placeholder'";
-        let deserialize_error = toml::from_str::<Config>(unknown_input).unwrap_err();
+        let deserialize_error = toml::from_str::<FileConfig>(unknown_input).unwrap_err();
         assert!(deserialize_error.message().contains("unknown field"));
         let toml_error = Config::parse_file(Path::new("test.toml"), unknown_input).unwrap_err();
         assert!(matches!(toml_error, ConfigError::Toml { .. }));
         assert_omits_value(&toml_error, "toml-sentinel");
+    }
+
+    fn routing_values(config: &Config) -> (u32, u32, Duration) {
+        (
+            config.routing.max_attempts(),
+            config.routing.breaker_failure_threshold(),
+            config.routing.breaker_cooldown(),
+        )
+    }
+
+    #[test]
+    fn routing_defaults_and_file_settings() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(routing_values(&defaults), (3, 5, Duration::from_secs(30)));
+        assert!(defaults.models().is_empty());
+
+        let config = load_file(
+            "routing-settings",
+            "[routing]\nmax_attempts = 4\nbreaker_failure_threshold = 12\nbreaker_cooldown_seconds = 90",
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(routing_values(&config), (4, 12, Duration::from_secs(90)));
+
+        let partial = load_file("routing-partial", "[routing]\nmax_attempts = 7", no_env).unwrap();
+        assert_eq!(routing_values(&partial), (7, 5, Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn routing_accepts_inclusive_bounds_from_toml_and_environment() {
+        for (attempts, threshold, cooldown) in [(1, 1, 1), (10, 100, 3600)] {
+            let input = format!(
+                "[routing]\nmax_attempts = {attempts}\nbreaker_failure_threshold = {threshold}\n\
+                 breaker_cooldown_seconds = {cooldown}"
+            );
+            let from_file = load_file("routing-bounds", &input, no_env).unwrap();
+            let overridden = load_file(
+                "routing-override",
+                "[routing]\nmax_attempts = 0\nbreaker_failure_threshold = 0\nbreaker_cooldown_seconds = 0",
+                env_from(&[
+                    ("NARADA_ROUTING_MAX_ATTEMPTS", &attempts.to_string()),
+                    (
+                        "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+                        &threshold.to_string(),
+                    ),
+                    (
+                        "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+                        &cooldown.to_string(),
+                    ),
+                ]),
+            )
+            .unwrap();
+            for config in [from_file, overridden] {
+                assert_eq!(
+                    routing_values(&config),
+                    (attempts, threshold, Duration::from_secs(cooldown))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routing_rejects_out_of_range_and_malformed_settings_without_values() {
+        for (field, env, max, above_max) in [
+            ("max_attempts", "NARADA_ROUTING_MAX_ATTEMPTS", 10, "11"),
+            (
+                "breaker_failure_threshold",
+                "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+                100,
+                "101",
+            ),
+            (
+                "breaker_cooldown_seconds",
+                "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+                3600,
+                "3601",
+            ),
+        ] {
+            for invalid in ["0", above_max] {
+                let input = format!("[routing]\n{field} = {invalid}");
+                let errors = [
+                    load_file("routing-invalid-bounds", &input, no_env).unwrap_err(),
+                    Config::load_with_env(None, env_from(&[(env, invalid)])).unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "invalid configuration: routing.{field} must be between 1 and {max}"
+                        )
+                    );
+                    if invalid == above_max {
+                        assert_omits_value(&error, invalid);
+                    }
+                }
+            }
+            for malformed in ["-1", "1.5", " 4", "routing-value-placeholder"] {
+                let error = Config::load_with_env(None, env_from(&[(env, malformed)])).unwrap_err();
+                assert!(matches!(error, ConfigError::InvalidEnv { name, .. } if name == env));
+                assert_eq!(
+                    error.to_string(),
+                    format!("invalid value for {env}; expected an integer from 1 to {max}")
+                );
+                assert_omits_value(&error, malformed);
+            }
+        }
+    }
+
+    #[test]
+    fn routing_example_alias_can_be_uncommented_and_loaded() {
+        let input = fs::read_to_string(example_path()).unwrap();
+        let alias_start = input.find("# [[models]]").unwrap();
+        let (settings, alias) = input.split_at(alias_start);
+        let uncommented = alias
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = format!("{settings}{uncommented}\n");
+        let config = load_file("routing-example", &input, no_env).unwrap();
+        let [alias] = config.models() else {
+            panic!("expected one alias");
+        };
+        assert_eq!(alias.name(), "fast");
+        let [first, second] = alias.deployments() else {
+            panic!("expected two deployments");
+        };
+        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.model(), "claude-haiku-5-5");
+        assert_eq!(first.priority(), 0);
+        assert_eq!(first.weight(), 3);
+        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.model(), "gpt-5-mini");
+        assert_eq!(second.priority(), 1);
+        assert_eq!(second.weight(), 1);
+    }
+
+    const MODEL_DEPLOYMENT: &str =
+        "[[models.deployments]]\nprovider = 'openai'\nmodel = 'upstream-placeholder'\n";
+
+    #[test]
+    fn model_aliases_accept_inclusive_bounds_and_deployment_defaults() {
+        let longest_name = format!("Az09._:-{}", "a".repeat(120));
+        let longest_model = "!~/".repeat(85) + "!";
+        let short_alias = format!("[[models]]\nname = 'a'\n{MODEL_DEPLOYMENT}");
+        let long_alias = format!(
+            "[[models]]\nname = '{longest_name}'\n\
+             [[models.deployments]]\nprovider = 'anthropic'\nmodel = '{longest_model}'\n\
+             priority = 100\nweight = 1000\n{}",
+            MODEL_DEPLOYMENT.repeat(14)
+        );
+        let input = format!(
+            "{short_alias}{long_alias}[[models.deployments]]\nprovider = 'openai'\nmodel = 'x'\n"
+        );
+        let config = load_file(
+            "model-bounds",
+            &input,
+            env_from(&[("NARADA_MODELS", "ignored-placeholder")]),
+        )
+        .unwrap();
+        let [first, second] = config.models() else {
+            panic!("expected two aliases");
+        };
+        assert_eq!(first.name(), "a");
+        assert_eq!(first.deployments().len(), 1);
+        assert_eq!(first.deployments()[0].priority(), 0);
+        assert_eq!(first.deployments()[0].weight(), 1);
+        assert_eq!(second.name(), longest_name);
+        assert_eq!(second.deployments().len(), 16);
+        assert_eq!(second.deployments()[0].model(), longest_model);
+        assert_eq!(second.deployments()[0].priority(), 100);
+        assert_eq!(second.deployments()[0].weight(), 1000);
+        assert_eq!(second.deployments()[15].model(), "x");
+    }
+
+    #[test]
+    fn model_alias_name_errors_report_the_later_entry_without_values() {
+        let valid_alias = format!("[[models]]\nname = 'alias-sentinel'\n{MODEL_DEPLOYMENT}");
+        let too_long = format!("alias-sentinel{}", "a".repeat(115));
+        for name in [
+            "",
+            &too_long,
+            "alias-sentinel/slash",
+            "alias-sentinel space",
+            "alias-sentinel+plus",
+            "alias-sentinelé",
+            "alias-sentinel",
+        ] {
+            let input = format!("{valid_alias}[[models]]\nname = '{name}'\n{MODEL_DEPLOYMENT}");
+            let expected = if name == "alias-sentinel" {
+                "a unique model alias name"
+            } else {
+                "1 to 128 characters from A-Z, a-z, 0-9, '.', '_', ':', or '-'"
+            };
+            assert_invalid_model(&input, "models[1].name", expected, "alias-sentinel");
+        }
+    }
+
+    #[test]
+    fn model_alias_deployment_counts_are_validated() {
+        for deployments in [
+            String::new(),
+            "deployments = []\n".to_owned(),
+            MODEL_DEPLOYMENT.repeat(17),
+        ] {
+            let input = format!("[[models]]\nname = 'alias-sentinel'\n{deployments}");
+            assert_invalid_model(
+                &input,
+                "models[0].deployments",
+                "1 to 16 deployments",
+                "alias-sentinel",
+            );
+        }
+    }
+
+    #[test]
+    fn model_deployment_errors_report_the_indexed_field_without_values() {
+        let oversized = format!("model-sentinel{}", "x".repeat(243));
+        for (model, sentinel) in [
+            ("''", "upstream-placeholder"),
+            (&format!("'{oversized}'"), "model-sentinel"),
+            ("'model-sentinel space'", "model-sentinel"),
+            ("'model-sentinelé'", "model-sentinel"),
+            (r#""model-sentinel\t""#, "model-sentinel"),
+            (r#""model-sentinel\u007f""#, "model-sentinel"),
+        ] {
+            let input = format!(
+                "[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}\
+                 [[models.deployments]]\nprovider = 'openai'\nmodel = {model}"
+            );
+            assert_invalid_model(
+                &input,
+                "models[0].deployments[1].model",
+                "1 to 256 visible ASCII characters",
+                sentinel,
+            );
+        }
+        let input = format!(
+            "[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}\
+             [[models.deployments]]\nprovider = 'provider-sentinel'\nmodel = 'x'"
+        );
+        assert_invalid_model(
+            &input,
+            "models[0].deployments[1].provider",
+            "openai or anthropic",
+            "provider-sentinel",
+        );
+        for (field, value, expected) in [
+            ("priority", -1, "an integer from 0 to 100"),
+            ("priority", 101, "an integer from 0 to 100"),
+            ("priority", i64::MAX, "an integer from 0 to 100"),
+            ("weight", -1, "an integer from 1 to 1000"),
+            ("weight", 0, "an integer from 1 to 1000"),
+            ("weight", 1001, "an integer from 1 to 1000"),
+            ("weight", i64::MAX, "an integer from 1 to 1000"),
+        ] {
+            let input = format!(
+                "[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}{MODEL_DEPLOYMENT}\n{field} = {value}"
+            );
+            let sentinel = if value == 0 {
+                "upstream-placeholder".to_owned()
+            } else {
+                value.to_string()
+            };
+            assert_invalid_model(
+                &input,
+                &format!("models[0].deployments[1].{field}"),
+                expected,
+                &sentinel,
+            );
+        }
+    }
+
+    fn assert_invalid_model(input: &str, path: &str, expected: &str, sentinel: &str) {
+        let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidModel { path: reported, .. } if reported == path)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("invalid {path}; expected {expected}")
+        );
+        assert_omits_value(&error, sentinel);
+    }
+
+    #[test]
+    fn routing_toml_rejects_unknown_fields_and_model_type_errors_without_values() {
+        for input in [
+            "[routing]\nextra = 'toml-sentinel'".to_owned(),
+            format!("[[models]]\nname = 'alias'\nextra = 'toml-sentinel'\n{MODEL_DEPLOYMENT}"),
+            format!("[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}extra = 'toml-sentinel'"),
+        ] {
+            let deserialize_error = toml::from_str::<FileConfig>(&input).unwrap_err();
+            assert!(deserialize_error.message().contains("unknown field"));
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+        }
+        for input in [
+            "[[models]]\nname = 123456789",
+            "[[models]]\nname = 'alias'\n[[models.deployments]]\n\
+             provider = 'openai'\nmodel = 'x'\nweight = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "123456789");
+        }
     }
 
     #[test]
@@ -1475,6 +2060,9 @@ mod tests {
             "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
             "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
+            "NARADA_ROUTING_MAX_ATTEMPTS",
+            "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+            "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
         ] {
             let error = Config::load_with_env(None, |key| {
                 if key == name {
@@ -1502,7 +2090,7 @@ mod tests {
             "[providers]\nunknown = 'toml-sentinel-placeholder'",
             "[providers.openai]\nunknown = 'toml-sentinel-placeholder'",
         ] {
-            let deserialize_error = toml::from_str::<Config>(input).unwrap_err();
+            let deserialize_error = toml::from_str::<FileConfig>(input).unwrap_err();
             assert!(deserialize_error.message().contains("unknown field"));
             let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
             assert!(matches!(error, ConfigError::Toml { .. }));

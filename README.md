@@ -3,11 +3,13 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 4).** Narada provides native OpenAI
-> Chat Completions and Anthropic Messages passthrough, plus OpenAI-to-Anthropic
-> protocol translation over per-provider pooled upstream transports with static
-> gateway API keys. It is not production-ready; routing and usage metering are
-> not implemented yet. See the [roadmap](ROADMAP.md).
+> **Status: early development (Milestone 5).** Narada provides native OpenAI
+> Chat Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic
+> protocol translation, and model routing with aliases, weighted and priority
+> selection, retries, fallbacks, and circuit breakers over per-provider pooled
+> upstream transports with static gateway API keys. It is not production-ready;
+> usage metering and per-key policy are not implemented yet. See the
+> [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -17,10 +19,11 @@ hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
 Narada provides an HTTP server, typed configuration, structured logs, request
 IDs, body limits, health checks, bounded graceful shutdown, static gateway
 authentication, provider-specific error dialects, native OpenAI Chat
-Completions and Anthropic Messages passthrough, and OpenAI-to-Anthropic
-protocol translation. Routing, retries, rate limits, usage metering, and
-per-key policy are planned. Use this build for local development and
-evaluation. See [the security policy](SECURITY.md) for deployment limitations.
+Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
+translation, and model routing with aliases, retries, fallbacks, and circuit
+breakers. Rate limits, usage metering, and per-key policy are planned. Use this
+build for local development and evaluation. See
+[the security policy](SECURITY.md) for deployment limitations.
 
 Narada runs as a single Tokio process with an Axum router. The
 [architecture guide](docs/architecture.md) covers the current process
@@ -76,6 +79,9 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
 | `translation.default_max_tokens` | `NARADA_TRANSLATION_DEFAULT_MAX_TOKENS` | `4096` | Integer 1–1000000 |
+| `routing.max_attempts` | `NARADA_ROUTING_MAX_ATTEMPTS` | `3` | Integer 1–10 |
+| `routing.breaker_failure_threshold` | `NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD` | `5` | Integer 1–100 |
+| `routing.breaker_cooldown_seconds` | `NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS` | `30` | Integer 1–3600 |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -275,6 +281,7 @@ same status code and message as the `narada` envelope. `401` responses include
 | `request_body_too_large` | 413 | `request_too_large` |
 | `upstream_unavailable` | 502 | `api_error` |
 | `upstream_error` | 502 | `api_error` |
+| `no_available_deployment` | 503 | `overloaded_error` |
 | `upstream_timeout` | 504 | `timeout_error` |
 
 ## Translation
@@ -385,6 +392,145 @@ standard Narada envelope.
 | Non-prefixed model when OpenAI is disabled | 400 | `model_not_supported` | `invalid_request_error` | `model` |
 | Anthropic error response (`{"type":"error","error":{"type","message"}}`) | upstream status | the Anthropic error type | the Anthropic error type | `null` |
 | Anthropic non-2xx response that is not that JSON shape | 502 | `upstream_error` | `api_error` | `null` |
+
+## Routing
+
+Operators can define model aliases in TOML (`[[models]]`) that route requests
+to one or more provider deployments with priorities, weights, retries,
+fallbacks, and per-deployment circuit breakers. Aliases are configured in TOML
+only; there is no environment variable form.
+
+```toml
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+priority = 0   # lower is tried first; integer 0–100, default 0
+weight = 3     # relative share within a priority; integer 1–1000, default 1
+
+[[models.deployments]]
+provider = "openai"
+model = "gpt-5-mini"
+priority = 1
+```
+
+Alias validation rules:
+
+- `name`: 1–128 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, and `-`,
+  unique across aliases. `/` is not allowed, so aliases never collide with the
+  `anthropic/` prefix.
+- `deployments`: 1–16 entries per alias. `provider` is `openai` or `anthropic`.
+  `model` is 1–256 visible ASCII characters. `priority` is an integer `0`–`100`
+  (default `0`). `weight` is an integer `1`–`1000` (default `1`). Unknown
+  fields are rejected.
+- Startup requires every deployment's provider to be enabled. Otherwise startup
+  fails with an error naming the alias and the missing setting
+  (`NARADA_OPENAI_API_KEY` or `NARADA_ANTHROPIC_API_KEY`), without values.
+
+### Model resolution and eligibility
+
+On both inference routes, Narada resolves the request's top-level `model` in
+this order:
+
+1. Exact match against a configured alias name → **routed**.
+2. On `/v1/chat/completions`, `anthropic/<model>` → **direct translation**
+   (one attempt, no circuit breaker).
+3. Otherwise → **direct native** passthrough (one attempt, no circuit breaker,
+   original bytes).
+
+Eligible deployments for a routed request depend on the route:
+
+| Route | `openai` deployment | `anthropic` deployment |
+| --- | --- | --- |
+| `/v1/chat/completions` | native passthrough | translation |
+| `/v1/messages` | not eligible | native passthrough |
+
+If an alias has no eligible deployment for the route, Narada responds `400`: on
+`/v1/chat/completions`, code `model_not_supported` with `param: "model"` in the
+translation error shape; on `/v1/messages`, Anthropic `invalid_request_error`
+with the message `"Model is not supported on this route"`.
+
+### Buffering and body rewriting
+
+A route buffers and parses the request body, bounded by
+`server.max_request_body_bytes`, only when it needs to inspect `model`: on
+`/v1/chat/completions` when Anthropic is enabled or any alias exists, and on
+`/v1/messages` when any alias has an Anthropic deployment. Otherwise the route
+streams request bodies unbuffered.
+
+For a routed native attempt, Narada replaces only the top-level `model` field
+with the deployment's `model` and re-serializes the JSON (field order and
+whitespace may change; values do not). Translated attempts decode once and
+re-encode with the deployment model. The response's `model` field is not
+rewritten on native attempts; translated responses report the alias the client
+sent.
+
+### Attempt plan, retries, and fallbacks
+
+For each routed request, Narada builds an ordered plan from the eligible
+deployments:
+
+1. Exclude deployments whose circuit breaker is **open**. A **half-open**
+   deployment stays in the plan; when its turn comes, the attempt is made only
+   if this request wins the single probe permit, and is skipped otherwise.
+2. Group remaining deployments by `priority` ascending. Within each priority
+   group, order deployments by weighted random sampling without replacement
+   using `weight`.
+3. Try deployments in plan order. If the plan is exhausted before
+   `routing.max_attempts` attempts have been made, cycle from the first
+   deployment until `routing.max_attempts` total attempts are reached.
+4. Before repeating a deployment this request has already tried, wait
+   `min(250 ms × 2^(n−1), 2 s)`, where `n` counts repeats of that deployment.
+   A different deployment is tried immediately.
+
+If step 1 leaves no available deployment, Narada responds `503` with gateway
+error `no_available_deployment` (message `"No deployment is currently available"`;
+Anthropic dialect type `overloaded_error`) without contacting any upstream.
+
+An attempt fails retryably only before any response byte has been sent to the
+client, when:
+
+- the transport reports a connect error, a response-header timeout, or a
+  protocol error before headers; or
+- the upstream status is `429`, `500`, `502`, `503`, `504`, or `529`.
+
+Retryable failures drop the upstream response unread and move to the next
+attempt. Any other status (including other `4xx` responses) is final and
+returned to the client. When attempts are exhausted, the last outcome is
+returned. Once response headers have been sent, Narada never retries; a later
+stream failure closes the stream as before.
+
+> [!WARNING]
+> Retries can execute a request more than once at a provider, which can cause
+> duplicate billing or side effects. Requests are retried as sent; clients that
+> need idempotency should send `idempotency-key` (forwarded on native OpenAI
+> attempts).
+
+### Circuit breakers
+
+Narada maintains one in-memory circuit breaker per deployment identity
+(`provider`, `model`), shared across all aliases that reference it and reset on
+restart:
+
+- **Closed**: counts consecutive retryable failures and resets the count on any
+  final outcome. Opens at `routing.breaker_failure_threshold` consecutive
+  failures.
+- **Open**: skipped by plans for `routing.breaker_cooldown_seconds`, then
+  transitions to **half-open**.
+- **Half-open**: allows at most one in-flight probe request. A final outcome
+  closes the breaker; a retryable failure reopens it for another cooldown. If
+  the probe request is cancelled before an outcome, the permit is released
+  without changing state.
+
+### Routing logs
+
+Each upstream attempt emits the existing upstream-exchange `info` event. On
+routed requests, it adds `alias`, `deployment_model`, and `attempt` (1-based).
+Circuit breaker transitions log `warn` (`"Deployment circuit opened"`) and
+`info` (`"Deployment circuit closed"`) with `provider` and `deployment_model`.
+Unmatched client `model` values, request bodies, and API keys are never logged.
 
 ## Docker
 

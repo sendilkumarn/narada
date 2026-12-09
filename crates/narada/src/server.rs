@@ -6,15 +6,19 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::{Router, serve::Listener};
 use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
     auth::GatewayKeys,
-    config::{Config, ProviderEnablement, Secret},
+    config::{Config, DeploymentProvider, ProviderEnablement, Secret},
     providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, Readiness},
+    routing::{
+        breaker::BreakerSettings,
+        plan::{AliasTable, DeploymentSpec},
+    },
     shutdown,
     transport::{Transport, TransportSettings},
 };
@@ -43,6 +47,7 @@ pub(crate) async fn run(config: &Config) -> Result<()> {
 }
 
 fn configure_inference(config: &Config) -> Result<Option<Inference>> {
+    let aliases = configure_aliases(config)?;
     let mut providers = Vec::new();
     for (provider, settings, enablement) in [
         (
@@ -95,8 +100,47 @@ fn configure_inference(config: &Config) -> Result<Option<Inference>> {
         providers.push((adapter, transport));
     }
     let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
-    Ok((!providers.is_empty())
-        .then(|| Inference::new(keys, providers, config.translation.default_max_tokens())))
+    Ok((!providers.is_empty()).then(|| {
+        Inference::new(
+            keys,
+            providers,
+            config.translation.default_max_tokens(),
+            aliases,
+            config.routing.max_attempts(),
+        )
+    }))
+}
+
+fn configure_aliases(config: &Config) -> Result<AliasTable> {
+    let mut aliases = Vec::new();
+    for model in config.models() {
+        let mut deployments = Vec::new();
+        for deployment in model.deployments() {
+            let (provider, enablement) = match deployment.provider() {
+                DeploymentProvider::OpenAi => (Provider::OpenAi, config.openai_enablement()),
+                DeploymentProvider::Anthropic => {
+                    (Provider::Anthropic, config.anthropic_enablement())
+                }
+            };
+            if let ProviderEnablement::Disabled { missing_settings } = enablement {
+                bail!("model alias {:?} requires {missing_settings}", model.name());
+            }
+            deployments.push(DeploymentSpec {
+                provider,
+                model: deployment.model().to_owned(),
+                priority: deployment.priority(),
+                weight: deployment.weight(),
+            });
+        }
+        aliases.push((model.name().to_owned(), deployments));
+    }
+    Ok(AliasTable::new(
+        aliases,
+        BreakerSettings {
+            failure_threshold: config.routing.breaker_failure_threshold(),
+            cooldown: config.routing.breaker_cooldown(),
+        },
+    ))
 }
 
 async fn serve<L: Listener>(

@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod providers;
 mod routes;
+mod routing;
 mod server;
 mod shutdown;
 mod telemetry;

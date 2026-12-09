@@ -40,6 +40,20 @@ pub(crate) async fn response(
     request: &ChatRequest,
     model: String,
 ) -> Response {
+    response_with_model(
+        upstream,
+        request,
+        format!("{ANTHROPIC_MODEL_PREFIX}{model}"),
+    )
+    .await
+}
+
+/// Translate the response with the client-facing model for a routed request.
+pub(crate) async fn response_with_model(
+    upstream: axum::http::Response<Incoming>,
+    request: &ChatRequest,
+    model: String,
+) -> Response {
     let (parts, body) = upstream.into_parts();
     let mut headers = providers::anthropic::response_headers(&parts.headers);
     headers.retain(|name, _| matches!(name.as_str(), "retry-after" | "x-upstream-request-id"));
@@ -48,7 +62,7 @@ pub(crate) async fn response(
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs()),
-        model: format!("{ANTHROPIC_MODEL_PREFIX}{model}"),
+        model,
         include_usage: request.include_usage,
     };
     let mut response = if parts.status.is_success() && request.stream {

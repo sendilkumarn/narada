@@ -1,3 +1,5 @@
+mod routed;
+
 use std::{
     error::Error,
     pin::Pin,
@@ -28,13 +30,13 @@ use crate::{
     error::{ErrorDialect, GatewayError, apply_dialect},
     providers::{
         Adapter,
-        anthropic::Anthropic,
         capabilities::{Operation, Provider},
     },
+    routing::plan::AliasTable,
     translate::{
         self, anthropic,
         error::{TranslationError, TranslationErrorCode},
-        openai::request::{decode, translation_model},
+        openai::request::{alias_model, decode, translation_model},
     },
     transport::{Transport, TransportError},
 };
@@ -43,6 +45,8 @@ pub(crate) struct Inference {
     keys: GatewayKeys,
     providers: Vec<(Adapter, Transport)>,
     default_max_tokens: u32,
+    aliases: AliasTable,
+    max_attempts: u32,
 }
 
 impl Inference {
@@ -50,62 +54,63 @@ impl Inference {
         keys: GatewayKeys,
         providers: Vec<(Adapter, Transport)>,
         default_max_tokens: u32,
+        aliases: AliasTable,
+        max_attempts: u32,
     ) -> Self {
         Self {
             keys,
             providers,
             default_max_tokens,
+            aliases,
+            max_attempts,
         }
     }
 
-    pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
-        let anthropic = self.providers.iter().find_map(|(adapter, transport)| {
-            if let Adapter::Anthropic(anthropic) = adapter {
-                Some((anthropic, transport))
-            } else {
-                None
-            }
-        });
-        if let Some((anthropic, transport)) = anthropic {
-            let openai = self
-                .providers
-                .iter()
-                .find(|(adapter, _)| adapter.provider() == Provider::OpenAi)
-                .cloned();
-            let chat = Router::new()
-                .route(
-                    Operation::ChatCompletions.path(),
-                    post(chat_with_translation).route_layer(middleware::from_fn_with_state(
-                        GatewayAuth::new(self.keys.clone(), CredentialHeaders::Bearer),
-                        require_gateway_key,
-                    )),
-                )
-                .with_state(ChatTranslation {
-                    anthropic: anthropic.clone(),
-                    transport: transport.clone(),
-                    openai,
-                    default_max_tokens: self.default_max_tokens,
-                    max_request_body_bytes,
-                });
-            app = app.merge(with_inference_limits(chat, max_request_body_bytes));
-        }
+    fn provider(&self, provider: Provider) -> Option<&(Adapter, Transport)> {
+        self.providers
+            .iter()
+            .find(|(adapter, _)| adapter.provider() == provider)
+    }
 
-        for (adapter, transport) in &self.providers {
-            let provider = adapter.provider();
-            let (credentials, dialect) = route_policy(provider);
-            if provider == Provider::OpenAi && anthropic.is_some() {
+    pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
+        let inference = Arc::new(self);
+        let anthropic_enabled = inference.provider(Provider::Anthropic).is_some();
+        for operation in [Operation::ChatCompletions, Operation::Messages] {
+            let (credentials, dialect, buffer) = match operation {
+                Operation::ChatCompletions => (
+                    CredentialHeaders::Bearer,
+                    ErrorDialect::Narada,
+                    anthropic_enabled || !inference.aliases.is_empty(),
+                ),
+                Operation::Messages => (
+                    CredentialHeaders::BearerOrApiKey,
+                    ErrorDialect::Anthropic,
+                    inference.aliases.serves(operation),
+                ),
+            };
+            let native = inference.providers.iter().find(|(adapter, _)| {
+                adapter
+                    .provider()
+                    .capabilities()
+                    .supports_operation(operation)
+            });
+            let route = if buffer {
+                post(buffered).with_state(BufferedInference {
+                    inference: Arc::clone(&inference),
+                    operation,
+                    max_request_body_bytes,
+                })
+            } else if let Some(native) = native {
+                post(forward).with_state(native.clone())
+            } else {
                 continue;
-            }
+            };
             let auth = middleware::from_fn_with_state(
-                GatewayAuth::new(self.keys.clone(), credentials),
+                GatewayAuth::new(inference.keys.clone(), credentials),
                 require_gateway_key,
             );
-            let mut router = Router::new();
-            for &operation in provider.capabilities().operations {
-                router = router.route(operation.path(), post(forward).route_layer(auth.clone()));
-            }
             let router = with_inference_limits(
-                router.with_state((adapter.clone(), transport.clone())),
+                Router::new().route(operation.path(), route.route_layer(auth)),
                 max_request_body_bytes,
             );
             let router = match dialect {
@@ -120,13 +125,6 @@ impl Inference {
     }
 }
 
-fn route_policy(provider: Provider) -> (CredentialHeaders, ErrorDialect) {
-    match provider {
-        Provider::OpenAi => (CredentialHeaders::Bearer, ErrorDialect::Narada),
-        Provider::Anthropic => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
-    }
-}
-
 fn with_inference_limits(router: Router, max_request_body_bytes: usize) -> Router {
     let router = router.method_not_allowed_fallback(|| async { GatewayError::MethodNotAllowed });
     super::with_body_limit(router, max_request_body_bytes).layer(middleware::from_fn_with_state(
@@ -136,19 +134,14 @@ fn with_inference_limits(router: Router, max_request_body_bytes: usize) -> Route
 }
 
 #[derive(Clone)]
-pub(super) struct UpstreamResponse;
-
-#[derive(Clone)]
-struct ChatTranslation {
-    anthropic: Anthropic,
-    transport: Transport,
-    openai: Option<(Adapter, Transport)>,
-    default_max_tokens: u32,
+struct BufferedInference {
+    inference: Arc<Inference>,
+    operation: Operation,
     max_request_body_bytes: usize,
 }
 
-async fn chat_with_translation(
-    State(state): State<ChatTranslation>,
+async fn buffered(
+    State(state): State<BufferedInference>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
@@ -164,57 +157,87 @@ async fn chat_with_translation(
             {
                 return GatewayError::RequestBodyTooLarge.into_response();
             }
-            return TranslationError::new(TranslationErrorCode::InvalidRequest, None)
-                .into_response();
+            return match state.operation {
+                Operation::ChatCompletions => {
+                    TranslationError::new(TranslationErrorCode::InvalidRequest, None)
+                        .into_response()
+                }
+                Operation::Messages => GatewayError::UpstreamError.into_response(),
+            };
         }
     };
 
-    let Some(model) = translation_model(&body) else {
-        return match state.openai {
-            Some((adapter, transport)) => forward(
-                State((adapter, transport)),
-                Extension(request_id),
-                Extension(exceeded),
-                Request::from_parts(parts, Body::from(body)),
-            )
-            .await
-            .into_response(),
-            None => TranslationError::new(
-                TranslationErrorCode::ModelNotSupported,
-                Some("model".to_owned()),
-            )
-            .into_response(),
-        };
-    };
-
-    let chat = match decode(
-        &body,
-        state.default_max_tokens,
-        Provider::Anthropic.capabilities(),
-    ) {
-        Ok(chat) => chat,
-        Err(error) => return error.into_response(),
-    };
-    let request = state.anthropic.translated_request(
-        anthropic::request::encode(&chat).into(),
-        parts.headers.get(REQUEST_ID_HEADER),
-    );
-    match send_upstream(
-        &state.transport,
-        request,
-        request_id,
-        Provider::Anthropic,
-        "translated",
-        &exceeded,
-    )
-    .await
+    let inference = &state.inference;
+    if !inference.aliases.is_empty()
+        && let Some(alias) = alias_model(&body)
+        && inference.aliases.contains(&alias)
     {
-        Ok(upstream) => {
-            let mut response = translate::response(upstream, &chat, model).await;
-            response.extensions_mut().insert(UpstreamResponse);
-            response
+        if exceeded.0.load(Ordering::Acquire) {
+            return GatewayError::RequestBodyTooLarge.into_response();
         }
-        Err(error) => error.into_response(),
+        return state
+            .route_alias(alias, parts.headers, body, request_id, &exceeded)
+            .await;
+    }
+
+    if state.operation == Operation::ChatCompletions
+        && let Some((Adapter::Anthropic(anthropic), transport)) =
+            inference.provider(Provider::Anthropic)
+        && let Some(model) = translation_model(&body)
+    {
+        let chat = match decode(
+            &body,
+            inference.default_max_tokens,
+            Provider::Anthropic.capabilities(),
+        ) {
+            Ok(chat) => chat,
+            Err(error) => return error.into_response(),
+        };
+        let request = anthropic.translated_request(
+            anthropic::request::encode(&chat).into(),
+            parts.headers.get(REQUEST_ID_HEADER),
+        );
+        return match send_upstream(
+            transport,
+            request,
+            request_id,
+            Provider::Anthropic,
+            "translated",
+            &exceeded,
+            None,
+        )
+        .await
+        {
+            Ok(upstream) => mark_upstream(translate::response(upstream, &chat, model).await),
+            Err(error) => error.gateway_error().into_response(),
+        };
+    }
+
+    let native = match state.operation {
+        Operation::ChatCompletions => Provider::OpenAi,
+        Operation::Messages => Provider::Anthropic,
+    };
+    match inference.provider(native) {
+        Some(upstream) => forward(
+            State(upstream.clone()),
+            Extension(request_id),
+            Extension(exceeded),
+            Request::from_parts(parts, Body::from(body)),
+        )
+        .await
+        .into_response(),
+        None => model_not_on_route(state.operation),
+    }
+}
+
+fn model_not_on_route(operation: Operation) -> Response {
+    match operation {
+        Operation::ChatCompletions => TranslationError::new(
+            TranslationErrorCode::ModelNotSupported,
+            Some("model".to_owned()),
+        )
+        .into_response(),
+        Operation::Messages => GatewayError::ModelNotOnRoute.into_response(),
     }
 }
 
@@ -231,14 +254,47 @@ async fn forward(
         adapter.provider(),
         "native",
         &exceeded,
+        None,
     )
-    .await?;
+    .await
+    .map_err(ExchangeError::gateway_error)?;
+    Ok(native_response(&adapter, upstream))
+}
+
+fn native_response(adapter: &Adapter, upstream: axum::http::Response<Incoming>) -> Response {
     let (parts, incoming) = upstream.into_parts();
     let mut response = Response::new(Body::new(incoming));
     *response.status_mut() = parts.status;
     *response.headers_mut() = adapter.response_headers(&parts.headers);
-    response.extensions_mut().insert(UpstreamResponse);
-    Ok(response)
+    mark_upstream(response)
+}
+
+fn mark_upstream(mut response: Response) -> Response {
+    response.extensions_mut().insert(super::UpstreamResponse);
+    response
+}
+
+#[derive(Clone, Copy)]
+enum ExchangeError {
+    UploadLimit,
+    Transport(TransportError),
+}
+
+impl ExchangeError {
+    fn gateway_error(self) -> GatewayError {
+        match self {
+            Self::UploadLimit => GatewayError::RequestBodyTooLarge,
+            Self::Transport(TransportError::Connect) => GatewayError::UpstreamUnavailable,
+            Self::Transport(TransportError::Timeout) => GatewayError::UpstreamTimeout,
+            Self::Transport(TransportError::Protocol) => GatewayError::UpstreamError,
+        }
+    }
+}
+
+struct RoutedExchange<'a> {
+    alias: &'a str,
+    deployment_model: &'a str,
+    attempt: u32,
 }
 
 async fn send_upstream(
@@ -248,25 +304,28 @@ async fn send_upstream(
     provider: Provider,
     mode: &'static str,
     exceeded: &UploadLimit,
-) -> Result<axum::http::Response<Incoming>, GatewayError> {
+    routed: Option<RoutedExchange<'_>>,
+) -> Result<axum::http::Response<Incoming>, ExchangeError> {
     let started = Instant::now();
     let result = transport.send(request).await;
     let upstream_duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let result = if exceeded.0.load(Ordering::Acquire) {
-        Err(GatewayError::RequestBodyTooLarge)
+        Err(ExchangeError::UploadLimit)
     } else {
-        result.map_err(|error| match error {
-            TransportError::Connect => GatewayError::UpstreamUnavailable,
-            TransportError::Timeout => GatewayError::UpstreamTimeout,
-            TransportError::Protocol => GatewayError::UpstreamError,
-        })
+        result.map_err(ExchangeError::Transport)
     };
 
+    let alias = routed.as_ref().map(|routed| routed.alias);
+    let deployment_model = routed.as_ref().map(|routed| routed.deployment_model);
+    let attempt = routed.map(|routed| routed.attempt);
     match &result {
         Ok(upstream) => tracing::info!(
             %request_id,
             provider = provider.name(),
             mode,
+            alias,
+            deployment_model,
+            attempt,
             upstream_status = upstream.status().as_u16(),
             upstream_duration_ms,
             "Upstream exchange completed",
@@ -275,7 +334,10 @@ async fn send_upstream(
             %request_id,
             provider = provider.name(),
             mode,
-            error = error.code(),
+            alias,
+            deployment_model,
+            attempt,
+            error = error.gateway_error().code(),
             upstream_duration_ms,
             "Upstream exchange failed",
         ),
@@ -347,6 +409,8 @@ impl HttpBody for TrackedUpload {
 
 #[cfg(test)]
 mod tests {
+    mod routed;
+
     use std::{net::SocketAddr, time::Duration};
 
     use axum::{
@@ -366,8 +430,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        providers::openai::OpenAi,
+        providers::{anthropic::Anthropic, openai::OpenAi},
         routes::{self, Readiness},
+        routing::breaker::BreakerSettings,
         server::test_transport::connection,
         test_logs::{LogBuffer, is_isolated_child},
         transport::TransportSettings,
@@ -385,6 +450,28 @@ mod tests {
         providers: &[(Provider, SocketAddr)],
         limit: usize,
         header_timeout: Duration,
+    ) -> Router {
+        app_with_aliases(
+            providers,
+            limit,
+            header_timeout,
+            AliasTable::new(
+                Vec::new(),
+                BreakerSettings {
+                    failure_threshold: 5,
+                    cooldown: Duration::from_secs(30),
+                },
+            ),
+            3,
+        )
+    }
+
+    fn app_with_aliases(
+        providers: &[(Provider, SocketAddr)],
+        limit: usize,
+        header_timeout: Duration,
+        aliases: AliasTable,
+        max_attempts: u32,
     ) -> Router {
         let providers = providers
             .iter()
@@ -414,6 +501,8 @@ mod tests {
                 GatewayKeys::new([GATEWAY_KEY]),
                 providers,
                 123,
+                aliases,
+                max_attempts,
             )),
         )
     }
@@ -480,6 +569,8 @@ mod tests {
                 StatusCode::BAD_GATEWAY
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -522,6 +613,16 @@ mod tests {
                 "upstream_timeout",
                 "timeout_error",
                 "Upstream response timed out",
+            ),
+            NoAvailableDeployment => (
+                "no_available_deployment",
+                "overloaded_error",
+                "No deployment is currently available",
+            ),
+            ModelNotOnRoute => (
+                "model_not_supported",
+                "invalid_request_error",
+                "Model is not supported on this route",
             ),
         };
         let expected = match provider {

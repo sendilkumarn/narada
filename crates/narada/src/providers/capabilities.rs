@@ -52,7 +52,6 @@ pub(crate) struct Capabilities {
 }
 
 impl Capabilities {
-    #[allow(dead_code)] // Reserved for operation capability checks.
     pub(crate) fn supports_operation(&self, op: Operation) -> bool {
         self.operations.contains(&op)
     }

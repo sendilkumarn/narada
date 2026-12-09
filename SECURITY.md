@@ -48,11 +48,18 @@ Provider-level capability flags are declared statically and enforced on
 translated requests; native passthrough routes do not parse or validate request
 bodies.
 
-When Anthropic is enabled, `POST /v1/chat/completions` buffers the request body
-(bounded by `server.max_request_body_bytes`) and parses it to inspect `model`
-and translate `anthropic/<model>` requests. The translator rejects unknown
-parameters rather than ignoring them. Upstream Anthropic error messages are
-passed through to clients on translated responses, as on native passthrough.
+When a route needs to inspect `model`—`POST /v1/chat/completions` when
+Anthropic is enabled or any model alias is configured, and `POST /v1/messages`
+when any alias has an Anthropic deployment—Narada buffers the request body
+(bounded by `server.max_request_body_bytes`) and parses it. The translator
+rejects unknown parameters rather than ignoring them. Upstream Anthropic error
+messages are passed through to clients on translated responses, as on native
+passthrough.
+
+Routed requests may be replayed to several deployments on retryable failures
+before response headers are sent, which can execute a request more than once at
+a provider. Circuit breaker state is held in memory per process and is not
+shared across replicas or preserved across restarts.
 
 Plain `http://` values for `providers.openai.base_url` and
 `providers.anthropic.base_url` are accepted for local providers and testing,

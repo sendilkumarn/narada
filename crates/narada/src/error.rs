@@ -16,6 +16,8 @@ pub(crate) enum GatewayError {
     UpstreamUnavailable,
     UpstreamTimeout,
     UpstreamError,
+    NoAvailableDeployment,
+    ModelNotOnRoute,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +133,18 @@ impl GatewayError {
                 "api_error",
                 "Upstream protocol error",
             ),
+            Self::NoAvailableDeployment => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_deployment",
+                "overloaded_error",
+                "No deployment is currently available",
+            ),
+            Self::ModelNotOnRoute => (
+                StatusCode::BAD_REQUEST,
+                "model_not_supported",
+                "invalid_request_error",
+                "Model is not supported on this route",
+            ),
         }
     }
 }
@@ -238,6 +252,22 @@ mod tests {
                 "upstream_error",
                 "api_error",
                 "Upstream protocol error",
+                None,
+            ),
+            (
+                GatewayError::NoAvailableDeployment,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_deployment",
+                "overloaded_error",
+                "No deployment is currently available",
+                None,
+            ),
+            (
+                GatewayError::ModelNotOnRoute,
+                StatusCode::BAD_REQUEST,
+                "model_not_supported",
+                "invalid_request_error",
+                "Model is not supported on this route",
                 None,
             ),
         ] {

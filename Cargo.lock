@@ -400,6 +400,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "getrandom 0.4.4",
  "http-body-util",
  "hyper",
  "hyper-rustls",
