@@ -60,7 +60,6 @@ impl Default for TranslationConfig {
 }
 
 impl TranslationConfig {
-    #[allow(dead_code)] // Wired into the chat route in a later commit.
     pub(crate) fn default_max_tokens(&self) -> u32 {
         self.default_max_tokens
     }

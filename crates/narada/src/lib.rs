@@ -9,7 +9,6 @@ mod routes;
 mod server;
 mod shutdown;
 mod telemetry;
-#[allow(dead_code)] // Wired into the chat route in a later commit.
 mod translate;
 mod transport;
 

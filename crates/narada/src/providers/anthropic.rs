@@ -12,7 +12,6 @@ use super::headers::{connection_headers, forward_headers, forward_response_heade
 const API_KEY_HEADER: &str = "x-api-key";
 const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
 const ANTHROPIC_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("request-id");
-#[allow(dead_code)] // Wired into the chat route in a later commit.
 pub(crate) const TRANSLATION_ANTHROPIC_VERSION: &str = "2023-06-01";
 const REQUEST_HEADERS: &[&str] = &[
     "content-type",
@@ -79,7 +78,6 @@ impl Anthropic {
     }
 
     /// Upstream request for a body produced by protocol translation.
-    #[allow(dead_code)] // Wired into the chat route in a later commit.
     pub(crate) fn translated_request(
         &self,
         body: axum::body::Bytes,

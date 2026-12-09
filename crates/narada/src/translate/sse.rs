@@ -43,6 +43,7 @@ impl SseParser {
     }
 
     /// Feed bytes; returns the complete events they finish, in order.
+    #[cfg(test)]
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, SseError> {
         let mut bytes = bytes;
         let mut events = Vec::new();

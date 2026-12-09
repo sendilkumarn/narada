@@ -1,4 +1,5 @@
 use std::{
+    error::Error,
     pin::Pin,
     sync::{
         Arc,
@@ -10,51 +11,102 @@ use std::{
 
 use axum::{
     Extension, Router,
-    body::{Body, Bytes, HttpBody},
+    body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
     http::header,
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
-use hyper::body::{Frame, SizeHint};
+use http_body_util::LengthLimitError;
+use hyper::body::{Frame, Incoming, SizeHint};
 use uuid::Uuid;
 
 use crate::{
+    REQUEST_ID_HEADER,
     auth::{CredentialHeaders, GatewayAuth, GatewayKeys, require_gateway_key},
     error::{ErrorDialect, GatewayError, apply_dialect},
-    providers::{Adapter, capabilities::Provider},
+    providers::{
+        Adapter,
+        anthropic::Anthropic,
+        capabilities::{Operation, Provider},
+    },
+    translate::{
+        self, anthropic,
+        error::{TranslationError, TranslationErrorCode},
+        openai::request::{decode, translation_model},
+    },
     transport::{Transport, TransportError},
 };
 
 pub(crate) struct Inference {
     keys: GatewayKeys,
     providers: Vec<(Adapter, Transport)>,
+    default_max_tokens: u32,
 }
 
 impl Inference {
-    pub(crate) fn new(keys: GatewayKeys, providers: Vec<(Adapter, Transport)>) -> Self {
-        Self { keys, providers }
+    pub(crate) fn new(
+        keys: GatewayKeys,
+        providers: Vec<(Adapter, Transport)>,
+        default_max_tokens: u32,
+    ) -> Self {
+        Self {
+            keys,
+            providers,
+            default_max_tokens,
+        }
     }
 
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
-        for (adapter, transport) in self.providers {
+        let anthropic = self.providers.iter().find_map(|(adapter, transport)| {
+            if let Adapter::Anthropic(anthropic) = adapter {
+                Some((anthropic, transport))
+            } else {
+                None
+            }
+        });
+        if let Some((anthropic, transport)) = anthropic {
+            let openai = self
+                .providers
+                .iter()
+                .find(|(adapter, _)| adapter.provider() == Provider::OpenAi)
+                .cloned();
+            let chat = Router::new()
+                .route(
+                    Operation::ChatCompletions.path(),
+                    post(chat_with_translation).route_layer(middleware::from_fn_with_state(
+                        GatewayAuth::new(self.keys.clone(), CredentialHeaders::Bearer),
+                        require_gateway_key,
+                    )),
+                )
+                .with_state(ChatTranslation {
+                    anthropic: anthropic.clone(),
+                    transport: transport.clone(),
+                    openai,
+                    default_max_tokens: self.default_max_tokens,
+                    max_request_body_bytes,
+                });
+            app = app.merge(with_inference_limits(chat, max_request_body_bytes));
+        }
+
+        for (adapter, transport) in &self.providers {
             let provider = adapter.provider();
             let (credentials, dialect) = route_policy(provider);
+            if provider == Provider::OpenAi && anthropic.is_some() {
+                continue;
+            }
             let auth = middleware::from_fn_with_state(
                 GatewayAuth::new(self.keys.clone(), credentials),
                 require_gateway_key,
             );
-
             let mut router = Router::new();
-            for operation in provider.capabilities().operations {
+            for &operation in provider.capabilities().operations {
                 router = router.route(operation.path(), post(forward).route_layer(auth.clone()));
             }
-            let router = router
-                .method_not_allowed_fallback(|| async { GatewayError::MethodNotAllowed })
-                .with_state((adapter, transport));
-            let router = super::with_body_limit(router, max_request_body_bytes).layer(
-                middleware::from_fn_with_state(max_request_body_bytes, track_upload),
+            let router = with_inference_limits(
+                router.with_state((adapter.clone(), transport.clone())),
+                max_request_body_bytes,
             );
             let router = match dialect {
                 ErrorDialect::Narada => router,
@@ -75,8 +127,96 @@ fn route_policy(provider: Provider) -> (CredentialHeaders, ErrorDialect) {
     }
 }
 
+fn with_inference_limits(router: Router, max_request_body_bytes: usize) -> Router {
+    let router = router.method_not_allowed_fallback(|| async { GatewayError::MethodNotAllowed });
+    super::with_body_limit(router, max_request_body_bytes).layer(middleware::from_fn_with_state(
+        max_request_body_bytes,
+        track_upload,
+    ))
+}
+
 #[derive(Clone)]
-pub(super) struct NativeResponse;
+pub(super) struct UpstreamResponse;
+
+#[derive(Clone)]
+struct ChatTranslation {
+    anthropic: Anthropic,
+    transport: Transport,
+    openai: Option<(Adapter, Transport)>,
+    default_max_tokens: u32,
+    max_request_body_bytes: usize,
+}
+
+async fn chat_with_translation(
+    State(state): State<ChatTranslation>,
+    Extension(request_id): Extension<Uuid>,
+    Extension(exceeded): Extension<UploadLimit>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = match to_bytes(body, state.max_request_body_bytes).await {
+        Ok(body) => body,
+        Err(error) => {
+            if exceeded.0.load(Ordering::Acquire)
+                || error
+                    .source()
+                    .is_some_and(|source| source.is::<LengthLimitError>())
+            {
+                return GatewayError::RequestBodyTooLarge.into_response();
+            }
+            return TranslationError::new(TranslationErrorCode::InvalidRequest, None)
+                .into_response();
+        }
+    };
+
+    let Some(model) = translation_model(&body) else {
+        return match state.openai {
+            Some((adapter, transport)) => forward(
+                State((adapter, transport)),
+                Extension(request_id),
+                Extension(exceeded),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await
+            .into_response(),
+            None => TranslationError::new(
+                TranslationErrorCode::ModelNotSupported,
+                Some("model".to_owned()),
+            )
+            .into_response(),
+        };
+    };
+
+    let chat = match decode(
+        &body,
+        state.default_max_tokens,
+        Provider::Anthropic.capabilities(),
+    ) {
+        Ok(chat) => chat,
+        Err(error) => return error.into_response(),
+    };
+    let request = state.anthropic.translated_request(
+        anthropic::request::encode(&chat).into(),
+        parts.headers.get(REQUEST_ID_HEADER),
+    );
+    match send_upstream(
+        &state.transport,
+        request,
+        request_id,
+        Provider::Anthropic,
+        "translated",
+        &exceeded,
+    )
+    .await
+    {
+        Ok(upstream) => {
+            let mut response = translate::response(upstream, &chat, model).await;
+            response.extensions_mut().insert(UpstreamResponse);
+            response
+        }
+        Err(error) => error.into_response(),
+    }
+}
 
 async fn forward(
     State((adapter, transport)): State<(Adapter, Transport)>,
@@ -84,7 +224,31 @@ async fn forward(
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
 ) -> Result<Response, GatewayError> {
-    let request = adapter.request(request);
+    let upstream = send_upstream(
+        &transport,
+        adapter.request(request),
+        request_id,
+        adapter.provider(),
+        "native",
+        &exceeded,
+    )
+    .await?;
+    let (parts, incoming) = upstream.into_parts();
+    let mut response = Response::new(Body::new(incoming));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = adapter.response_headers(&parts.headers);
+    response.extensions_mut().insert(UpstreamResponse);
+    Ok(response)
+}
+
+async fn send_upstream(
+    transport: &Transport,
+    request: Request,
+    request_id: Uuid,
+    provider: Provider,
+    mode: &'static str,
+    exceeded: &UploadLimit,
+) -> Result<axum::http::Response<Incoming>, GatewayError> {
     let started = Instant::now();
     let result = transport.send(request).await;
     let upstream_duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -98,33 +262,25 @@ async fn forward(
         })
     };
 
-    match result {
-        Ok(upstream) => {
-            tracing::info!(
-                %request_id,
-                provider = adapter.provider().name(),
-                upstream_status = upstream.status().as_u16(),
-                upstream_duration_ms,
-                "Upstream exchange completed",
-            );
-            let (parts, incoming) = upstream.into_parts();
-            let mut response = Response::new(Body::new(incoming));
-            *response.status_mut() = parts.status;
-            *response.headers_mut() = adapter.response_headers(&parts.headers);
-            response.extensions_mut().insert(NativeResponse);
-            Ok(response)
-        }
-        Err(error) => {
-            tracing::info!(
-                %request_id,
-                provider = adapter.provider().name(),
-                error = error.code(),
-                upstream_duration_ms,
-                "Upstream exchange failed",
-            );
-            Err(error)
-        }
+    match &result {
+        Ok(upstream) => tracing::info!(
+            %request_id,
+            provider = provider.name(),
+            mode,
+            upstream_status = upstream.status().as_u16(),
+            upstream_duration_ms,
+            "Upstream exchange completed",
+        ),
+        Err(error) => tracing::info!(
+            %request_id,
+            provider = provider.name(),
+            mode,
+            error = error.code(),
+            upstream_duration_ms,
+            "Upstream exchange failed",
+        ),
     }
+    result
 }
 
 #[derive(Clone, Default)]
@@ -200,7 +356,7 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{Value, json};
     use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::{TcpListener, TcpSocket, TcpStream},
         sync::{Notify, oneshot},
         time::timeout,
@@ -210,8 +366,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        REQUEST_ID_HEADER,
-        providers::{anthropic::Anthropic, capabilities::Operation, openai::OpenAi},
+        providers::openai::OpenAi,
         routes::{self, Readiness},
         server::test_transport::connection,
         test_logs::{LogBuffer, is_isolated_child},
@@ -255,7 +410,11 @@ mod tests {
         routes::router(
             Readiness::default(),
             limit,
-            Some(Inference::new(GatewayKeys::new([GATEWAY_KEY]), providers)),
+            Some(Inference::new(
+                GatewayKeys::new([GATEWAY_KEY]),
+                providers,
+                123,
+            )),
         )
     }
 
@@ -294,7 +453,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn read_head(stream: &mut BufReader<TcpStream>) -> String {
+    async fn read_head(stream: &mut (impl AsyncBufRead + Unpin)) -> String {
         let mut head = String::new();
         loop {
             assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);
@@ -750,22 +909,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_declared_operations_of_enabled_providers_are_mounted() {
+    async fn only_available_operations_are_mounted() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        for (enabled, disabled) in [
-            (Provider::OpenAi, Provider::Anthropic),
-            (Provider::Anthropic, Provider::OpenAi),
-        ] {
-            let gateway = app(enabled, upstream.local_addr().unwrap(), 1024, DEADLINE);
-            for operation in enabled.capabilities().operations {
+        for provider in PROVIDERS {
+            let gateway = app(provider, upstream.local_addr().unwrap(), 1024, DEADLINE);
+            let mut paths = vec![(path(Provider::OpenAi), Provider::OpenAi)];
+            if provider == Provider::Anthropic {
+                paths.push((path(Provider::Anthropic), Provider::Anthropic));
+            }
+            for (path, policy) in paths {
                 let response = gateway
                     .clone()
-                    .oneshot(Request::get(operation.path()).body(Body::empty()).unwrap())
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
                     .await
                     .unwrap();
-                assert_error(response, enabled, GatewayError::MethodNotAllowed).await;
+                assert_error(response, policy, GatewayError::MethodNotAllowed).await;
             }
-            for path in [path(disabled), "/v1/messages/count_tokens", "/v1/models"] {
+            let mut absent = vec!["/v1/messages/count_tokens", "/v1/models"];
+            if provider == Provider::OpenAi {
+                absent.push(path(Provider::Anthropic));
+            }
+            for path in absent {
                 let response = gateway
                     .clone()
                     .oneshot(Request::post(path).body(Body::empty()).unwrap())
@@ -909,6 +1073,599 @@ mod tests {
         }
     }
 
+    const STREAM_START: &str = concat!(
+        "event: message_start\ndata: ",
+        r#"{"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":3}}}"#,
+        "\n\n",
+    );
+
+    fn chat_request(stream: bool) -> Value {
+        json!({
+            "model": "anthropic/model-sentinel",
+            "messages": [{"role": "user", "content": "prompt-sentinel"}],
+            "stream": stream,
+        })
+    }
+
+    async fn read_upload(stream: &mut BufReader<TcpStream>, headers: &HeaderMap) -> Vec<u8> {
+        let mut bytes = vec![
+            0;
+            headers[header::CONTENT_LENGTH]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap()
+        ];
+        stream.read_exact(&mut bytes).await.unwrap();
+        bytes
+    }
+
+    async fn json_response(response: Response) -> Value {
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn mock_chat_response(
+        payload: Value,
+        upstream_status: u16,
+        content: &str,
+    ) -> (Response, HeaderMap, Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gateway = app(Provider::Anthropic, addr, 4096, DEADLINE);
+        let mock = async {
+            let (mut stream, head) = accept_request(&listener).await;
+            assert_eq!(head.lines().next(), Some("POST /v1/messages HTTP/1.1"));
+            let headers = parse_headers(&head);
+            let upload = read_upload(&mut stream, &headers).await;
+            let response = format!(
+                "HTTP/1.1 {upstream_status} Mock\r\nContent-Type: text/plain\r\n\
+                 Content-Length: {}\r\nRequest-Id: provider-id\r\nRetry-After: 2\r\n\
+                 Cache-Control: private\r\nAnthropic-Ratelimit-Requests-Limit: 60\r\n\r\n{content}",
+                content.len(),
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            (headers, serde_json::from_slice(&upload).unwrap())
+        };
+        let request = authorized_request(Provider::OpenAi, "?private=1", true)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::ACCEPT, "text/event-stream")
+            .header("openai-organization", "client-org")
+            .header("anthropic-version", "client-version")
+            .header("anthropic-beta", "client-beta")
+            .header("x-api-key", "placeholder-client-key")
+            .header(REQUEST_ID_HEADER, "client-id")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let (response, (headers, upload)) = timeout(DEADLINE, async {
+            tokio::join!(gateway.oneshot(request), mock)
+        })
+        .await
+        .unwrap();
+        (response.unwrap(), headers, upload)
+    }
+
+    #[tokio::test]
+    async fn translates_complete_text_and_tool_responses_with_the_expected_wire_formats() {
+        for tool in [false, true] {
+            let mut payload = chat_request(false);
+            let mut expected_upload = json!({
+                "model": "model-sentinel",
+                "max_tokens": 123,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "prompt-sentinel"}]}],
+            });
+            let (block, stop, finish, message) = if tool {
+                payload["tools"] = json!([{"type": "function", "function": {"name": "lookup"}}]);
+                expected_upload["tools"] =
+                    json!([{"name": "lookup", "input_schema": {"type": "object"}}]);
+                (
+                    json!({"type": "tool_use", "id": "tool_1", "name": "lookup", "input": {"city": "Utrecht"}}),
+                    "tool_use",
+                    "tool_calls",
+                    json!({"role": "assistant", "content": null, "tool_calls": [{
+                        "id": "tool_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": r#"{"city":"Utrecht"}"#},
+                    }]}),
+                )
+            } else {
+                (
+                    json!({"type": "text", "text": "Hello"}),
+                    "end_turn",
+                    "stop",
+                    json!({"role": "assistant", "content": "Hello"}),
+                )
+            };
+            let upstream = json!({
+                "type": "message", "id": "msg_test", "role": "assistant",
+                "content": [block], "stop_reason": stop,
+                "usage": {"input_tokens": 3, "output_tokens": 5, "cache_read_input_tokens": 2},
+            });
+            let before = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            let (response, mut headers, upload) =
+                mock_chat_response(payload, 201, &upstream.to_string()).await;
+            let after = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+            assert_eq!(upload, expected_upload);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            assert_eq!(response.headers()["x-upstream-request-id"], "provider-id");
+            assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("anthropic-ratelimit-requests-limit")
+            );
+            assert!(!response.headers().contains_key(header::CACHE_CONTROL));
+            assert!(!response.headers().contains_key("request-id"));
+
+            assert_eq!(
+                headers.remove(REQUEST_ID_HEADER).unwrap(),
+                response.headers()[REQUEST_ID_HEADER]
+            );
+            assert_ne!(response.headers()[REQUEST_ID_HEADER], "client-id");
+            assert!(
+                headers
+                    .remove(header::HOST)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("127.0.0.1:")
+            );
+            headers.remove(header::CONTENT_LENGTH).unwrap();
+            let expected: HeaderMap = [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::ACCEPT, "application/json"),
+                ("anthropic-version".parse().unwrap(), "2023-06-01"),
+                ("x-api-key".parse().unwrap(), ANTHROPIC_KEY),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name, value.parse().unwrap()))
+            .collect();
+            assert_eq!(headers, expected);
+
+            let response = json_response(response).await;
+            let created = response["created"].as_u64().unwrap();
+            assert!((before..=after).contains(&created));
+            assert_eq!(
+                response,
+                json!({
+                    "id": "chatcmpl-msg_test", "object": "chat.completion",
+                    "created": created, "model": "anthropic/model-sentinel",
+                    "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10,
+                        "prompt_tokens_details": {"cached_tokens": 2}},
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selects_translation_or_forwards_the_original_upload_to_openai() {
+        const NATIVE_UPLOADS: [&str; 4] = [
+            " { \"model\" : \"native-model\" }\n",
+            "{broken",
+            "[]",
+            r#"{"model": "anthropic/"}"#,
+        ];
+        let openai = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let anthropic = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = app_with_providers(
+            &[
+                (Provider::OpenAi, openai.local_addr().unwrap()),
+                (Provider::Anthropic, anthropic.local_addr().unwrap()),
+            ],
+            4096,
+            DEADLINE,
+        );
+        let mock = async {
+            for upload in NATIVE_UPLOADS {
+                let (mut stream, head) = accept_request(&openai).await;
+                assert_eq!(
+                    head.lines().next(),
+                    Some("POST /v1/chat/completions HTTP/1.1")
+                );
+                let headers = parse_headers(&head);
+                assert_eq!(headers["openai-project"], "example-project");
+                assert_eq!(
+                    headers[header::AUTHORIZATION],
+                    format!("Bearer {PROVIDER_KEY}")
+                );
+                assert_eq!(read_upload(&mut stream, &headers).await, upload.as_bytes());
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\nnative",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let (mut stream, head) = accept_request(&anthropic).await;
+            assert_eq!(head.lines().next(), Some("POST /v1/messages HTTP/1.1"));
+            let headers = parse_headers(&head);
+            let upload: Value =
+                serde_json::from_slice(&read_upload(&mut stream, &headers).await).unwrap();
+            assert_eq!(upload["model"], "model-sentinel");
+            let body = r#"{"type":"message","id":"routed","role":"assistant","content":[],"stop_reason":"end_turn","usage":{}}"#;
+            stream
+                .get_mut()
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        };
+        let client = async {
+            for upload in NATIVE_UPLOADS {
+                let request = authorized_request(Provider::OpenAi, "", true)
+                    .header("openai-project", "example-project")
+                    .body(Body::from(upload))
+                    .unwrap();
+                let response = gateway.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    to_bytes(response.into_body(), 1024).await.unwrap(),
+                    "native"
+                );
+            }
+            let response = gateway
+                .oneshot(request(Provider::OpenAi, chat_request(false).to_string()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_response(response).await["id"], "chatcmpl-routed");
+        };
+        timeout(DEADLINE, async { tokio::join!(mock, client) })
+            .await
+            .unwrap();
+    }
+
+    struct UploadFrame(Option<Result<Bytes, std::io::Error>>);
+
+    impl HttpBody for UploadFrame {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            Poll::Ready(self.0.take().map(|result| result.map(Frame::data)))
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_chat_rejections_never_connect_to_an_upstream() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let gateway = app(
+            Provider::Anthropic,
+            listener.local_addr().unwrap(),
+            256,
+            DEADLINE,
+        );
+        let mut unsupported = chat_request(false);
+        unsupported["n"] = json!(2);
+        let mut capability = chat_request(false);
+        capability["reasoning_effort"] = json!("high");
+        for (body, code, param) in [
+            (
+                Body::from(r#"{"model":"native-model"}"#),
+                "model_not_supported",
+                json!("model"),
+            ),
+            (
+                Body::from("invalid JSON"),
+                "model_not_supported",
+                json!("model"),
+            ),
+            (
+                Body::from(unsupported.to_string()),
+                "unsupported_parameter",
+                json!("n"),
+            ),
+            (
+                Body::from(capability.to_string()),
+                "unsupported_feature",
+                json!("reasoning_effort"),
+            ),
+        ] {
+            let response = gateway
+                .clone()
+                .oneshot(request(Provider::OpenAi, body))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let json = json_response(response).await;
+            assert_eq!(json["error"]["code"], code);
+            assert_eq!(json["error"]["param"], param);
+        }
+
+        let errored = Body::new(UploadFrame(Some(Err(std::io::Error::other(
+            "broken upload",
+        )))));
+        let response = gateway
+            .clone()
+            .oneshot(request(Provider::OpenAi, errored))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            json_response(response).await["error"]["code"],
+            "invalid_request"
+        );
+
+        let oversized = Body::new(UploadFrame(Some(Ok(Bytes::from(vec![b' '; 257])))));
+        let response = gateway
+            .oneshot(request(Provider::OpenAi, oversized))
+            .await
+            .unwrap();
+        assert_error(
+            response,
+            Provider::OpenAi,
+            GatewayError::RequestBodyTooLarge,
+        )
+        .await;
+
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn translated_errors_preserve_provider_status_and_sanitize_protocol_errors() {
+        for (status, kind) in [
+            (529, "overloaded_error"),
+            (400, "invalid_request_error"),
+            (413, "request_too_large"),
+        ] {
+            let upstream = json!({"type": "error", "error": {"type": kind, "message": "upstream-error-sentinel"}});
+            let (response, _, _) =
+                mock_chat_response(chat_request(false), status, &upstream.to_string()).await;
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                json_response(response).await,
+                json!({"error": {
+                    "code": kind, "type": kind, "message": "upstream-error-sentinel", "param": null,
+                }})
+            );
+        }
+
+        let (response, _, _) = mock_chat_response(chat_request(false), 500, "not JSON").await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            json_response(response).await,
+            json!({"error": {
+                "code": "upstream_error", "type": "api_error",
+                "message": "Upstream protocol error", "param": null,
+            }})
+        );
+
+        let (response, _, _) = mock_chat_response(chat_request(false), 200, "{}").await;
+        assert_error(response, Provider::OpenAi, GatewayError::UpstreamError).await;
+    }
+
+    #[tokio::test]
+    async fn translated_buffered_responses_reject_oversized_and_truncated_bodies() {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        const MESSAGE: &[u8] =
+            br#"{"type":"message","id":"msg_test","role":"assistant","content":[],"stop_reason":"end_turn","usage":{}}"#;
+
+        for (declared, sent) in [(LIMIT + 1, LIMIT + 1), (MESSAGE.len() + 1, MESSAGE.len())] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gateway = app(
+                Provider::Anthropic,
+                listener.local_addr().unwrap(),
+                4096,
+                DEADLINE,
+            );
+            let mock = async {
+                let (mut stream, head) = accept_request(&listener).await;
+                read_upload(&mut stream, &parse_headers(&head)).await;
+                let mut wire =
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n").into_bytes();
+                wire.extend_from_slice(MESSAGE);
+                wire.resize(wire.len() + sent - MESSAGE.len(), b' ');
+                stream.get_mut().write_all(&wire).await.unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            };
+            let client = async {
+                let response = gateway
+                    .oneshot(request(Provider::OpenAi, chat_request(false).to_string()))
+                    .await
+                    .unwrap();
+                assert_error(response, Provider::OpenAi, GatewayError::UpstreamError).await;
+            };
+            timeout(DEADLINE, async { tokio::join!(mock, client) })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn start_translated_sse(listener: &TcpListener) -> BufReader<TcpStream> {
+        let (mut stream, head) = accept_request(listener).await;
+        assert_eq!(head.lines().next(), Some("POST /v1/messages HTTP/1.1"));
+        let upload = read_upload(&mut stream, &parse_headers(&head)).await;
+        let upload: Value = serde_json::from_slice(&upload).unwrap();
+        assert_eq!(upload["stream"], true);
+        let wire =
+            b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\
+                     Cache-Control: private\r\nRequest-Id: stream-id\r\n\r\n";
+        stream.get_mut().write_all(wire).await.unwrap();
+        write_event(stream.get_mut(), STREAM_START).await;
+        stream
+    }
+
+    fn chunk(event: &str) -> Value {
+        serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn streams_two_translated_tool_calls_and_reports_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = app(
+            Provider::Anthropic,
+            listener.local_addr().unwrap(),
+            4096,
+            DEADLINE,
+        );
+        let release = Notify::new();
+        let mock = async {
+            let mut stream = start_translated_sse(&listener).await;
+            release.notified().await;
+            for (index, id, name, args) in [
+                (1, "tool_a", "lookup", r#"{"city":"Utrecht"}"#),
+                (4, "tool_b", "forecast", r#"{"days":2}"#),
+            ] {
+                for event in [
+                    json!({"type": "content_block_start", "index": index,
+                        "content_block": {"type": "tool_use", "id": id, "name": name}}),
+                    json!({"type": "content_block_delta", "index": index,
+                        "delta": {"type": "input_json_delta", "partial_json": args}}),
+                    json!({"type": "content_block_stop", "index": index}),
+                ] {
+                    write_event(stream.get_mut(), &format!("data: {event}\n\n")).await;
+                }
+            }
+            // Write the terminal events and HTTP terminator together. The
+            // stream adapter can drop its upstream as soon as it sees message_stop.
+            let end = concat!(
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},",
+                "\"usage\":{\"output_tokens\":7}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            );
+            let wire = format!("{:x}\r\n{end}\r\n0\r\n\r\n", end.len());
+            stream.get_mut().write_all(wire.as_bytes()).await.unwrap();
+        };
+        let client = async {
+            let mut payload = chat_request(true);
+            payload["stream_options"] = json!({"include_usage": true});
+            payload["tools"] = json!([
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "forecast"}},
+            ]);
+            let response = gateway
+                .oneshot(request(Provider::OpenAi, payload.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/event-stream"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(response.headers()["x-upstream-request-id"], "stream-id");
+            let mut body = response.into_body();
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            let first = chunk(std::str::from_utf8(&first).unwrap().trim_end());
+            assert_eq!(
+                first["choices"],
+                json!([{
+                    "index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null,
+                }])
+            );
+            release.notify_one();
+
+            let rest = to_bytes(body, 4096).await.unwrap();
+            let rest = std::str::from_utf8(&rest).unwrap();
+            let events: Vec<_> = rest
+                .strip_suffix("data: [DONE]\n\n")
+                .unwrap()
+                .trim_end()
+                .split("\n\n")
+                .map(chunk)
+                .collect();
+            assert_eq!(events.len(), 6);
+            for (index, id, name, args) in [
+                (0, "tool_a", "lookup", r#"{"city":"Utrecht"}"#),
+                (1, "tool_b", "forecast", r#"{"days":2}"#),
+            ] {
+                assert_eq!(
+                    events[index * 2]["choices"][0]["delta"],
+                    json!({"tool_calls": [{
+                        "index": index, "id": id, "type": "function",
+                        "function": {"name": name, "arguments": ""},
+                    }]})
+                );
+                assert_eq!(
+                    events[index * 2 + 1]["choices"][0]["delta"],
+                    json!({"tool_calls": [{
+                        "index": index, "function": {"arguments": args},
+                    }]})
+                );
+            }
+            assert_eq!(events[4]["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(events[5]["choices"], json!([]));
+            assert_eq!(
+                events[5]["usage"],
+                json!({
+                    "prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                })
+            );
+            for event in std::iter::once(&first).chain(&events) {
+                assert_eq!(event["object"], "chat.completion.chunk");
+                assert_eq!(event["id"], "chatcmpl-msg_test");
+                assert_eq!(event["model"], "anthropic/model-sentinel");
+                assert_eq!(event["created"], first["created"]);
+            }
+        };
+        timeout(DEADLINE, async { tokio::join!(mock, client) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnecting_mid_translation_closes_the_upstream_socket() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = app(
+            Provider::Anthropic,
+            upstream.local_addr().unwrap(),
+            4096,
+            DEADLINE,
+        );
+        let (client, listener, _) = connection();
+        let server = tokio::spawn(async move { axum::serve(listener, gateway).await });
+        let (dropped, client_dropped) = oneshot::channel();
+        let mock = async {
+            let mut stream = start_translated_sse(&upstream).await;
+            client_dropped.await.unwrap();
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        };
+        let client = async {
+            let payload = chat_request(true).to_string();
+            let (_, key) = credential(true);
+            let mut client = BufReader::new(client);
+            client.get_mut().write_all(format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nAuthorization: {key}\r\n\
+                 Content-Length: {}\r\n\r\n{payload}", payload.len()
+            ).as_bytes()).await.unwrap();
+            assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200 "));
+            let mut line = String::new();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            let mut frame = vec![0; usize::from_str_radix(line.trim_end(), 16).unwrap()];
+            client.read_exact(&mut frame).await.unwrap();
+            let first = std::str::from_utf8(&frame).unwrap();
+            assert_eq!(
+                chunk(first.trim_end())["choices"][0]["delta"]["role"],
+                "assistant"
+            );
+            drop(client);
+            dropped.send(()).unwrap();
+        };
+        timeout(DEADLINE, async { tokio::join!(mock, client) })
+            .await
+            .unwrap();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn inference_logs_only_the_exchange_metadata() {
         if !is_isolated_child("routes::inference::tests::inference_logs_only_the_exchange_metadata")
@@ -920,7 +1677,7 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             StatusCode::from_u16(529).unwrap(),
         ];
-        let exchanges = timeout(
+        let (exchanges, translated_id, translated_failure_id) = timeout(
             DEADLINE,
             async {
                 let mut exchanges = Vec::new();
@@ -934,7 +1691,28 @@ mod tests {
                         .to_owned();
                     exchanges.push((provider, status, success_id, failure_id));
                 }
-                exchanges
+                let mut payload = chat_request(false);
+                payload["messages"].as_array_mut().unwrap().extend([
+                    json!({"role": "assistant", "tool_calls": [{
+                        "id": "tool_test", "type": "function",
+                        "function": {"name": "lookup", "arguments": r#"{"city":"arguments-sentinel"}"#},
+                    }]}),
+                    json!({"role": "tool", "tool_call_id": "tool_test", "content": "result"}),
+                ]);
+                let (response, _, upload) = mock_chat_response(payload, 529,
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"upstream-error-sentinel"}}"#,
+                ).await;
+                let id = response.headers()[REQUEST_ID_HEADER].to_str().unwrap().to_owned();
+                assert_eq!(upload["messages"][1]["content"][0]["input"]["city"], "arguments-sentinel");
+                assert_eq!(json_response(response).await["error"]["message"], "upstream-error-sentinel");
+
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+                let gateway = app(Provider::Anthropic, socket.local_addr().unwrap(), 4096, DEADLINE);
+                let failure = gateway.oneshot(request(Provider::OpenAi, chat_request(false).to_string())).await.unwrap();
+                let failure_id = failure.headers()[REQUEST_ID_HEADER].to_str().unwrap().to_owned();
+                assert_error(failure, Provider::OpenAi, GatewayError::UpstreamUnavailable).await;
+                (exchanges, id, failure_id)
             }
             .with_subscriber(log.subscriber()),
         )
@@ -949,15 +1727,20 @@ mod tests {
         for (provider, status, success_id, failure_id) in exchanges {
             let exchanges: Vec<_> = events
                 .iter()
-                .filter(|event| event["fields"]["provider"] == provider.name())
+                .filter(|event| {
+                    event["fields"]["provider"] == provider.name()
+                        && event["fields"]["mode"] == "native"
+                })
                 .collect();
             assert_eq!(exchanges.len(), 2, "{text}");
             let success = &exchanges[0]["fields"];
             assert_eq!(success["request_id"], success_id);
+            assert_eq!(success["mode"], "native");
             assert_eq!(success["upstream_status"], status.as_u16());
             assert!(success.get("error").is_none());
             let failure = &exchanges[1]["fields"];
             assert_eq!(failure["request_id"], failure_id);
+            assert_eq!(failure["mode"], "native");
             assert_eq!(failure["error"], "upstream_unavailable");
             assert!(failure.get("upstream_status").is_none());
             for event in exchanges {
@@ -965,6 +1748,21 @@ mod tests {
                 assert!(event["fields"]["upstream_duration_ms"].as_f64().unwrap() >= 0.0);
             }
         }
+        let translated: Vec<_> = events
+            .iter()
+            .map(|event| &event["fields"])
+            .filter(|fields| fields["mode"] == "translated")
+            .collect();
+        assert_eq!(translated.len(), 2);
+        assert!(
+            translated
+                .iter()
+                .all(|fields| fields["provider"] == "anthropic")
+        );
+        assert_eq!(translated[0]["request_id"], translated_id);
+        assert_eq!(translated[0]["upstream_status"], 529);
+        assert_eq!(translated[1]["request_id"], translated_failure_id);
+        assert_eq!(translated[1]["error"], "upstream_unavailable");
         assert!(!text.contains("sentinel"), "{text}");
         assert!(!text.contains("127.0.0.1"), "{text}");
     }
