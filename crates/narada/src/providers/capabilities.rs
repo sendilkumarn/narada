@@ -48,9 +48,11 @@ pub(crate) enum Feature {
 #[derive(Debug)]
 pub(crate) struct Capabilities {
     pub(crate) operations: &'static [Operation],
+    #[allow(dead_code)] // Feature validation is deferred until Milestone 4.
     pub(crate) features: &'static [Feature],
 }
 
+#[allow(dead_code)] // Capability validation is deferred until Milestone 4.
 impl Capabilities {
     pub(crate) fn supports_operation(&self, op: Operation) -> bool {
         self.operations.contains(&op)

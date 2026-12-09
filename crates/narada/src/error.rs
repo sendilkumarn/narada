@@ -19,7 +19,6 @@ pub(crate) enum GatewayError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 pub(crate) enum ErrorDialect {
     Narada,
     Anthropic,
@@ -146,7 +145,6 @@ impl IntoResponse for GatewayError {
 /// re-renders any response that carries a `GatewayError` extension in `dialect`.
 /// Responses without the extension (e.g. native upstream responses) are
 /// returned untouched.
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 pub(crate) async fn apply_dialect(
     State(dialect): State<ErrorDialect>,
     request: Request,

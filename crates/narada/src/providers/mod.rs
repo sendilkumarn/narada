@@ -1,6 +1,4 @@
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 pub(crate) mod anthropic;
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 pub(crate) mod capabilities;
 mod headers;
 pub(crate) mod openai;
@@ -10,14 +8,12 @@ use axum::{
     http::{HeaderMap, Request},
 };
 
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 #[derive(Clone)]
 pub(crate) enum Adapter {
     OpenAi(openai::OpenAi),
     Anthropic(anthropic::Anthropic),
 }
 
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 impl Adapter {
     pub(crate) fn provider(&self) -> capabilities::Provider {
         match self {

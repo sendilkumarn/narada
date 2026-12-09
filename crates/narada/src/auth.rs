@@ -56,7 +56,6 @@ pub(crate) enum CredentialHeaders {
     /// `Authorization: Bearer <key>` only (OpenAI route).
     Bearer,
     /// `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic route).
-    #[allow(dead_code)] // Wired into the inference route in a later commit.
     BearerOrApiKey,
 }
 

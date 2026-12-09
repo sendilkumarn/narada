@@ -16,7 +16,7 @@ use std::{
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const SETTINGS: [&str; 13] = [
+const SETTINGS: [&str; 19] = [
     "NARADA_SERVER_HOST",
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
@@ -30,6 +30,12 @@ const SETTINGS: [&str; 13] = [
     "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
     "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
     "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+    "NARADA_ANTHROPIC_API_KEY",
+    "NARADA_ANTHROPIC_BASE_URL",
+    "NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS",
+    "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
+    "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
+    "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -419,29 +425,26 @@ fn read_chunk(stream: &mut impl BufRead) -> Vec<u8> {
     chunk
 }
 
-#[test]
-fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
-    const GATEWAY_KEY: &str = "placeholder-gateway-key-sentinel";
-    const PROVIDER_KEY: &str = "placeholder-provider-key-sentinel";
+const GATEWAY_KEY: &str = "placeholder-gateway-key-sentinel";
+const OPENAI_KEY: &str = "placeholder-openai-key-sentinel";
+const ANTHROPIC_KEY: &str = "placeholder-anthropic-key-sentinel";
+
+fn assert_stream(
+    server: &Server,
+    listener: TcpListener,
+    path: &'static str,
+    credential_header: &'static str,
+    provider_credential: String,
+    upstream_id_header: &'static str,
+    (first_event, last_event): (&'static str, &'static str),
+) -> String {
     const UPLOAD: &str = r#"{"model":"request-body-sentinel","stream":true}"#;
-    const FIRST: &str = "data: response-body-sentinel\n\n";
-    const LAST: &str = "data: [DONE]\n\n";
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let server = Server::start(&[
-        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
-        ("NARADA_OPENAI_API_KEY", PROVIDER_KEY),
-        ("NARADA_OPENAI_BASE_URL", &base_url),
-    ]);
-
-    let unauthorized = server.send(
-        b"POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-    );
-    assert_eq!(unauthorized.status, 401);
-    assert_eq!(unauthorized.header("www-authenticate"), Some("Bearer"));
-    assert_eq!(unauthorized.json()["error"]["code"], "unauthorized");
-
+    let gateway_credential = if credential_header == "authorization" {
+        format!("Bearer {GATEWAY_KEY}")
+    } else {
+        GATEWAY_KEY.to_owned()
+    };
     let (release, proceed) = mpsc::channel();
     let mock = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
@@ -449,8 +452,8 @@ fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
         let mut stream = BufReader::new(stream);
         let head = read_head(&mut stream);
-        assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
-        assert!(head.contains(&format!("authorization: Bearer {PROVIDER_KEY}\r\n")));
+        assert!(head.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+        assert!(head.contains(&format!("{credential_header}: {provider_credential}\r\n")));
         assert!(!head.contains(GATEWAY_KEY));
         let mut upload = vec![0; UPLOAD.len()];
         stream.read_exact(&mut upload).unwrap();
@@ -459,20 +462,25 @@ fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\
-             X-Request-ID: upstream-id-sentinel\r\n\r\n{:x}\r\n{FIRST}\r\n",
-            FIRST.len()
+             {upstream_id_header}: upstream-id-sentinel\r\n\r\n{:x}\r\n{first_event}\r\n",
+            first_event.len()
         )
         .unwrap();
         proceed.recv_timeout(TIMEOUT).unwrap();
-        write!(stream, "{:x}\r\n{LAST}\r\n0\r\n\r\n", LAST.len()).unwrap();
+        write!(
+            stream,
+            "{:x}\r\n{last_event}\r\n0\r\n\r\n",
+            last_event.len()
+        )
+        .unwrap();
     });
 
     let mut stream = BufReader::new(server.connect());
     write!(
         stream.get_mut(),
-        "POST /v1/chat/completions?query-sentinel=1 HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\n\
-         Authorization: Bearer {GATEWAY_KEY}\r\nContent-Type: application/json\r\n\
-         OpenAI-Project: header-sentinel\r\nContent-Length: {}\r\n\r\n{UPLOAD}",
+        "POST {path}?query-sentinel=1 HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\n\
+         {credential_header}: {gateway_credential}\r\nContent-Type: application/json\r\n\
+         Accept: text/event-stream\r\nContent-Length: {}\r\n\r\n{UPLOAD}",
         UPLOAD.len()
     )
     .unwrap();
@@ -485,12 +493,12 @@ fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
     );
 
     let mut first = Vec::new();
-    while first.len() < FIRST.len() {
+    while first.len() < first_event.len() {
         let chunk = read_chunk(&mut stream);
         assert!(!chunk.is_empty());
         first.extend(chunk);
     }
-    assert_eq!(first, FIRST.as_bytes());
+    assert_eq!(first, first_event.as_bytes());
     release.send(()).unwrap();
     let mut rest = Vec::new();
     loop {
@@ -500,57 +508,130 @@ fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
         }
         rest.extend(chunk);
     }
-    assert_eq!(rest, LAST.as_bytes());
+    assert_eq!(rest, last_event.as_bytes());
     mock.join().unwrap();
+
+    head.request_id().to_owned()
+}
+
+fn provider_configured(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["fields"]["message"] == "Inference provider configured")
+        .collect()
+}
+
+#[test]
+fn streams_chat_completions_and_messages_over_tcp_and_exits_cleanly_on_sigterm() {
+    let openai = TcpListener::bind("127.0.0.1:0").unwrap();
+    let anthropic = TcpListener::bind("127.0.0.1:0").unwrap();
+    let openai_url = format!("http://{}/v1", openai.local_addr().unwrap());
+    let anthropic_url = format!("http://{}", anthropic.local_addr().unwrap());
+    let server = Server::start(&[
+        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        ("NARADA_OPENAI_BASE_URL", &openai_url),
+        ("NARADA_ANTHROPIC_API_KEY", ANTHROPIC_KEY),
+        ("NARADA_ANTHROPIC_BASE_URL", &anthropic_url),
+    ]);
+
+    let unauthorized = server.send(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(unauthorized.status, 401);
+    assert_eq!(unauthorized.header("www-authenticate"), Some("Bearer"));
+    assert_eq!(unauthorized.json()["error"]["code"], "unauthorized");
+
+    let openai_id = assert_stream(
+        &server,
+        openai,
+        "/v1/chat/completions",
+        "authorization",
+        format!("Bearer {OPENAI_KEY}"),
+        "x-request-id",
+        ("data: response-body-sentinel\n\n", "data: [DONE]\n\n"),
+    );
+    let anthropic_id = assert_stream(
+        &server,
+        anthropic,
+        "/v1/messages",
+        "x-api-key",
+        ANTHROPIC_KEY.to_owned(),
+        "request-id",
+        (
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"response-body-sentinel\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ),
+    );
 
     let (status, log) = server.stop("TERM");
     assert_eq!(status.code(), Some(0));
     assert!(!log.join("\n").contains("sentinel"));
     let events = json_lines(&log);
-    let exchanges: Vec<_> = events
-        .iter()
-        .filter(|event| event["fields"]["provider"] == "openai")
-        .collect();
-    assert_eq!(exchanges.len(), 1);
-    assert_eq!(exchanges[0]["fields"]["request_id"], head.request_id());
-    assert_eq!(exchanges[0]["fields"]["upstream_status"], 200);
+    let configured = provider_configured(&events);
+    assert_eq!(configured.len(), 2);
+
+    for (provider, id) in [("openai", openai_id), ("anthropic", anthropic_id)] {
+        let config: Vec<_> = configured
+            .iter()
+            .filter(|event| event["fields"]["provider"] == provider)
+            .collect();
+        assert_eq!(config.len(), 1);
+        assert_eq!(config[0]["level"], "INFO");
+        assert_eq!(config[0]["fields"]["enabled"], true);
+        assert!(config[0]["fields"].get("missing_settings").is_none());
+
+        let exchanges: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["fields"]["provider"] == provider
+                    && event["fields"]["message"] == "Upstream exchange completed"
+            })
+            .collect();
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0]["fields"]["request_id"], id);
+        assert_eq!(exchanges[0]["fields"]["upstream_status"], 200);
+    }
 }
 
 #[test]
-fn missing_credentials_disable_chat_completions_and_name_only_the_missing_settings() {
+fn missing_credentials_disable_providers_and_name_only_the_missing_settings() {
     const GATEWAY: &str = "NARADA_GATEWAY_API_KEYS";
-    const PROVIDER: &str = "NARADA_OPENAI_API_KEY";
-    for (settings, missing) in [
-        (&[][..], vec![GATEWAY, PROVIDER]),
+    const OPENAI: &str = "NARADA_OPENAI_API_KEY";
+    const ANTHROPIC: &str = "NARADA_ANTHROPIC_API_KEY";
+    for (settings, openai_missing, anthropic_missing) in [
+        (&[][..], vec![GATEWAY, OPENAI], vec![GATEWAY, ANTHROPIC]),
+        (&[(GATEWAY, GATEWAY_KEY)][..], vec![OPENAI], vec![ANTHROPIC]),
         (
-            &[(GATEWAY, "placeholder-gateway-key-sentinel")][..],
-            vec![PROVIDER],
-        ),
-        (
-            &[(PROVIDER, "placeholder-provider-key-sentinel")][..],
+            &[(OPENAI, OPENAI_KEY), (ANTHROPIC, ANTHROPIC_KEY)][..],
+            vec![GATEWAY],
             vec![GATEWAY],
         ),
     ] {
         let server = Server::start(settings);
-        let response = server.send(
-            b"POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        );
-        assert_eq!(response.status, 404);
-        assert_eq!(response.json()["error"]["code"], "not_found");
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            let response = server.send(
+                format!("POST {path} HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+            );
+            assert_eq!(response.status, 404);
+            assert_eq!(response.json()["error"]["code"], "not_found");
+        }
 
         let (status, log) = server.stop("TERM");
         assert_eq!(status.code(), Some(0));
         assert!(!log.join("\n").contains("sentinel"));
         let events = json_lines(&log);
-        let disabled: Vec<_> = events
-            .iter()
-            .filter(|event| event["fields"]["message"] == "Inference disabled")
-            .collect();
-        assert_eq!(disabled.len(), 1);
-        assert_eq!(disabled[0]["level"], "INFO");
-        assert_eq!(
-            disabled[0]["fields"]["missing_settings"],
-            missing.join(", ")
-        );
+        let configured = provider_configured(&events);
+        assert_eq!(configured.len(), 2);
+        for (provider, missing) in [("openai", openai_missing), ("anthropic", anthropic_missing)] {
+            let config: Vec<_> = configured
+                .iter()
+                .filter(|event| event["fields"]["provider"] == provider)
+                .collect();
+            assert_eq!(config.len(), 1);
+            assert_eq!(config[0]["level"], "INFO");
+            assert_eq!(config[0]["fields"]["enabled"], false);
+            assert_eq!(config[0]["fields"]["missing_settings"], missing.join(", "));
+        }
     }
 }

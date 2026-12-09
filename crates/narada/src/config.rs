@@ -434,7 +434,6 @@ impl Config {
         self.providers.openai.enablement(&self.gateway)
     }
 
-    #[allow(dead_code)] // Wired into the inference route in a later commit.
     pub(crate) fn anthropic_enablement(&self) -> ProviderEnablement {
         self.providers.anthropic.enablement(&self.gateway)
     }

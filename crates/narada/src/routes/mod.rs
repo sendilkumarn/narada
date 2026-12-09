@@ -14,7 +14,7 @@ use std::{
 use axum::{
     Router,
     extract::{DefaultBodyLimit, MatchedPath, Request},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -55,7 +55,7 @@ pub(crate) fn router(
         max_request_body_bytes,
     );
     if let Some(inference) = inference {
-        app = app.merge(inference.router(max_request_body_bytes));
+        app = inference.mount(app, max_request_body_bytes);
     }
     app.layer(middleware::from_fn(observe_request))
 }
@@ -70,21 +70,15 @@ fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
 }
 
 async fn normalize_body_limit(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
+    let response = next.run(request).await;
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && response
             .extensions()
             .get::<inference::NativeResponse>()
             .is_none()
+        && response.extensions().get::<GatewayError>().is_none()
     {
-        *response.body_mut() = GatewayError::RequestBodyTooLarge
-            .into_response()
-            .into_body();
-        response.headers_mut().remove(header::CONTENT_LENGTH);
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+        return GatewayError::RequestBodyTooLarge.into_response();
     }
     response
 }
@@ -139,7 +133,7 @@ mod tests {
     use axum::{
         Extension,
         body::{Body, Bytes, to_bytes},
-        http::{HeaderMap, Request as HttpRequest},
+        http::{HeaderMap, Request as HttpRequest, header},
         routing::post,
     };
     use serde_json::{Value, json};
