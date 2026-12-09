@@ -4,24 +4,42 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Milestone 1
+## Implemented architecture (Milestones 1 and 2)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
-loads and validates typed configuration, initializes tracing, and binds
-an HTTP listener. The Axum router is constructed separately from listener
-binding and exposes liveness, readiness, and version metadata.
+loads and validates typed configuration, initializes tracing, builds the
+upstream transport and inference state when enabled, and binds an HTTP
+listener. The Axum router is constructed separately from listener binding and
+exposes liveness, readiness, version metadata, and—when both gateway and
+OpenAI keys are configured—`POST /v1/chat/completions`.
 
 Middleware assigns a gateway-generated request ID, bounds the request body,
 and records the method, matched route template, response status, and
 duration. Payloads, queries, and credentials stay outside logs. The process
 writes JSON or human-readable events locally. Readiness is false before
 serving and during shutdown. The process stops accepting connections and
-drains active work within a deadline.
+drains active work, including in-flight streams, within a deadline.
 
-The workspace has a single member, `narada`. Startup, configuration, HTTP,
-and telemetry are separate modules. A `narada-core` crate is deferred until
-multiple crates have a concrete shared responsibility. Milestone 1 runs
-without a database, provider credentials, or remote telemetry.
+The workspace has a single member, `narada`. A `narada-core` crate is deferred
+until multiple crates have a concrete shared responsibility. Milestone 2 runs
+without a database or remote telemetry. The implemented Milestone 2 modules
+preserve clear boundaries:
+
+- `config`: Typed settings for `server`, `logging`, `gateway`, and
+  `providers.openai`. Secrets are loaded only from environment variables and
+  redacted in `Debug` output.
+- `auth`: Static gateway key set and bearer-token middleware for inference
+  routes, using constant-time comparison across all configured keys. No
+  provider knowledge.
+- `transport`: Shared pooled HTTP(S) client built on `hyper-util` and
+  `hyper-rustls`, owning connect and response-header timeouts and upstream
+  error classification. No provider knowledge.
+- `providers::openai`: Builds upstream Chat Completions requests (URL,
+  provider credential, allowlisted headers) and filters upstream response
+  headers. No socket handling.
+- `routes::inference`: Axum handler wiring authentication, the OpenAI
+  adapter, and the shared transport; streams request and response bodies in
+  both directions and emits one `info` event per upstream exchange.
 
 ## Planned data and control planes
 
@@ -51,8 +69,9 @@ flowchart LR
     Adapter -->|Usage events| Control
 ```
 
-The diagram depicts the planned system. Only the local HTTP and process
-foundation is implemented.
+The diagram depicts the planned system. Only the HTTP foundation, static
+gateway authentication, shared upstream transport, and native OpenAI Chat
+Completions passthrough are implemented.
 
 ### Provider protocols and transport
 

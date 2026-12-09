@@ -3,21 +3,22 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early foundation (Milestone 1).** Narada 0.1.0 runs an HTTP
-> server with health, readiness, and version endpoints but does not yet
-> proxy model requests. OpenAI integration is planned for Milestone 2. See
-> the [roadmap](ROADMAP.md).
+> **Status: early development (Milestone 2).** Narada adds OpenAI Chat
+> Completions passthrough over a pooled upstream transport with static gateway
+> API keys. It is not production-ready; protocol translation, routing, and
+> usage metering are not implemented yet. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
 secure inference, and centralized AI governance. Planned integrations span
 hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
 
-Narada 0.1.0 provides the Milestone 1 foundation, including an HTTP server,
-typed configuration, structured logs, request IDs, body limits, health checks,
-and bounded graceful shutdown. Inference, provider integrations, and gateway
-authentication are planned. Use this milestone for local development and
-evaluation. See [the security policy](SECURITY.md) for deployment limitations.
+Narada provides an HTTP server, typed configuration, structured logs, request
+IDs, body limits, health checks, bounded graceful shutdown, static gateway
+authentication, and native OpenAI Chat Completions passthrough. Protocol
+translation, routing, retries, rate limits, usage metering, and per-key policy
+are planned. Use this build for local development and evaluation. See
+[the security policy](SECURITY.md) for deployment limitations.
 
 Narada runs as a single Tokio process with an Axum router. The
 [architecture guide](docs/architecture.md) covers the current process
@@ -59,6 +60,21 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `server.max_request_body_bytes` | `NARADA_SERVER_MAX_REQUEST_BODY_BYTES` | `1048576` | Positive integer representable as a byte count on the target |
 | `logging.level` | `NARADA_LOGGING_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `logging.format` | `NARADA_LOGGING_FORMAT` | `json` | `json`, `text` |
+| — (environment-only) | `NARADA_GATEWAY_API_KEYS` | unset | Comma-separated unique keys; each 16–256 visible ASCII characters (`0x21`–`0x7E`) other than `,` |
+| `providers.openai.base_url` | `NARADA_OPENAI_BASE_URL` | `https://api.openai.com/v1` | Absolute `http` or `https` URL with a host, without user info, query, or fragment (trailing `/` removed) |
+| — (environment-only) | `NARADA_OPENAI_API_KEY` | unset | 1–1024 visible ASCII characters |
+| `providers.openai.connect_timeout_seconds` | `NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS` | `10` | Integer 1–300 seconds |
+| `providers.openai.response_header_timeout_seconds` | `NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
+| `providers.openai.pool_idle_timeout_seconds` | `NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
+| `providers.openai.pool_max_idle_per_host` | `NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
+
+Secrets (`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY`) are read only
+from the environment; placing them in TOML fails as an unknown field.
+
+> [!WARNING]
+> Setting `providers.openai.base_url` (or `NARADA_OPENAI_BASE_URL`) to a plain
+> `http://` URL sends the provider API key unencrypted. Use `http://` only for
+> local providers or tests on a trusted interface.
 
 Narada rejects unreadable selected files, unknown TOML fields, and malformed
 or mistyped values. It validates the effective settings after overrides.
@@ -88,11 +104,72 @@ include `not_found` (404), `method_not_allowed` (405), and
 reaches the router can use the underlying HTTP server's response.
 
 The body limit applies to declared lengths and to bytes as a handler reads
-a body. The Milestone 1 endpoints do not read request bodies.
+a body. The health, readiness, and version endpoints do not read request
+bodies.
 
 On SIGINT or SIGTERM where supported, Narada marks itself unready, stops
 accepting new connections, and drains active work. A drain that reaches the
 configured deadline emits a warning and ends with a successful exit.
+
+## Chat Completions
+
+`POST /v1/chat/completions` forwards requests to `{base_url}/chat/completions`
+as a native OpenAI passthrough. Inference is enabled only when both
+`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are set. When either is
+missing, `/v1/chat/completions` is not routed and returns `404` with
+`not_found`, and startup logs an `info` event naming the missing setting.
+
+Clients authenticate with `Authorization: Bearer <gateway key>`. The examples
+read one of the configured gateway keys from a client-side `GATEWAY_KEY`
+variable.
+
+Non-streaming request:
+
+```sh
+curl -i http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Streaming request (`-N` disables output buffering in `curl`):
+
+```sh
+curl -N http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Request bodies stream unchanged and unparsed up to
+`server.max_request_body_bytes`. Client query strings are dropped. Upstream
+statuses and bodies pass through unchanged, including OpenAI error responses.
+
+Forwarded request headers (all others, including `authorization`, `cookie`,
+`host`, hop-by-hop headers, and `x-forwarded-*`, are dropped):
+`content-type`, `accept`, `openai-organization`, `openai-project`,
+`openai-beta`, and `idempotency-key`. Narada sets `authorization` with the
+provider key, `host` for the upstream authority, and `x-request-id` to
+Narada's generated request ID.
+
+Forwarded response headers (`content-length` and hop-by-hop headers are not
+copied): `content-type`, `cache-control`, `retry-after`,
+`openai-organization`, `openai-processing-ms`, `openai-version`, and any
+header starting with `x-ratelimit-`. The upstream `x-request-id` is returned
+as `x-upstream-request-id`, while Narada's own ID remains in `x-request-id`.
+
+Gateway-generated error responses for inference use the standard error
+envelope (`error.code` and `error.message`):
+
+| Condition | Status | Code |
+| --- | --- | --- |
+| Missing, malformed, or unknown gateway API key (includes `WWW-Authenticate: Bearer`) | 401 | `unauthorized` |
+| Upstream connection or TLS failure | 502 | `upstream_unavailable` |
+| Upstream protocol error before response headers | 502 | `upstream_error` |
+| No response headers within `response_header_timeout_seconds` | 504 | `upstream_timeout` |
+
+If an upstream failure occurs after response headers are sent, Narada closes
+the client response stream with an error instead of appending a JSON body.
 
 ## Docker
 

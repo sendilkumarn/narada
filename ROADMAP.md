@@ -9,7 +9,7 @@ Cargo workspace, HTTP server, typed configuration, structured logging,
 testing, CI, Docker packaging, and project documentation. This is the scope
 of version 0.1.0.
 
-## Milestone 2 — OpenAI native integration
+## Milestone 2 — OpenAI native integration (implemented, in review)
 
 - Shared HTTP transport and connection pooling
 - Native OpenAI Chat Completions passthrough

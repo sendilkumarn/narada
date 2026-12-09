@@ -29,9 +29,18 @@ dependency and feature changes. Investigate advisories and prefer upgrades
 or removal of affected dependencies. Track any justified exception with its
 scope, rationale, and review plan. [RustSec](https://rustsec.org/)
 
-## Milestone 1 limitations
+## Current limitations
 
-Milestone 1 is for development and evaluation. It binds to loopback by
-default and exposes process health, readiness, and version over plain HTTP.
-It does not implement authentication, TLS termination, or production
-inference security. Keep the service on a trusted local interface.
+Narada is for development and evaluation. It binds to loopback by default and
+serves clients over plain HTTP without TLS termination. Keep the service on a
+trusted local interface or behind a TLS-terminating reverse proxy.
+
+Gateway authentication uses static shared bearer keys loaded from
+`NARADA_GATEWAY_API_KEYS`. There is no per-key policy, tenant isolation,
+rate limiting, usage metering, or key storage. Both gateway keys and the
+provider key (`NARADA_OPENAI_API_KEY`) are held in memory from environment
+variables and omitted from logs, errors, and debug output.
+
+Plain `http://` values for `providers.openai.base_url` are accepted for local
+providers and testing, but send the provider API key unencrypted. Use
+`https://` for any non-local upstream.
