@@ -10,7 +10,10 @@ use crate::REQUEST_ID_HEADER;
 use super::headers::{connection_headers, forward_headers, forward_response_headers};
 
 const API_KEY_HEADER: &str = "x-api-key";
+const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
 const ANTHROPIC_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("request-id");
+#[allow(dead_code)] // Wired into the chat route in a later commit.
+pub(crate) const TRANSLATION_ANTHROPIC_VERSION: &str = "2023-06-01";
 const REQUEST_HEADERS: &[&str] = &[
     "content-type",
     "accept",
@@ -69,6 +72,36 @@ impl Anthropic {
         }
 
         let mut request = Request::new(body);
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = self.0.uri.clone();
+        *request.headers_mut() = headers;
+        request
+    }
+
+    /// Upstream request for a body produced by protocol translation.
+    #[allow(dead_code)] // Wired into the chat route in a later commit.
+    pub(crate) fn translated_request(
+        &self,
+        body: axum::body::Bytes,
+        request_id: Option<&HeaderValue>,
+    ) -> Request<Body> {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, self.0.host.clone());
+        headers.insert(API_KEY_HEADER, self.0.api_key.clone());
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(
+            ANTHROPIC_VERSION_HEADER,
+            HeaderValue::from_static(TRANSLATION_ANTHROPIC_VERSION),
+        );
+        if let Some(id) = request_id {
+            headers.insert(REQUEST_ID_HEADER, id.clone());
+        }
+
+        let mut request = Request::new(Body::from(body));
         *request.method_mut() = Method::POST;
         *request.uri_mut() = self.0.uri.clone();
         *request.headers_mut() = headers;
@@ -228,5 +261,52 @@ mod tests {
             AnthropicInitError::ApiKey.to_string(),
             "invalid Anthropic API key header"
         );
+    }
+
+    #[tokio::test]
+    async fn translated_request_sets_exact_headers_and_preserves_body() {
+        let adapter = Anthropic::new("http://[::1]:1234", "placeholder-provider-key").unwrap();
+        let payload = axum::body::Bytes::from_static(br#"{"model":"claude","max_tokens":16}"#);
+        let request_id = HeaderValue::from_static("narada-id");
+
+        let with_id = adapter.translated_request(payload.clone(), Some(&request_id));
+        assert_eq!(with_id.method(), Method::POST);
+        assert_eq!(with_id.uri(), "http://[::1]:1234/v1/messages");
+        let headers = with_id.headers();
+        assert_eq!(headers.len(), 6);
+        assert_eq!(headers[header::HOST], "[::1]:1234");
+        assert_eq!(headers[API_KEY_HEADER], "placeholder-provider-key");
+        assert!(headers[API_KEY_HEADER].is_sensitive());
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[header::ACCEPT], "application/json");
+        assert_eq!(
+            headers[ANTHROPIC_VERSION_HEADER],
+            TRANSLATION_ANTHROPIC_VERSION
+        );
+        assert_eq!(headers[REQUEST_ID_HEADER], "narada-id");
+        let body = axum::body::to_bytes(with_id.into_body(), payload.len())
+            .await
+            .unwrap();
+        assert_eq!(body, payload);
+
+        let without_id = adapter.translated_request(payload.clone(), None);
+        assert_eq!(without_id.method(), Method::POST);
+        assert_eq!(without_id.uri(), "http://[::1]:1234/v1/messages");
+        let headers = without_id.headers();
+        assert_eq!(headers.len(), 5);
+        assert_eq!(headers[header::HOST], "[::1]:1234");
+        assert_eq!(headers[API_KEY_HEADER], "placeholder-provider-key");
+        assert!(headers[API_KEY_HEADER].is_sensitive());
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[header::ACCEPT], "application/json");
+        assert_eq!(
+            headers[ANTHROPIC_VERSION_HEADER],
+            TRANSLATION_ANTHROPIC_VERSION
+        );
+        assert!(!headers.contains_key(REQUEST_ID_HEADER));
+        let body = axum::body::to_bytes(without_id.into_body(), payload.len())
+            .await
+            .unwrap();
+        assert_eq!(body, payload);
     }
 }
