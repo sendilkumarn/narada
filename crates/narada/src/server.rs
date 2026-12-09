@@ -12,7 +12,7 @@ use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
     auth::GatewayKeys,
-    config::{Config, InferenceStatus, Secret},
+    config::{Config, ProviderEnablement, Secret},
     providers::openai::OpenAi,
     routes::{self, Inference, Readiness},
     shutdown,
@@ -43,8 +43,8 @@ pub(crate) async fn run(config: &Config) -> Result<()> {
 }
 
 fn configure_inference(config: &Config) -> Result<Option<Inference>> {
-    let missing_settings = match config.inference_status() {
-        InferenceStatus::Enabled => {
+    let missing_settings = match config.openai_enablement() {
+        ProviderEnablement::Enabled => {
             let openai = &config.providers.openai;
             let key = openai
                 .api_key()
@@ -61,9 +61,7 @@ fn configure_inference(config: &Config) -> Result<Option<Inference>> {
             let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
             return Ok(Some(Inference::new(adapter, transport, keys)));
         }
-        InferenceStatus::MissingGatewayKeys => "NARADA_GATEWAY_API_KEYS",
-        InferenceStatus::MissingProviderKey => "NARADA_OPENAI_API_KEY",
-        InferenceStatus::MissingBoth => "NARADA_GATEWAY_API_KEYS, NARADA_OPENAI_API_KEY",
+        ProviderEnablement::Disabled { missing_settings } => missing_settings,
     };
     tracing::info!(missing_settings, "Inference disabled");
     Ok(None)

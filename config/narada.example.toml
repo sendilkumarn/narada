@@ -14,3 +14,10 @@ connect_timeout_seconds = 10
 response_header_timeout_seconds = 600
 pool_idle_timeout_seconds = 90
 pool_max_idle_per_host = 32
+
+[providers.anthropic]
+base_url = "https://api.anthropic.com"
+connect_timeout_seconds = 10
+response_header_timeout_seconds = 600
+pool_idle_timeout_seconds = 90
+pool_max_idle_per_host = 32

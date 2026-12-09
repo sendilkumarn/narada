@@ -47,16 +47,114 @@ pub(crate) struct GatewayConfig {
     pub(crate) api_keys: Vec<Secret>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProvidersConfig {
-    pub(crate) openai: OpenAiConfig,
+    pub(crate) openai: ProviderConfig,
+    #[serde(deserialize_with = "ProviderConfig::deserialize_anthropic")]
+    pub(crate) anthropic: ProviderConfig,
 }
+
+impl Default for ProvidersConfig {
+    fn default() -> Self {
+        Self {
+            openai: ProviderConfig::default(),
+            anthropic: ProviderConfig {
+                provider: Provider::Anthropic,
+                ..ProviderConfig::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Provider {
+    #[default]
+    OpenAi,
+    Anthropic,
+}
+
+impl Provider {
+    fn default_base_url(self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+        }
+    }
+
+    fn settings(self) -> ProviderSettings {
+        match self {
+            Self::OpenAi => OPENAI_SETTINGS,
+            Self::Anthropic => ANTHROPIC_SETTINGS,
+        }
+    }
+}
+
+const BASE_URL_EXPECTED: &str =
+    "an absolute HTTP(S) URL with a host and without user info, query, or fragment";
+const CONNECT_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=300;
+const RESPONSE_HEADER_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+const POOL_IDLE_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+const POOL_MAX_IDLE_RANGE: std::ops::RangeInclusive<usize> = 0..=1024;
+
+#[derive(Clone, Copy)]
+struct SettingNames {
+    env: &'static str,
+    invalid_setting: &'static str,
+}
+
+struct ProviderSettings {
+    base_url: SettingNames,
+    api_key: &'static str,
+    connect_timeout: SettingNames,
+    response_header_timeout: SettingNames,
+    pool_idle_timeout: SettingNames,
+    pool_max_idle: SettingNames,
+    missing_both: &'static str,
+}
+
+macro_rules! provider_settings {
+    ($env_prefix:literal, $table:literal) => {
+        ProviderSettings {
+            base_url: SettingNames {
+                env: concat!($env_prefix, "_BASE_URL"),
+                invalid_setting: concat!(
+                    $table,
+                    ".base_url must be an absolute HTTP(S) URL with a host and without user info, query, or fragment"
+                ),
+            },
+            api_key: concat!($env_prefix, "_API_KEY"),
+            connect_timeout: SettingNames {
+                env: concat!($env_prefix, "_CONNECT_TIMEOUT_SECONDS"),
+                invalid_setting: concat!($table, ".connect_timeout_seconds must be between 1 and 300"),
+            },
+            response_header_timeout: SettingNames {
+                env: concat!($env_prefix, "_RESPONSE_HEADER_TIMEOUT_SECONDS"),
+                invalid_setting: concat!($table, ".response_header_timeout_seconds must be between 1 and 3600"),
+            },
+            pool_idle_timeout: SettingNames {
+                env: concat!($env_prefix, "_POOL_IDLE_TIMEOUT_SECONDS"),
+                invalid_setting: concat!($table, ".pool_idle_timeout_seconds must be between 1 and 3600"),
+            },
+            pool_max_idle: SettingNames {
+                env: concat!($env_prefix, "_POOL_MAX_IDLE_PER_HOST"),
+                invalid_setting: concat!($table, ".pool_max_idle_per_host must be between 0 and 1024"),
+            },
+            missing_both: concat!("NARADA_GATEWAY_API_KEYS, ", $env_prefix, "_API_KEY"),
+        }
+    };
+}
+
+const OPENAI_SETTINGS: ProviderSettings = provider_settings!("NARADA_OPENAI", "providers.openai");
+const ANTHROPIC_SETTINGS: ProviderSettings =
+    provider_settings!("NARADA_ANTHROPIC", "providers.anthropic");
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct OpenAiConfig {
-    base_url: String,
+pub(crate) struct ProviderConfig {
+    #[serde(skip)]
+    provider: Provider,
+    base_url: Option<String>,
     #[serde(skip)]
     api_key: Option<Secret>,
     connect_timeout_seconds: u64,
@@ -65,10 +163,11 @@ pub(crate) struct OpenAiConfig {
     pool_max_idle_per_host: usize,
 }
 
-impl Default for OpenAiConfig {
+impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://api.openai.com/v1".to_owned(),
+            provider: Provider::OpenAi,
+            base_url: None,
             api_key: None,
             connect_timeout_seconds: 10,
             response_header_timeout_seconds: 600,
@@ -78,9 +177,20 @@ impl Default for OpenAiConfig {
     }
 }
 
-impl OpenAiConfig {
+impl ProviderConfig {
+    fn deserialize_anthropic<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        Ok(Self {
+            provider: Provider::Anthropic,
+            ..Self::deserialize(deserializer)?
+        })
+    }
+
     pub(crate) fn base_url(&self) -> &str {
-        &self.base_url
+        self.base_url
+            .as_deref()
+            .unwrap_or_else(|| self.provider.default_base_url())
     }
 
     pub(crate) fn api_key(&self) -> Option<&Secret> {
@@ -102,105 +212,123 @@ impl OpenAiConfig {
     pub(crate) fn pool_max_idle_per_host(&self) -> usize {
         self.pool_max_idle_per_host
     }
-}
 
-impl OpenAiConfig {
     fn apply_env_overrides(
         &mut self,
         lookup: impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<(), ConfigError> {
+        let settings = self.provider.settings();
         apply_override(
             &mut self.base_url,
             &lookup,
-            "NARADA_OPENAI_BASE_URL",
-            "an absolute HTTP(S) URL with a host and without user info, query, or fragment",
-            |value| Ok::<_, std::convert::Infallible>(value.to_owned()),
+            settings.base_url.env,
+            BASE_URL_EXPECTED,
+            |value| Ok::<_, std::convert::Infallible>(Some(value.to_owned())),
         )?;
         apply_override(
             &mut self.api_key,
             &lookup,
-            "NARADA_OPENAI_API_KEY",
+            settings.api_key,
             "1 to 1024 visible ASCII characters",
             |value| parse_secret(value, 1, 1024).map(Some),
         )?;
         apply_override(
             &mut self.connect_timeout_seconds,
             &lookup,
-            "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+            settings.connect_timeout.env,
             "an integer from 1 to 300",
             str::parse,
         )?;
         apply_override(
             &mut self.response_header_timeout_seconds,
             &lookup,
-            "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            settings.response_header_timeout.env,
             "an integer from 1 to 3600",
             str::parse,
         )?;
         apply_override(
             &mut self.pool_idle_timeout_seconds,
             &lookup,
-            "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+            settings.pool_idle_timeout.env,
             "an integer from 1 to 3600",
             str::parse,
         )?;
         apply_override(
             &mut self.pool_max_idle_per_host,
             &lookup,
-            "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+            settings.pool_max_idle.env,
             "an integer from 0 to 1024",
             str::parse,
         )
     }
 
     fn validate(&mut self) -> Result<(), ConfigError> {
-        const BASE_URL_ERROR: ConfigError = ConfigError::InvalidSetting(
-            "providers.openai.base_url must be an absolute HTTP(S) URL with a host and without user info, query, or fragment",
-        );
-        let uri = self.base_url.parse::<Uri>().map_err(|_| BASE_URL_ERROR)?;
-        if !matches!(uri.scheme_str(), Some("http" | "https"))
-            || !uri.authority().is_some_and(|authority| {
-                !authority.as_str().contains('@') && !matches!(authority.host(), "" | "[]")
-            })
-            || uri.query().is_some()
-            || self.base_url.contains('#')
-        {
-            return Err(BASE_URL_ERROR);
-        }
-        if self.base_url.ends_with('/') {
-            self.base_url.pop();
+        let settings = self.provider.settings();
+        if let Some(base_url) = &mut self.base_url {
+            if !valid_provider_base_url(base_url) {
+                return Err(ConfigError::InvalidSetting(
+                    settings.base_url.invalid_setting,
+                ));
+            }
+            if base_url.ends_with('/') {
+                base_url.pop();
+            }
         }
 
-        if !(1..=300).contains(&self.connect_timeout_seconds) {
-            return Err(ConfigError::InvalidSetting(
-                "providers.openai.connect_timeout_seconds must be between 1 and 300",
-            ));
-        }
-        if !(1..=3600).contains(&self.response_header_timeout_seconds) {
-            return Err(ConfigError::InvalidSetting(
-                "providers.openai.response_header_timeout_seconds must be between 1 and 3600",
-            ));
-        }
-        if !(1..=3600).contains(&self.pool_idle_timeout_seconds) {
-            return Err(ConfigError::InvalidSetting(
-                "providers.openai.pool_idle_timeout_seconds must be between 1 and 3600",
-            ));
-        }
-        if self.pool_max_idle_per_host > 1024 {
-            return Err(ConfigError::InvalidSetting(
-                "providers.openai.pool_max_idle_per_host must be between 0 and 1024",
-            ));
+        for (valid, names) in [
+            (
+                CONNECT_TIMEOUT_RANGE.contains(&self.connect_timeout_seconds),
+                settings.connect_timeout,
+            ),
+            (
+                RESPONSE_HEADER_TIMEOUT_RANGE.contains(&self.response_header_timeout_seconds),
+                settings.response_header_timeout,
+            ),
+            (
+                POOL_IDLE_TIMEOUT_RANGE.contains(&self.pool_idle_timeout_seconds),
+                settings.pool_idle_timeout,
+            ),
+            (
+                POOL_MAX_IDLE_RANGE.contains(&self.pool_max_idle_per_host),
+                settings.pool_max_idle,
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(names.invalid_setting));
+            }
         }
         Ok(())
     }
+
+    fn enablement(&self, gateway: &GatewayConfig) -> ProviderEnablement {
+        let missing_settings = match (gateway.api_keys.is_empty(), self.api_key().is_none()) {
+            (false, false) => return ProviderEnablement::Enabled,
+            (true, false) => "NARADA_GATEWAY_API_KEYS",
+            (false, true) => self.provider.settings().api_key,
+            (true, true) => self.provider.settings().missing_both,
+        };
+        ProviderEnablement::Disabled { missing_settings }
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum InferenceStatus {
+fn valid_provider_base_url(value: &str) -> bool {
+    value.parse::<Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.authority().is_some_and(|authority| {
+                !authority.as_str().contains('@') && !matches!(authority.host(), "" | "[]")
+            })
+            && uri.query().is_none()
+            && !value.contains('#')
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderEnablement {
     Enabled,
-    MissingGatewayKeys,
-    MissingProviderKey,
-    MissingBoth,
+    /// Comma-and-space separated environment variable names, gateway keys first.
+    Disabled {
+        missing_settings: &'static str,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,16 +430,13 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
-    pub(crate) fn inference_status(&self) -> InferenceStatus {
-        match (
-            self.gateway.api_keys.is_empty(),
-            self.providers.openai.api_key().is_none(),
-        ) {
-            (false, false) => InferenceStatus::Enabled,
-            (true, false) => InferenceStatus::MissingGatewayKeys,
-            (false, true) => InferenceStatus::MissingProviderKey,
-            (true, true) => InferenceStatus::MissingBoth,
-        }
+    pub(crate) fn openai_enablement(&self) -> ProviderEnablement {
+        self.providers.openai.enablement(&self.gateway)
+    }
+
+    #[allow(dead_code)] // Wired into the inference route in a later commit.
+    pub(crate) fn anthropic_enablement(&self) -> ProviderEnablement {
+        self.providers.anthropic.enablement(&self.gateway)
     }
 
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
@@ -383,9 +508,11 @@ impl Config {
             parse_gateway_keys,
         )?;
         config.providers.openai.apply_env_overrides(&lookup)?;
+        config.providers.anthropic.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
+        config.providers.anthropic.validate()?;
         Ok(config)
     }
 
@@ -608,33 +735,68 @@ mod tests {
             format!("{:?}", example.logging),
             format!("{:?}", defaults.logging)
         );
+        assert_provider_defaults(&example.providers.openai, &defaults.providers.openai);
+        assert_provider_defaults(&example.providers.anthropic, &defaults.providers.anthropic);
     }
 
     #[test]
     fn env_example_is_valid_and_matches_the_built_in_defaults() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.env.example");
         let input = fs::read_to_string(path).unwrap();
-        let pairs: Vec<(&str, &str)> = input
+        let pairs: Vec<_> = input
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
             .map(|line| line.split_once('=').unwrap())
             .collect();
-        // Every documented variable must be one Narada reads.
-        let known = [
-            "NARADA_SERVER_HOST",
-            "NARADA_SERVER_PORT",
-            "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
-            "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
-            "NARADA_LOGGING_LEVEL",
-            "NARADA_LOGGING_FORMAT",
-        ];
-        let mut names: Vec<_> = pairs.iter().map(|(name, _)| *name).collect();
-        names.sort_unstable();
-        let mut expected = known.to_vec();
-        expected.sort_unstable();
-        assert_eq!(names, expected);
+        let mut active_names: Vec<_> = pairs.iter().map(|(name, _)| *name).collect();
+        active_names.sort_unstable();
+        assert_eq!(
+            active_names,
+            [
+                "NARADA_LOGGING_FORMAT",
+                "NARADA_LOGGING_LEVEL",
+                "NARADA_SERVER_HOST",
+                "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
+                "NARADA_SERVER_PORT",
+                "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
+            ]
+        );
 
+        let commented: Vec<_> = input
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .filter(|line| line.starts_with("NARADA_"))
+            .map(|line| line.split_once('=').unwrap())
+            .collect();
+        let secret_names = [
+            "NARADA_GATEWAY_API_KEYS",
+            "NARADA_OPENAI_API_KEY",
+            "NARADA_ANTHROPIC_API_KEY",
+        ];
+        let provider_names = [
+            "NARADA_OPENAI_BASE_URL",
+            "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+            "NARADA_ANTHROPIC_BASE_URL",
+            "NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
+        ];
+        let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
+        let mut expected = [secret_names.as_slice(), provider_names.as_slice()].concat();
+        commented_names.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(commented_names, expected);
+
+        let default_overrides: Vec<_> = commented
+            .into_iter()
+            .filter(|(name, _)| provider_names.contains(name))
+            .collect();
+        let defaults_from_env = Config::load_with_env(None, env_from(&default_overrides)).unwrap();
         let config = Config::load_with_env(None, env_from(&pairs)).unwrap();
         let defaults = Config::default();
         assert_eq!(config.server.address(), defaults.server.address());
@@ -650,6 +812,26 @@ mod tests {
             format!("{:?}", config.logging),
             format!("{:?}", defaults.logging)
         );
+        for example in [config, defaults_from_env] {
+            assert_provider_defaults(&example.providers.openai, &defaults.providers.openai);
+            assert_provider_defaults(&example.providers.anthropic, &defaults.providers.anthropic);
+            assert!(example.gateway.api_keys.is_empty());
+        }
+    }
+
+    fn assert_provider_defaults(example: &ProviderConfig, defaults: &ProviderConfig) {
+        assert_eq!(example.base_url(), defaults.base_url());
+        assert_eq!(example.connect_timeout(), defaults.connect_timeout());
+        assert_eq!(
+            example.response_header_timeout(),
+            defaults.response_header_timeout()
+        );
+        assert_eq!(example.pool_idle_timeout(), defaults.pool_idle_timeout());
+        assert_eq!(
+            example.pool_max_idle_per_host(),
+            defaults.pool_max_idle_per_host()
+        );
+        assert!(example.api_key().is_none());
     }
 
     /// Loads `contents` from a temporary file named after `test`.
@@ -677,7 +859,192 @@ mod tests {
         assert_eq!(openai.pool_idle_timeout(), Duration::from_secs(90));
         assert_eq!(openai.pool_max_idle_per_host(), 32);
         assert!(openai.api_key().is_none());
+        let anthropic = &config.providers.anthropic;
+        assert_eq!(anthropic.base_url(), "https://api.anthropic.com");
+        assert_eq!(anthropic.connect_timeout(), Duration::from_secs(10));
+        assert_eq!(
+            anthropic.response_header_timeout(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(anthropic.pool_idle_timeout(), Duration::from_secs(90));
+        assert_eq!(anthropic.pool_max_idle_per_host(), 32);
+        assert!(anthropic.api_key().is_none());
         assert!(config.gateway.api_keys.is_empty());
+    }
+
+    #[test]
+    fn partial_provider_tables_use_their_own_defaults() {
+        let config = load_file(
+            "partial-provider-settings",
+            "[providers.openai]\nconnect_timeout_seconds = 11\n             [providers.anthropic]\npool_max_idle_per_host = 7",
+            no_env,
+        )
+        .unwrap();
+        let mut defaults = Config::default();
+        defaults.providers.openai.connect_timeout_seconds = 11;
+        defaults.providers.anthropic.pool_max_idle_per_host = 7;
+        assert_provider_defaults(&config.providers.openai, &defaults.providers.openai);
+        assert_provider_defaults(&config.providers.anthropic, &defaults.providers.anthropic);
+    }
+
+    #[test]
+    fn anthropic_environment_overrides_file_settings_at_both_bounds() {
+        let input = r#"
+            [providers.anthropic]
+            base_url = "https://file.example/"
+            connect_timeout_seconds = 2
+            response_header_timeout_seconds = 3
+            pool_idle_timeout_seconds = 4
+            pool_max_idle_per_host = 5
+        "#;
+        let config = load_file("anthropic-from-file", input, no_env).unwrap();
+        let anthropic = &config.providers.anthropic;
+        assert_eq!(anthropic.base_url(), "https://file.example");
+        assert_eq!(anthropic.connect_timeout(), Duration::from_secs(2));
+        assert_eq!(anthropic.response_header_timeout(), Duration::from_secs(3));
+        assert_eq!(anthropic.pool_idle_timeout(), Duration::from_secs(4));
+        assert_eq!(anthropic.pool_max_idle_per_host(), 5);
+
+        let max_key: String = ('!'..='~').cycle().take(1024).collect();
+        for (url, normalized_url, key, connect, headers, idle, pool_max) in [
+            (
+                "http://[::1]:8080/",
+                "http://[::1]:8080",
+                ",",
+                "1",
+                "1",
+                "1",
+                "0",
+            ),
+            (
+                "https://upstream.example//",
+                "https://upstream.example/",
+                max_key.as_str(),
+                "300",
+                "3600",
+                "3600",
+                "1024",
+            ),
+        ] {
+            let config = load_file(
+                "anthropic-overrides",
+                input,
+                env_from(&[
+                    ("NARADA_ANTHROPIC_BASE_URL", url),
+                    ("NARADA_ANTHROPIC_API_KEY", key),
+                    ("NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS", connect),
+                    ("NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS", headers),
+                    ("NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS", idle),
+                    ("NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST", pool_max),
+                ]),
+            )
+            .unwrap();
+            let anthropic = &config.providers.anthropic;
+            assert_eq!(anthropic.base_url(), normalized_url);
+            assert_eq!(anthropic.api_key().unwrap().expose(), key);
+            assert_eq!(
+                anthropic.connect_timeout().as_secs(),
+                connect.parse::<u64>().unwrap()
+            );
+            assert_eq!(
+                anthropic.response_header_timeout().as_secs(),
+                headers.parse::<u64>().unwrap()
+            );
+            assert_eq!(
+                anthropic.pool_idle_timeout().as_secs(),
+                idle.parse::<u64>().unwrap()
+            );
+            assert_eq!(
+                anthropic.pool_max_idle_per_host(),
+                pool_max.parse::<usize>().unwrap()
+            );
+            assert_provider_defaults(
+                &config.providers.openai,
+                &Config::default().providers.openai,
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_numeric_settings_reject_invalid_bounds_and_forms() {
+        for (field, name, below, above, expected) in [
+            (
+                "connect_timeout_seconds",
+                "NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS",
+                "0",
+                "301",
+                "an integer from 1 to 300",
+            ),
+            (
+                "response_header_timeout_seconds",
+                "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
+                "0",
+                "3601",
+                "an integer from 1 to 3600",
+            ),
+            (
+                "pool_idle_timeout_seconds",
+                "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
+                "0",
+                "3601",
+                "an integer from 1 to 3600",
+            ),
+            (
+                "pool_max_idle_per_host",
+                "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
+                "-1",
+                "1025",
+                "an integer from 0 to 1024",
+            ),
+        ] {
+            for value in [
+                below,
+                above,
+                "",
+                "-1",
+                "1.5",
+                " 12",
+                "numeric-placeholder",
+                "18446744073709551616",
+            ] {
+                let error = Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err();
+                if value.parse::<u64>().is_ok() {
+                    // Parsed but out of range: reported against the setting,
+                    // exactly as for OpenAI.
+                    assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                    assert!(
+                        error
+                            .to_string()
+                            .contains(&format!("providers.anthropic.{field}"))
+                    );
+                } else {
+                    assert_invalid_anthropic_env(&error, name, expected);
+                }
+                if !value.is_empty() && value != "0" {
+                    assert_omits_value(&error, value);
+                }
+            }
+
+            let input = format!("[providers.anthropic]\n{field} = {above}");
+            let error = load_file("anthropic-invalid-bound", &input, no_env).unwrap_err();
+            assert!(matches!(error, ConfigError::InvalidSetting(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("providers.anthropic.{field}"))
+            );
+            assert_omits_value(&error, above);
+        }
+    }
+
+    fn assert_invalid_anthropic_env(error: &ConfigError, name: &str, expected: &str) {
+        assert!(
+            matches!(error, ConfigError::InvalidEnv { name: reported, .. } if *reported == name)
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("invalid value for {name}; expected {expected}")
+        );
     }
 
     #[test]
@@ -827,6 +1194,19 @@ mod tests {
                 assert!(error.to_string().contains("providers.openai.base_url"));
                 assert_omits_value(&error, "url-sentinel");
             }
+
+            let error =
+                Config::load_with_env(None, env_from(&[("NARADA_ANTHROPIC_BASE_URL", value)]))
+                    .unwrap_err();
+            assert!(matches!(error, ConfigError::InvalidSetting(_)));
+            assert!(error.to_string().contains("providers.anthropic.base_url"));
+            assert_omits_value(&error, "url-sentinel");
+
+            let input = format!("[providers.anthropic]\nbase_url = '{value}'");
+            let error = load_file("anthropic-invalid-base-url", &input, no_env).unwrap_err();
+            assert!(matches!(error, ConfigError::InvalidSetting(_)));
+            assert!(error.to_string().contains("providers.anthropic.base_url"));
+            assert_omits_value(&error, "url-sentinel");
         }
     }
 
@@ -925,6 +1305,11 @@ mod tests {
             ));
             assert!(error.to_string().contains("1 to 1024 visible ASCII"));
             assert_omits_value(&error, sentinel);
+
+            let name = "NARADA_ANTHROPIC_API_KEY";
+            let error = Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err();
+            assert_invalid_anthropic_env(&error, name, "1 to 1024 visible ASCII characters");
+            assert_omits_value(&error, sentinel);
         }
     }
 
@@ -938,6 +1323,12 @@ mod tests {
             "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
             "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
             "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+            "NARADA_ANTHROPIC_API_KEY",
+            "NARADA_ANTHROPIC_BASE_URL",
+            "NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
+            "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
         ] {
             let error = Config::load_with_env(None, |key| {
                 if key == name {
@@ -960,6 +1351,8 @@ mod tests {
             "gateway.api_keys = ['toml-sentinel-placeholder']",
             "[providers.openai]\napi_key = 'toml-sentinel-placeholder'",
             "providers.openai.api_key = 'toml-sentinel-placeholder'",
+            "[providers.anthropic]\napi_key = 'toml-sentinel-placeholder'",
+            "providers.anthropic.api_key = 'toml-sentinel-placeholder'",
             "[providers]\nunknown = 'toml-sentinel-placeholder'",
             "[providers.openai]\nunknown = 'toml-sentinel-placeholder'",
         ] {
@@ -980,31 +1373,55 @@ mod tests {
                     "NARADA_GATEWAY_API_KEYS",
                     "first-gateway-placeholder,second-gateway-placeholder",
                 ),
-                ("NARADA_OPENAI_API_KEY", "provider-placeholder"),
+                ("NARADA_OPENAI_API_KEY", "openai-key-placeholder"),
+                ("NARADA_ANTHROPIC_API_KEY", "anthropic-key-placeholder"),
             ]),
         )
         .unwrap();
         let key = config.providers.openai.api_key().unwrap().clone();
         assert_eq!(format!("{key:?}"), "Secret(<redacted>)");
-        assert_eq!(key.expose(), "provider-placeholder");
+        assert_eq!(key.expose(), "openai-key-placeholder");
         for debug in [format!("{config:?}"), format!("{config:#?}")] {
-            assert_eq!(debug.matches("Secret(<redacted>)").count(), 3);
+            assert_eq!(debug.matches("Secret(<redacted>)").count(), 4);
             assert!(!debug.contains("placeholder"));
         }
     }
 
     #[test]
-    fn inference_status_requires_both_gateway_and_provider_keys() {
+    fn provider_enablement_is_independent_and_requires_gateway_keys() {
+        use ProviderEnablement::{Disabled, Enabled};
+
         let gateway = ("NARADA_GATEWAY_API_KEYS", "gateway-key-placeholder");
-        let provider = ("NARADA_OPENAI_API_KEY", "provider-key-placeholder");
-        for (pairs, status) in [
-            ([].as_slice(), InferenceStatus::MissingBoth),
-            ([gateway].as_slice(), InferenceStatus::MissingProviderKey),
-            ([provider].as_slice(), InferenceStatus::MissingGatewayKeys),
-            ([gateway, provider].as_slice(), InferenceStatus::Enabled),
+        let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
+        let anthropic = ("NARADA_ANTHROPIC_API_KEY", "anthropic-key-placeholder");
+        let no_gateway = Disabled {
+            missing_settings: "NARADA_GATEWAY_API_KEYS",
+        };
+        let no_openai = Disabled {
+            missing_settings: "NARADA_OPENAI_API_KEY",
+        };
+        let no_anthropic = Disabled {
+            missing_settings: "NARADA_ANTHROPIC_API_KEY",
+        };
+        let no_gateway_or_openai = Disabled {
+            missing_settings: "NARADA_GATEWAY_API_KEYS, NARADA_OPENAI_API_KEY",
+        };
+        let no_gateway_or_anthropic = Disabled {
+            missing_settings: "NARADA_GATEWAY_API_KEYS, NARADA_ANTHROPIC_API_KEY",
+        };
+        for (pairs, openai_status, anthropic_status) in [
+            ([].as_slice(), no_gateway_or_openai, no_gateway_or_anthropic),
+            ([gateway].as_slice(), no_openai, no_anthropic),
+            ([openai].as_slice(), no_gateway, no_gateway_or_anthropic),
+            ([anthropic].as_slice(), no_gateway_or_openai, no_gateway),
+            ([gateway, openai].as_slice(), Enabled, no_anthropic),
+            ([gateway, anthropic].as_slice(), no_openai, Enabled),
+            ([openai, anthropic].as_slice(), no_gateway, no_gateway),
+            ([gateway, openai, anthropic].as_slice(), Enabled, Enabled),
         ] {
             let config = Config::load_with_env(None, env_from(pairs)).unwrap();
-            assert_eq!(config.inference_status(), status);
+            assert_eq!(config.openai_enablement(), openai_status);
+            assert_eq!(config.anthropic_enablement(), anthropic_status);
         }
     }
 
