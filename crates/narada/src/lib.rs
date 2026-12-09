@@ -1,5 +1,7 @@
 //! Narada's executable and management HTTP endpoints.
 
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+mod auth;
 mod cli;
 mod config;
 mod error;
