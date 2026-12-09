@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     body::Body,
@@ -7,7 +7,9 @@ use axum::{
 
 use crate::REQUEST_ID_HEADER;
 
-const UPSTREAM_REQUEST_ID_HEADER: &str = "x-upstream-request-id";
+use super::headers::{connection_headers, forward_headers, forward_response_headers};
+
+const OPENAI_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER);
 
 const REQUEST_HEADERS: &[&str] = &[
     "content-type",
@@ -83,39 +85,9 @@ impl OpenAi {
 }
 
 pub(crate) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
-    let hop_by_hop = connection_headers(upstream);
-    let mut headers = forward_headers(upstream, &hop_by_hop, |name| {
+    forward_response_headers(upstream, OPENAI_REQUEST_ID_HEADER, |name| {
         RESPONSE_HEADERS.contains(&name) || name.starts_with("x-ratelimit-")
-    });
-    if !hop_by_hop.contains(&HeaderName::from_static(REQUEST_ID_HEADER)) {
-        for id in upstream.get_all(REQUEST_ID_HEADER) {
-            headers.append(UPSTREAM_REQUEST_ID_HEADER, id.clone());
-        }
-    }
-    headers
-}
-
-fn forward_headers(
-    headers: &HeaderMap,
-    hop_by_hop: &HashSet<HeaderName>,
-    allowed: impl Fn(&str) -> bool,
-) -> HeaderMap {
-    let mut forwarded = HeaderMap::new();
-    for (name, value) in headers {
-        if allowed(name.as_str()) && !hop_by_hop.contains(name) {
-            forwarded.append(name.clone(), value.clone());
-        }
-    }
-    forwarded
-}
-
-fn connection_headers(headers: &HeaderMap) -> HashSet<HeaderName> {
-    headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .flat_map(|value| value.as_bytes().split(|byte| *byte == b','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim_ascii()).ok())
-        .collect()
+    })
 }
 
 #[cfg(test)]
@@ -124,17 +96,7 @@ mod tests {
 
     use super::*;
 
-    const HOP_BY_HOP: &[&str] = &[
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ];
+    use super::super::headers::{HOP_BY_HOP, UPSTREAM_REQUEST_ID_HEADER};
 
     #[test]
     fn builds_a_post_with_only_the_allowed_client_headers_and_generated_headers() {
