@@ -16,13 +16,20 @@ use std::{
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const SETTINGS: [&str; 6] = [
+const SETTINGS: [&str; 13] = [
     "NARADA_SERVER_HOST",
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
     "NARADA_LOGGING_LEVEL",
     "NARADA_LOGGING_FORMAT",
+    "NARADA_GATEWAY_API_KEYS",
+    "NARADA_OPENAI_API_KEY",
+    "NARADA_OPENAI_BASE_URL",
+    "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+    "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+    "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+    "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -113,11 +120,16 @@ impl Server {
         }
     }
 
-    /// Sends a raw HTTP/1.1 request on a new connection and reads the response.
-    fn send(&self, request: &[u8]) -> Response {
-        let mut stream = TcpStream::connect_timeout(&self.address, TIMEOUT).unwrap();
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect_timeout(&self.address, TIMEOUT).unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        stream
+    }
+
+    /// Sends a raw HTTP/1.1 request on a new connection and reads the response.
+    fn send(&self, request: &[u8]) -> Response {
+        let mut stream = self.connect();
         stream.write_all(request).unwrap();
         let mut raw = String::new();
         stream.read_to_string(&mut raw).unwrap();
@@ -384,4 +396,161 @@ fn a_port_in_use_fails_startup_with_context() {
         log.contains(&format!("cannot bind HTTP listener to 127.0.0.1:{port}")),
         "{log}"
     );
+}
+
+fn read_head(stream: &mut impl BufRead) -> String {
+    let mut head = String::new();
+    loop {
+        assert_ne!(stream.read_line(&mut head).unwrap(), 0);
+        if head.ends_with("\r\n\r\n") {
+            return head;
+        }
+    }
+}
+
+fn read_chunk(stream: &mut impl BufRead) -> Vec<u8> {
+    let mut length = String::new();
+    assert_ne!(stream.read_line(&mut length).unwrap(), 0);
+    let mut chunk = vec![0; usize::from_str_radix(length.trim(), 16).unwrap()];
+    stream.read_exact(&mut chunk).unwrap();
+    let mut crlf = [0; 2];
+    stream.read_exact(&mut crlf).unwrap();
+    assert_eq!(&crlf, b"\r\n");
+    chunk
+}
+
+#[test]
+fn streams_chat_completions_over_tcp_and_exits_cleanly_on_sigterm() {
+    const GATEWAY_KEY: &str = "placeholder-gateway-key-sentinel";
+    const PROVIDER_KEY: &str = "placeholder-provider-key-sentinel";
+    const UPLOAD: &str = r#"{"model":"request-body-sentinel","stream":true}"#;
+    const FIRST: &str = "data: response-body-sentinel\n\n";
+    const LAST: &str = "data: [DONE]\n\n";
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = Server::start(&[
+        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+        ("NARADA_OPENAI_API_KEY", PROVIDER_KEY),
+        ("NARADA_OPENAI_BASE_URL", &base_url),
+    ]);
+
+    let unauthorized = server.send(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(unauthorized.status, 401);
+    assert_eq!(unauthorized.header("www-authenticate"), Some("Bearer"));
+    assert_eq!(unauthorized.json()["error"]["code"], "unauthorized");
+
+    let (release, proceed) = mpsc::channel();
+    let mock = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("authorization: Bearer {PROVIDER_KEY}\r\n")));
+        assert!(!head.contains(GATEWAY_KEY));
+        let mut upload = vec![0; UPLOAD.len()];
+        stream.read_exact(&mut upload).unwrap();
+        assert_eq!(upload, UPLOAD.as_bytes());
+        let stream = stream.get_mut();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\
+             X-Request-ID: upstream-id-sentinel\r\n\r\n{:x}\r\n{FIRST}\r\n",
+            FIRST.len()
+        )
+        .unwrap();
+        proceed.recv_timeout(TIMEOUT).unwrap();
+        write!(stream, "{:x}\r\n{LAST}\r\n0\r\n\r\n", LAST.len()).unwrap();
+    });
+
+    let mut stream = BufReader::new(server.connect());
+    write!(
+        stream.get_mut(),
+        "POST /v1/chat/completions?query-sentinel=1 HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\n\
+         Authorization: Bearer {GATEWAY_KEY}\r\nContent-Type: application/json\r\n\
+         OpenAI-Project: header-sentinel\r\nContent-Length: {}\r\n\r\n{UPLOAD}",
+        UPLOAD.len()
+    )
+    .unwrap();
+    let head = Response::parse(&read_head(&mut stream));
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-type"), Some("text/event-stream"));
+    assert_eq!(
+        head.header("x-upstream-request-id"),
+        Some("upstream-id-sentinel")
+    );
+
+    let mut first = Vec::new();
+    while first.len() < FIRST.len() {
+        let chunk = read_chunk(&mut stream);
+        assert!(!chunk.is_empty());
+        first.extend(chunk);
+    }
+    assert_eq!(first, FIRST.as_bytes());
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    loop {
+        let chunk = read_chunk(&mut stream);
+        if chunk.is_empty() {
+            break;
+        }
+        rest.extend(chunk);
+    }
+    assert_eq!(rest, LAST.as_bytes());
+    mock.join().unwrap();
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0));
+    assert!(!log.join("\n").contains("sentinel"));
+    let events = json_lines(&log);
+    let exchanges: Vec<_> = events
+        .iter()
+        .filter(|event| event["fields"]["provider"] == "openai")
+        .collect();
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0]["fields"]["request_id"], head.request_id());
+    assert_eq!(exchanges[0]["fields"]["upstream_status"], 200);
+}
+
+#[test]
+fn missing_credentials_disable_chat_completions_and_name_only_the_missing_settings() {
+    const GATEWAY: &str = "NARADA_GATEWAY_API_KEYS";
+    const PROVIDER: &str = "NARADA_OPENAI_API_KEY";
+    for (settings, missing) in [
+        (&[][..], vec![GATEWAY, PROVIDER]),
+        (
+            &[(GATEWAY, "placeholder-gateway-key-sentinel")][..],
+            vec![PROVIDER],
+        ),
+        (
+            &[(PROVIDER, "placeholder-provider-key-sentinel")][..],
+            vec![GATEWAY],
+        ),
+    ] {
+        let server = Server::start(settings);
+        let response = server.send(
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(response.status, 404);
+        assert_eq!(response.json()["error"]["code"], "not_found");
+
+        let (status, log) = server.stop("TERM");
+        assert_eq!(status.code(), Some(0));
+        assert!(!log.join("\n").contains("sentinel"));
+        let events = json_lines(&log);
+        let disabled: Vec<_> = events
+            .iter()
+            .filter(|event| event["fields"]["message"] == "Inference disabled")
+            .collect();
+        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled[0]["level"], "INFO");
+        assert_eq!(
+            disabled[0]["fields"]["missing_settings"],
+            missing.join(", ")
+        );
+    }
 }

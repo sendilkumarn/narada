@@ -11,12 +11,17 @@ use axum::{Router, serve::Listener};
 use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
-    config::ServerConfig,
-    routes::{self, Readiness},
+    auth::GatewayKeys,
+    config::{Config, InferenceStatus, Secret},
+    providers::openai::OpenAi,
+    routes::{self, Inference, Readiness},
     shutdown,
+    transport::{Transport, TransportSettings},
 };
 
-pub(crate) async fn run(config: &ServerConfig) -> Result<()> {
+pub(crate) async fn run(config: &Config) -> Result<()> {
+    let inference = configure_inference(config)?;
+    let config = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
     let address = config.address();
     let listener = TcpListener::bind(address)
@@ -24,7 +29,7 @@ pub(crate) async fn run(config: &ServerConfig) -> Result<()> {
         .with_context(|| format!("cannot bind HTTP listener to {address}"))?;
 
     let readiness = Readiness::default();
-    let app = routes::router(readiness.clone(), config.max_request_body_bytes);
+    let app = routes::router(readiness.clone(), config.max_request_body_bytes, inference);
     tracing::info!(%address, "HTTP listener bound");
     serve(
         listener,
@@ -35,6 +40,33 @@ pub(crate) async fn run(config: &ServerConfig) -> Result<()> {
     )
     .await
     .context("HTTP server failed")
+}
+
+fn configure_inference(config: &Config) -> Result<Option<Inference>> {
+    let missing_settings = match config.inference_status() {
+        InferenceStatus::Enabled => {
+            let openai = &config.providers.openai;
+            let key = openai
+                .api_key()
+                .context("enabled inference requires NARADA_OPENAI_API_KEY")?;
+            let adapter = OpenAi::new(openai.base_url(), key.expose())
+                .context("cannot configure OpenAI adapter")?;
+            let transport = Transport::new(&TransportSettings {
+                connect_timeout: openai.connect_timeout(),
+                response_header_timeout: openai.response_header_timeout(),
+                pool_idle_timeout: openai.pool_idle_timeout(),
+                pool_max_idle_per_host: openai.pool_max_idle_per_host(),
+            })
+            .context("cannot initialize upstream transport")?;
+            let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
+            return Ok(Some(Inference::new(adapter, transport, keys)));
+        }
+        InferenceStatus::MissingGatewayKeys => "NARADA_GATEWAY_API_KEYS",
+        InferenceStatus::MissingProviderKey => "NARADA_OPENAI_API_KEY",
+        InferenceStatus::MissingBoth => "NARADA_GATEWAY_API_KEYS, NARADA_OPENAI_API_KEY",
+    };
+    tracing::info!(missing_settings, "Inference disabled");
+    Ok(None)
 }
 
 async fn serve<L: Listener>(
@@ -252,7 +284,7 @@ mod tests {
     async fn the_management_router_reports_ready_while_serving() {
         let (mut client, listener, _) = test_transport::connection();
         let readiness = Readiness::default();
-        let app = routes::router(readiness.clone(), 1024);
+        let app = routes::router(readiness.clone(), 1024, None);
         let (stop, signal) = oneshot::channel();
         let server = tokio::spawn(serve(
             listener,

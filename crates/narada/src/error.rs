@@ -10,6 +10,9 @@ pub(crate) enum GatewayError {
     MethodNotAllowed,
     RequestBodyTooLarge,
     Unauthorized,
+    UpstreamUnavailable,
+    UpstreamTimeout,
+    UpstreamError,
 }
 
 #[derive(Serialize)]
@@ -23,9 +26,13 @@ struct ErrorDetails {
     message: &'static str,
 }
 
-impl IntoResponse for GatewayError {
-    fn into_response(self) -> Response {
-        let (status, code, message) = match self {
+impl GatewayError {
+    pub(crate) fn code(&self) -> &'static str {
+        self.details().1
+    }
+
+    fn details(&self) -> (StatusCode, &'static str, &'static str) {
+        match self {
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Route not found"),
             Self::MethodNotAllowed => (
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -42,7 +49,28 @@ impl IntoResponse for GatewayError {
                 "unauthorized",
                 "Missing or invalid gateway API key",
             ),
-        };
+            Self::UpstreamUnavailable => (
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "Upstream is unavailable",
+            ),
+            Self::UpstreamTimeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Upstream response timed out",
+            ),
+            Self::UpstreamError => (
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Upstream protocol error",
+            ),
+        }
+    }
+}
+
+impl IntoResponse for GatewayError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = self.details();
         let mut response = (
             status,
             Json(ErrorEnvelope {
@@ -96,6 +124,27 @@ mod tests {
                 "unauthorized",
                 "Missing or invalid gateway API key",
                 Some("Bearer"),
+            ),
+            (
+                GatewayError::UpstreamUnavailable,
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                "Upstream is unavailable",
+                None,
+            ),
+            (
+                GatewayError::UpstreamTimeout,
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "Upstream response timed out",
+                None,
+            ),
+            (
+                GatewayError::UpstreamError,
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Upstream protocol error",
+                None,
             ),
         ] {
             let response = error.into_response();

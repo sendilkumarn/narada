@@ -1,4 +1,7 @@
 mod health;
+mod inference;
+
+pub(crate) use inference::Inference;
 
 use std::{
     sync::{
@@ -21,7 +24,7 @@ use uuid::Uuid;
 
 use crate::error::GatewayError;
 
-const REQUEST_ID_HEADER: &str = "x-request-id";
+use crate::REQUEST_ID_HEADER;
 
 #[derive(Clone, Default)]
 pub(crate) struct Readiness(Arc<AtomicBool>);
@@ -36,8 +39,12 @@ impl Readiness {
     }
 }
 
-pub(crate) fn router(readiness: Readiness, max_request_body_bytes: usize) -> Router {
-    with_middleware(
+pub(crate) fn router(
+    readiness: Readiness,
+    max_request_body_bytes: usize,
+    inference: Option<Inference>,
+) -> Router {
+    let mut app = with_body_limit(
         Router::new()
             .route("/health", get(health::health))
             .route("/ready", get(health::ready))
@@ -46,16 +53,40 @@ pub(crate) fn router(readiness: Readiness, max_request_body_bytes: usize) -> Rou
             .method_not_allowed_fallback(|| async { GatewayError::MethodNotAllowed })
             .with_state(readiness),
         max_request_body_bytes,
-    )
+    );
+    if let Some(inference) = inference {
+        app = app.merge(inference.router(max_request_body_bytes));
+    }
+    app.layer(middleware::from_fn(observe_request))
 }
 
-fn with_middleware(router: Router, max_request_body_bytes: usize) -> Router {
+fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
     router
-        // The global limit also applies to streamed consumers and is the
+        // The limit also applies to streamed consumers and is the
         // configured bound for Axum extractors.
         .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(max_request_body_bytes))
-        .layer(middleware::from_fn(observe_request))
+        .layer(middleware::from_fn(normalize_body_limit))
+}
+
+async fn normalize_body_limit(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response
+            .extensions()
+            .get::<inference::NativeResponse>()
+            .is_none()
+    {
+        *response.body_mut() = GatewayError::RequestBodyTooLarge
+            .into_response()
+            .into_body();
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    response
 }
 
 async fn observe_request(mut request: Request, next: Next) -> Response {
@@ -86,16 +117,6 @@ async fn observe_request(mut request: Request, next: Next) -> Response {
     let route = request.extensions().get::<MatchedPath>().cloned();
 
     let mut response = next.run(request).await;
-    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        *response.body_mut() = GatewayError::RequestBodyTooLarge
-            .into_response()
-            .into_body();
-        response.headers_mut().remove(header::CONTENT_LENGTH);
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-    }
     if let Some(value) = request_id_header {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
@@ -113,11 +134,7 @@ async fn observe_request(mut request: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Arc, Mutex},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use axum::{
         Extension,
@@ -134,7 +151,10 @@ mod tests {
     use tracing::instrument::WithSubscriber;
 
     use super::*;
-    use crate::server::test_transport::connection;
+    use crate::{
+        server::test_transport::connection,
+        test_logs::{LogBuffer, is_isolated_child},
+    };
 
     async fn request(app: &Router, method: Method, path: &str) -> Response {
         let request = HttpRequest::builder()
@@ -160,7 +180,7 @@ mod tests {
     #[tokio::test]
     async fn probes_and_version_follow_their_contracts() {
         let readiness = Readiness::default();
-        let app = router(readiness.clone(), 32);
+        let app = router(readiness.clone(), 32, None);
 
         for (path, status, body) in [
             ("/health", StatusCode::OK, json!({"status": "ok"})),
@@ -191,7 +211,7 @@ mod tests {
 
     #[tokio::test]
     async fn routing_errors_include_an_id_and_preserve_allowed_methods() {
-        let app = router(Readiness::default(), 32);
+        let app = router(Readiness::default(), 32, None);
 
         let missing = request(&app, Method::GET, "/absent").await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
@@ -214,7 +234,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_length_limit_applies_before_routing_fallbacks() {
-        let app = router(Readiness::default(), 4);
+        let app = router(Readiness::default(), 4, None);
         for path in ["/health", "/absent"] {
             let request = HttpRequest::get(path)
                 .header(header::CONTENT_LENGTH, "5")
@@ -236,7 +256,8 @@ mod tests {
             StatusCode::NO_CONTENT
         }
 
-        let app = with_middleware(Router::new().route("/consume", post(consume)), 4);
+        let app = with_body_limit(Router::new().route("/consume", post(consume)), 4)
+            .layer(middleware::from_fn(observe_request));
         for (chunks, expected_status) in [
             ("2\r\n12\r\n2\r\n34\r\n0\r\n\r\n", "204"),
             ("2\r\n12\r\n3\r\n345\r\n0\r\n\r\n", "413"),
@@ -276,46 +297,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for LogBuffer {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Reruns the named test alone in a child test process and reports whether
-    /// the caller is that child.
-    ///
-    /// Tracing caches callsite interest process-wide. While a test's scoped
-    /// subscriber is the only registered dispatcher, a concurrent test thread
-    /// that first reaches a callsite caches its interest from that thread's
-    /// no-op default, which silently drops the scoped subscriber's events.
-    fn is_isolated_child(test: &str) -> bool {
-        const CHILD: &str = "NARADA_ISOLATED_TEST";
-        if std::env::var_os(CHILD).is_some() {
-            return true;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed"),
-            "isolated test failed\n{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        false
-    }
-
     #[tokio::test]
     async fn request_logs_use_generated_ids_and_matched_routes() {
         async fn route(Extension(id): Extension<Uuid>, headers: HeaderMap) -> &'static str {
@@ -327,12 +308,8 @@ mod tests {
             return;
         }
         let log = LogBuffer::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(move || writer.clone())
-            .finish();
-        let app = with_middleware(Router::new().route("/items/{item}", post(route)), 128);
+        let app = with_body_limit(Router::new().route("/items/{item}", post(route)), 128)
+            .layer(middleware::from_fn(observe_request));
         let request = HttpRequest::post("/items/path-sentinel?query-sentinel")
             .header(REQUEST_ID_HEADER, "request-id-sentinel")
             .header(header::AUTHORIZATION, "authorization-sentinel")
@@ -345,19 +322,17 @@ mod tests {
             .uri("/items/path-sentinel")
             .body(Body::empty())
             .unwrap();
-        let subscriber = tracing::Dispatch::new(subscriber);
 
         let (response, rejected) = async {
             let response = app.clone().oneshot(request).await.unwrap();
             let rejected = app.oneshot(extension_method).await.unwrap();
             (response, rejected)
         }
-        .with_subscriber(subscriber)
+        .with_subscriber(log.subscriber())
         .await;
         let id = response_id(&response);
         let rejected_id = response_id(&rejected);
-        let log = log.0.lock().unwrap();
-        let text = std::str::from_utf8(&log).unwrap();
+        let text = log.text();
         let events: Vec<Value> = text
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -380,7 +355,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_requests_to_probes_succeed_without_a_body() {
-        let app = router(Readiness::default(), 32);
+        let app = router(Readiness::default(), 32, None);
         let response = request(&app, Method::HEAD, "/health").await;
         assert_eq!(response.status(), StatusCode::OK);
         response_id(&response);
@@ -394,7 +369,8 @@ mod tests {
             headers[REQUEST_ID_HEADER].to_str().unwrap().to_owned()
         }
 
-        let app = with_middleware(Router::new().route("/echo", get(echo)), 32);
+        let app = with_body_limit(Router::new().route("/echo", get(echo)), 32)
+            .layer(middleware::from_fn(observe_request));
         let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
             let request = HttpRequest::get("/echo")
@@ -416,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_management_route_rejects_other_methods() {
-        let app = router(Readiness::default(), 32);
+        let app = router(Readiness::default(), 32, None);
         for path in ["/health", "/ready", "/version"] {
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 let response = request(&app, method.clone(), path).await;
@@ -439,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_paths_of_any_method_are_not_found() {
-        let app = router(Readiness::default(), 32);
+        let app = router(Readiness::default(), 32, None);
         for (method, path) in [
             (Method::GET, "/"),
             (Method::GET, "/health/"),
@@ -457,7 +433,7 @@ mod tests {
 
     #[tokio::test]
     async fn bodies_within_the_limit_are_accepted() {
-        let app = router(Readiness::default(), 4);
+        let app = router(Readiness::default(), 4, None);
         let request = HttpRequest::get("/health")
             .header(header::CONTENT_LENGTH, "4")
             .body(Body::from("1234"))
@@ -468,7 +444,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_body_response_is_a_consistent_json_document() {
-        let app = router(Readiness::default(), 4);
+        let app = router(Readiness::default(), 4, None);
         let request = HttpRequest::get("/health")
             .header(header::CONTENT_LENGTH, "5")
             .body(Body::from("12345"))

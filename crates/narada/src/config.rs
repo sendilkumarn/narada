@@ -21,7 +21,6 @@ const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
 pub(crate) struct Secret(String);
 
 impl Secret {
-    #[allow(dead_code)] // Wired into the inference route in a later commit.
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -79,7 +78,6 @@ impl Default for OpenAiConfig {
     }
 }
 
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 impl OpenAiConfig {
     pub(crate) fn base_url(&self) -> &str {
         &self.base_url
@@ -198,7 +196,6 @@ impl OpenAiConfig {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Wired into the inference route in a later commit.
 pub(crate) enum InferenceStatus {
     Enabled,
     MissingGatewayKeys,
@@ -305,7 +302,6 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
-    #[allow(dead_code)] // Wired into the inference route in a later commit.
     pub(crate) fn inference_status(&self) -> InferenceStatus {
         match (
             self.gateway.api_keys.is_empty(),
