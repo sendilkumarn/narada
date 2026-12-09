@@ -1,15 +1,23 @@
 //! Narada's executable and management HTTP endpoints.
 
+mod auth;
 mod cli;
 mod config;
 mod error;
+mod providers;
 mod routes;
 mod server;
 mod shutdown;
 mod telemetry;
+mod transport;
+
+#[cfg(test)]
+mod test_logs;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Parse process arguments and run the selected command.
 ///
@@ -26,7 +34,7 @@ pub fn run() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("cannot create the Tokio runtime")?;
-            let result = runtime.block_on(server::run(&config.server));
+            let result = runtime.block_on(server::run(&config));
             // Axum runs each connection in a Tokio task. Dropping the owned
             // runtime cancels any connection still active after the drain.
             drop(runtime);

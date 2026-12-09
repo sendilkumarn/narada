@@ -7,3 +7,10 @@ max_request_body_bytes = 1048576
 [logging]
 level = "info"
 format = "json"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+connect_timeout_seconds = 10
+response_header_timeout_seconds = 600
+pool_idle_timeout_seconds = 90
+pool_max_idle_per_host = 32
