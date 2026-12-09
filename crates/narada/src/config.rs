@@ -1,11 +1,13 @@
 use std::{
+    collections::HashSet,
     env::{self, VarError},
-    fs, io,
+    fmt, fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use axum::http::Uri;
 use serde::{
     Deserialize,
     de::{DeserializeOwned, value::StrDeserializer},
@@ -14,11 +16,194 @@ use thiserror::Error;
 
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
 
+/// A secret string whose debug representation redacts its contents.
+#[derive(Clone)]
+pub(crate) struct Secret(String);
+
+impl Secret {
+    #[allow(dead_code)] // Wired into the inference route in a later commit.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Secret(<redacted>)")
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     pub(crate) logging: LoggingConfig,
+    #[serde(skip)]
+    pub(crate) gateway: GatewayConfig,
+    pub(crate) providers: ProvidersConfig,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GatewayConfig {
+    pub(crate) api_keys: Vec<Secret>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ProvidersConfig {
+    pub(crate) openai: OpenAiConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct OpenAiConfig {
+    base_url: String,
+    #[serde(skip)]
+    api_key: Option<Secret>,
+    connect_timeout_seconds: u64,
+    response_header_timeout_seconds: u64,
+    pool_idle_timeout_seconds: u64,
+    pool_max_idle_per_host: usize,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".to_owned(),
+            api_key: None,
+            connect_timeout_seconds: 10,
+            response_header_timeout_seconds: 600,
+            pool_idle_timeout_seconds: 90,
+            pool_max_idle_per_host: 32,
+        }
+    }
+}
+
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+impl OpenAiConfig {
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn api_key(&self) -> Option<&Secret> {
+        self.api_key.as_ref()
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.connect_timeout_seconds)
+    }
+
+    pub(crate) fn response_header_timeout(&self) -> Duration {
+        Duration::from_secs(self.response_header_timeout_seconds)
+    }
+
+    pub(crate) fn pool_idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.pool_idle_timeout_seconds)
+    }
+
+    pub(crate) fn pool_max_idle_per_host(&self) -> usize {
+        self.pool_max_idle_per_host
+    }
+}
+
+impl OpenAiConfig {
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.base_url,
+            &lookup,
+            "NARADA_OPENAI_BASE_URL",
+            "an absolute HTTP(S) URL with a host and without user info, query, or fragment",
+            |value| Ok::<_, std::convert::Infallible>(value.to_owned()),
+        )?;
+        apply_override(
+            &mut self.api_key,
+            &lookup,
+            "NARADA_OPENAI_API_KEY",
+            "1 to 1024 visible ASCII characters",
+            |value| parse_secret(value, 1, 1024).map(Some),
+        )?;
+        apply_override(
+            &mut self.connect_timeout_seconds,
+            &lookup,
+            "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+            "an integer from 1 to 300",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.response_header_timeout_seconds,
+            &lookup,
+            "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            "an integer from 1 to 3600",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.pool_idle_timeout_seconds,
+            &lookup,
+            "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+            "an integer from 1 to 3600",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.pool_max_idle_per_host,
+            &lookup,
+            "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+            "an integer from 0 to 1024",
+            str::parse,
+        )
+    }
+
+    fn validate(&mut self) -> Result<(), ConfigError> {
+        const BASE_URL_ERROR: ConfigError = ConfigError::InvalidSetting(
+            "providers.openai.base_url must be an absolute HTTP(S) URL with a host and without user info, query, or fragment",
+        );
+        let uri = self.base_url.parse::<Uri>().map_err(|_| BASE_URL_ERROR)?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || !uri.authority().is_some_and(|authority| {
+                !authority.as_str().contains('@') && !matches!(authority.host(), "" | "[]")
+            })
+            || uri.query().is_some()
+            || self.base_url.contains('#')
+        {
+            return Err(BASE_URL_ERROR);
+        }
+        if self.base_url.ends_with('/') {
+            self.base_url.pop();
+        }
+
+        if !(1..=300).contains(&self.connect_timeout_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "providers.openai.connect_timeout_seconds must be between 1 and 300",
+            ));
+        }
+        if !(1..=3600).contains(&self.response_header_timeout_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "providers.openai.response_header_timeout_seconds must be between 1 and 3600",
+            ));
+        }
+        if !(1..=3600).contains(&self.pool_idle_timeout_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "providers.openai.pool_idle_timeout_seconds must be between 1 and 3600",
+            ));
+        }
+        if self.pool_max_idle_per_host > 1024 {
+            return Err(ConfigError::InvalidSetting(
+                "providers.openai.pool_max_idle_per_host must be between 0 and 1024",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+pub(crate) enum InferenceStatus {
+    Enabled,
+    MissingGatewayKeys,
+    MissingProviderKey,
+    MissingBoth,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +305,19 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
+    #[allow(dead_code)] // Wired into the inference route in a later commit.
+    pub(crate) fn inference_status(&self) -> InferenceStatus {
+        match (
+            self.gateway.api_keys.is_empty(),
+            self.providers.openai.api_key().is_none(),
+        ) {
+            (false, false) => InferenceStatus::Enabled,
+            (true, false) => InferenceStatus::MissingGatewayKeys,
+            (false, true) => InferenceStatus::MissingProviderKey,
+            (true, true) => InferenceStatus::MissingBoth,
+        }
+    }
+
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         Self::load_with_env(path, |name| env::var(name))
     }
@@ -181,8 +379,17 @@ impl Config {
             "json or text",
             parse_enum,
         )?;
+        apply_override(
+            &mut config.gateway.api_keys,
+            &lookup,
+            "NARADA_GATEWAY_API_KEYS",
+            "comma-separated, unique keys of 16 to 256 visible ASCII characters each",
+            parse_gateway_keys,
+        )?;
+        config.providers.openai.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
+        config.providers.openai.validate()?;
         Ok(config)
     }
 
@@ -207,6 +414,28 @@ impl Config {
             }
         })
     }
+}
+
+fn parse_secret(value: &str, min: usize, max: usize) -> Result<Secret, ()> {
+    if (min..=max).contains(&value.len()) && value.as_bytes().iter().all(u8::is_ascii_graphic) {
+        Ok(Secret(value.to_owned()))
+    } else {
+        Err(())
+    }
+}
+
+fn parse_gateway_keys(value: &str) -> Result<Vec<Secret>, ()> {
+    let mut seen = HashSet::new();
+    value
+        .split(',')
+        .map(str::trim)
+        .map(|key| {
+            if !seen.insert(key) {
+                return Err(());
+            }
+            parse_secret(key, 16, 256)
+        })
+        .collect()
 }
 
 fn apply_override<T, E>(
@@ -440,6 +669,352 @@ mod tests {
         let result = Config::load_with_env(Some(&file), lookup);
         fs::remove_dir_all(&dir).unwrap();
         result
+    }
+
+    #[test]
+    fn inference_settings_have_built_in_defaults() {
+        let config = Config::load_with_env(None, no_env).unwrap();
+        let openai = &config.providers.openai;
+        assert_eq!(openai.base_url(), "https://api.openai.com/v1");
+        assert_eq!(openai.connect_timeout(), Duration::from_secs(10));
+        assert_eq!(openai.response_header_timeout(), Duration::from_secs(600));
+        assert_eq!(openai.pool_idle_timeout(), Duration::from_secs(90));
+        assert_eq!(openai.pool_max_idle_per_host(), 32);
+        assert!(openai.api_key().is_none());
+        assert!(config.gateway.api_keys.is_empty());
+    }
+
+    #[test]
+    fn openai_table_loads_and_environment_overrides_each_setting() {
+        let input = r#"
+            [providers.openai]
+            base_url = "http://127.0.0.1:8080/v1/"
+            connect_timeout_seconds = 1
+            response_header_timeout_seconds = 1
+            pool_idle_timeout_seconds = 1
+            pool_max_idle_per_host = 0
+        "#;
+        let from_file = load_file("openai-settings", input, no_env).unwrap();
+        let openai = &from_file.providers.openai;
+        assert_eq!(openai.base_url(), "http://127.0.0.1:8080/v1");
+        assert_eq!(openai.connect_timeout(), Duration::from_secs(1));
+        assert_eq!(openai.response_header_timeout(), Duration::from_secs(1));
+        assert_eq!(openai.pool_idle_timeout(), Duration::from_secs(1));
+        assert_eq!(openai.pool_max_idle_per_host(), 0);
+
+        let overridden = load_file(
+            "openai-overrides",
+            input,
+            env_from(&[
+                ("NARADA_OPENAI_BASE_URL", "https://upstream.example/v2/"),
+                ("NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS", "300"),
+                ("NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS", "3600"),
+                ("NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS", "3600"),
+                ("NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST", "1024"),
+            ]),
+        )
+        .unwrap();
+        let openai = &overridden.providers.openai;
+        assert_eq!(openai.base_url(), "https://upstream.example/v2");
+        assert_eq!(openai.connect_timeout(), Duration::from_secs(300));
+        assert_eq!(openai.response_header_timeout(), Duration::from_secs(3600));
+        assert_eq!(openai.pool_idle_timeout(), Duration::from_secs(3600));
+        assert_eq!(openai.pool_max_idle_per_host(), 1024);
+    }
+
+    #[test]
+    fn openai_numeric_settings_reject_values_outside_their_bounds() {
+        for (field, name, invalid_values, maximum) in [
+            (
+                "connect_timeout_seconds",
+                "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+                ["0", "301"],
+                "300",
+            ),
+            (
+                "response_header_timeout_seconds",
+                "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+                ["0", "3601"],
+                "3600",
+            ),
+            (
+                "pool_idle_timeout_seconds",
+                "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+                ["0", "3601"],
+                "3600",
+            ),
+            (
+                "pool_max_idle_per_host",
+                "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+                ["-1", "1025"],
+                "1024",
+            ),
+        ] {
+            for value in invalid_values {
+                let input = format!("[providers.openai]\n{field} = {value}");
+                let error = load_file("openai-bounds", &input, no_env).unwrap_err();
+                if value == "-1" {
+                    assert!(matches!(error, ConfigError::Toml { .. }));
+                } else {
+                    assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                    assert!(error.to_string().contains(field));
+                }
+                assert!(Config::load_with_env(None, env_from(&[(name, value)])).is_err());
+            }
+
+            let input = format!("[providers.openai]\n{field} = {}", invalid_values[1]);
+            load_file(
+                "openai-bounds-repaired",
+                &input,
+                env_from(&[(name, maximum)]),
+            )
+            .unwrap();
+
+            let error =
+                Config::load_with_env(None, env_from(&[(name, "numeric-sentinel")])).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidEnv { name: reported, .. } if reported == name)
+            );
+            assert_omits_value(&error, "numeric-sentinel");
+        }
+    }
+
+    #[test]
+    fn openai_base_url_accepts_http_and_https_and_strips_one_trailing_slash() {
+        for (input, expected) in [
+            ("https://upstream.example", "https://upstream.example"),
+            ("HTTPS://upstream.example/", "HTTPS://upstream.example"),
+            ("http://[::1]:8080/v1/", "http://[::1]:8080/v1"),
+            (
+                "https://upstream.example/v1//",
+                "https://upstream.example/v1/",
+            ),
+            (
+                "https://upstream.example/@path/%23",
+                "https://upstream.example/@path/%23",
+            ),
+        ] {
+            let config =
+                Config::load_with_env(None, env_from(&[("NARADA_OPENAI_BASE_URL", input)]))
+                    .unwrap();
+            assert_eq!(config.providers.openai.base_url(), expected);
+        }
+    }
+
+    #[test]
+    fn openai_base_url_rejects_malformed_and_disallowed_parts() {
+        for value in [
+            "",
+            "url-sentinel",
+            "/url-sentinel",
+            "ftp://url-sentinel.example",
+            "https:/url-sentinel",
+            "https:///url-sentinel",
+            "https://:8080/url-sentinel",
+            "https://[]/url-sentinel",
+            "https://url-sentinel@upstream.example",
+            "https://url-sentinel:password@upstream.example/v1",
+            "https://upstream.example/url-sentinel?",
+            "https://upstream.example/v1?q=url-sentinel",
+            "https://upstream.example/url-sentinel#",
+            "https://upstream.example/v1#url-sentinel",
+            "http://bad host/url-sentinel",
+        ] {
+            let input = format!("[providers.openai]\nbase_url = '{value}'");
+            let errors = [
+                Config::load_with_env(None, env_from(&[("NARADA_OPENAI_BASE_URL", value)]))
+                    .unwrap_err(),
+                load_file("invalid-base-url", &input, no_env).unwrap_err(),
+            ];
+            for error in errors {
+                assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                assert!(error.to_string().contains("providers.openai.base_url"));
+                assert_omits_value(&error, "url-sentinel");
+            }
+        }
+    }
+
+    #[test]
+    fn openai_base_url_is_validated_after_overrides() {
+        let config = load_file(
+            "base-url-repaired",
+            "[providers.openai]\nbase_url = 'relative'",
+            env_from(&[("NARADA_OPENAI_BASE_URL", "http://localhost/v1/")]),
+        )
+        .unwrap();
+        assert_eq!(config.providers.openai.base_url(), "http://localhost/v1");
+    }
+
+    #[test]
+    fn gateway_keys_trim_whitespace_and_accept_inclusive_lengths() {
+        let shortest = "!TEST-KEY-ONLY!~";
+        assert_eq!(shortest.len(), 16);
+        let longest = "~".repeat(256);
+        let value = format!(" \t{shortest}\r\n,\n{longest}  ");
+        let config =
+            Config::load_with_env(None, env_from(&[("NARADA_GATEWAY_API_KEYS", &value)])).unwrap();
+        let keys: Vec<_> = config.gateway.api_keys.iter().map(Secret::expose).collect();
+        assert_eq!(keys, [shortest, longest.as_str()]);
+    }
+
+    #[test]
+    fn gateway_keys_reject_empty_duplicates_and_invalid_entries() {
+        const KEY: &str = "gateway-sentinel-placeholder";
+        let duplicate = format!("{KEY}, \t{KEY} ");
+        let leading_empty = format!(",{KEY}");
+        let trailing_empty = format!("{KEY},");
+        let middle_empty = format!("{KEY}, \t,other-test-placeholder");
+        let oversized = format!("{KEY}{}", "x".repeat(257 - KEY.len()));
+        for value in [
+            "",
+            " \t",
+            &leading_empty,
+            &trailing_empty,
+            &middle_empty,
+            &duplicate,
+            "123456789012345",
+            &oversized,
+            "gateway-sentinel space",
+            "gateway-sentinel\ttab",
+            "gateway-sentinel\u{7f}",
+            "gateway-sentinelé",
+        ] {
+            let error =
+                Config::load_with_env(None, env_from(&[("NARADA_GATEWAY_API_KEYS", value)]))
+                    .unwrap_err();
+            assert!(matches!(
+                error,
+                ConfigError::InvalidEnv {
+                    name: "NARADA_GATEWAY_API_KEYS",
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("16 to 256 visible ASCII"));
+            assert_omits_value(&error, "gateway-sentinel");
+        }
+    }
+
+    #[test]
+    fn provider_key_accepts_inclusive_lengths_and_visible_ascii() {
+        let longest: String = ('!'..='~').cycle().take(1024).collect();
+        for value in [",", longest.as_str()] {
+            let config =
+                Config::load_with_env(None, env_from(&[("NARADA_OPENAI_API_KEY", value)])).unwrap();
+            assert_eq!(config.providers.openai.api_key().unwrap().expose(), value);
+        }
+    }
+
+    #[test]
+    fn provider_key_rejects_empty_oversized_and_non_visible_ascii() {
+        let sentinel = "provider-sentinel";
+        let oversized = format!("{sentinel}{}", "x".repeat(1025 - sentinel.len()));
+        for value in [
+            "",
+            &oversized,
+            " provider-sentinel",
+            "provider-sentinel ",
+            "provider-sentinel space",
+            "provider-sentinel\n",
+            "provider-sentinel\u{7f}",
+            "provider-sentinelé",
+        ] {
+            let error = Config::load_with_env(None, env_from(&[("NARADA_OPENAI_API_KEY", value)]))
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ConfigError::InvalidEnv {
+                    name: "NARADA_OPENAI_API_KEY",
+                    ..
+                }
+            ));
+            assert!(error.to_string().contains("1 to 1024 visible ASCII"));
+            assert_omits_value(&error, sentinel);
+        }
+    }
+
+    #[test]
+    fn inference_env_rejects_non_unicode_values_without_echoing_them() {
+        for name in [
+            "NARADA_GATEWAY_API_KEYS",
+            "NARADA_OPENAI_API_KEY",
+            "NARADA_OPENAI_BASE_URL",
+            "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS",
+            "NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST",
+        ] {
+            let error = Config::load_with_env(None, |key| {
+                if key == name {
+                    Err(VarError::NotUnicode("non-unicode-sentinel".into()))
+                } else {
+                    no_env(key)
+                }
+            })
+            .unwrap_err();
+            assert!(matches!(error, ConfigError::NonUnicodeEnv(reported) if reported == name));
+            assert_omits_value(&error, "non-unicode-sentinel");
+        }
+    }
+
+    #[test]
+    fn toml_rejects_gateway_and_provider_secrets_as_unknown_fields() {
+        for input in [
+            "[gateway]",
+            "[gateway]\napi_keys = ['toml-sentinel-placeholder']",
+            "gateway.api_keys = ['toml-sentinel-placeholder']",
+            "[providers.openai]\napi_key = 'toml-sentinel-placeholder'",
+            "providers.openai.api_key = 'toml-sentinel-placeholder'",
+            "[providers]\nunknown = 'toml-sentinel-placeholder'",
+            "[providers.openai]\nunknown = 'toml-sentinel-placeholder'",
+        ] {
+            let deserialize_error = toml::from_str::<Config>(input).unwrap_err();
+            assert!(deserialize_error.message().contains("unknown field"));
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+        }
+    }
+
+    #[test]
+    fn secret_and_config_debug_redact_all_keys() {
+        let config = Config::load_with_env(
+            None,
+            env_from(&[
+                (
+                    "NARADA_GATEWAY_API_KEYS",
+                    "first-gateway-placeholder,second-gateway-placeholder",
+                ),
+                ("NARADA_OPENAI_API_KEY", "provider-placeholder"),
+            ]),
+        )
+        .unwrap();
+        let key = config.providers.openai.api_key().unwrap().clone();
+        assert_eq!(format!("{key:?}"), "Secret(<redacted>)");
+        assert_eq!(key.expose(), "provider-placeholder");
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert_eq!(debug.matches("Secret(<redacted>)").count(), 3);
+            assert!(!debug.contains("placeholder"));
+        }
+    }
+
+    #[test]
+    fn inference_status_requires_both_gateway_and_provider_keys() {
+        let gateway = ("NARADA_GATEWAY_API_KEYS", "gateway-key-placeholder");
+        let provider = ("NARADA_OPENAI_API_KEY", "provider-key-placeholder");
+        for (pairs, status) in [
+            ([].as_slice(), InferenceStatus::MissingBoth),
+            ([gateway].as_slice(), InferenceStatus::MissingProviderKey),
+            ([provider].as_slice(), InferenceStatus::MissingGatewayKeys),
+            ([gateway, provider].as_slice(), InferenceStatus::Enabled),
+        ] {
+            let config = Config::load_with_env(None, env_from(pairs)).unwrap();
+            assert_eq!(config.inference_status(), status);
+        }
+    }
+
+    fn assert_omits_value(error: &ConfigError, sentinel: &str) {
+        assert!(!error.to_string().contains(sentinel));
+        assert!(!format!("{error:?}").contains(sentinel));
     }
 
     #[test]
