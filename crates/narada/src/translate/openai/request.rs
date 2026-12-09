@@ -36,6 +36,24 @@ pub(crate) fn decode(
     default_max_tokens: u32,
     provider: &Capabilities,
 ) -> Result<ChatRequest, TranslationError> {
+    decode_with_model(body, default_max_tokens, provider, upstream_model)
+}
+
+/// Decode an aliased Chat Completions body. Routing supplies the upstream model.
+pub(crate) fn decode_alias(
+    body: &[u8],
+    default_max_tokens: u32,
+    provider: &Capabilities,
+) -> Result<ChatRequest, TranslationError> {
+    decode_with_model(body, default_max_tokens, provider, |model| Some(model))
+}
+
+fn decode_with_model(
+    body: &[u8],
+    default_max_tokens: u32,
+    provider: &Capabilities,
+    select_model: impl FnOnce(&str) -> Option<&str>,
+) -> Result<ChatRequest, TranslationError> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| TranslationError::new(InvalidRequest, None))?;
     let request = Object::new(&value, "")?;
@@ -63,7 +81,7 @@ pub(crate) fn decode(
         "reasoning_effort",
     ])?;
 
-    let model = request.required("model", |value| upstream_model(value.as_str()?))?;
+    let model = request.required("model", |value| select_model(value.as_str()?))?;
     let max_completion_tokens = request.optional("max_completion_tokens", positive_u32)?;
     let max_tokens = request.optional("max_tokens", positive_u32)?;
     let temperature = request.optional("temperature", unit_interval)?;
@@ -546,7 +564,6 @@ fn unsupported(path: impl Into<String>) -> TranslationError {
 }
 
 /// The top-level `model` string of a JSON object body, if present.
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 pub(crate) fn alias_model(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     value.as_object()?.get("model")?.as_str().map(str::to_owned)

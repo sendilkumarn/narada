@@ -16,9 +16,7 @@ pub(crate) enum GatewayError {
     UpstreamUnavailable,
     UpstreamTimeout,
     UpstreamError,
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     NoAvailableDeployment,
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     ModelNotOnRoute,
 }
 

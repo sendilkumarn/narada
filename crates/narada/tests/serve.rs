@@ -7,6 +7,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
@@ -16,9 +17,12 @@ use std::{
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const SETTINGS: [&str; 20] = [
+const SETTINGS: &[&str] = &[
     "NARADA_SERVER_HOST",
     "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
+    "NARADA_ROUTING_MAX_ATTEMPTS",
+    "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
+    "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
@@ -50,6 +54,10 @@ struct Server {
 impl Server {
     /// Starts Narada on a free loopback port and waits until it is listening.
     fn start(settings: &[(&str, &str)]) -> Self {
+        Self::start_with_config(settings, None)
+    }
+
+    fn start_with_config(settings: &[(&str, &str)], config: Option<&Path>) -> Self {
         // Another process can take the probed port before Narada binds it.
         for _ in 0..5 {
             let port = TcpListener::bind("127.0.0.1:0")
@@ -57,7 +65,7 @@ impl Server {
                 .local_addr()
                 .unwrap()
                 .port();
-            let mut server = Self::spawn(port, settings);
+            let mut server = Self::spawn_with_config(port, settings, config);
             if server
                 .wait_for_line(|line| line.contains("HTTP listener bound"))
                 .is_some()
@@ -75,8 +83,15 @@ impl Server {
     }
 
     fn spawn(port: u16, settings: &[(&str, &str)]) -> Self {
+        Self::spawn_with_config(port, settings, None)
+    }
+
+    fn spawn_with_config(port: u16, settings: &[(&str, &str)], config: Option<&Path>) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_narada"));
         command.arg("serve");
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
         for name in SETTINGS {
             command.env_remove(name);
         }
@@ -789,4 +804,137 @@ fn translates_a_streamed_tool_call_and_exits_cleanly_on_sigterm() {
     assert_eq!(fields["provider"], "anthropic");
     assert_eq!(fields["mode"], "translated");
     assert_eq!(fields["request_id"], head.request_id());
+}
+
+struct RoutingConfigFile(PathBuf);
+
+impl RoutingConfigFile {
+    fn new(contents: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("routing-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for RoutingConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn routes_a_configured_alias_and_exits_cleanly_on_sigterm() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.openai]
+base_url = "http://{}/v1"
+
+[routing]
+max_attempts = 2
+
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "openai"
+model = "primary-model"
+priority = 0
+
+[[models.deployments]]
+provider = "openai"
+model = "fallback-model"
+priority = 1
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    let server = Server::start_with_config(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        ],
+        Some(&config.0),
+    );
+
+    let mock = thread::spawn(move || {
+        for expected in ["primary-model", "fallback-model"] {
+            let (stream, _) = upstream.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let mut stream = BufReader::new(stream);
+            let head = read_head(&mut stream);
+            assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut bytes = vec![0; length];
+            stream.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let (status, body) = match request["model"].as_str() {
+                Some("primary-model") => ("503 Service Unavailable", r#"{"error":"unavailable"}"#),
+                Some("fallback-model") => ("200 OK", r#"{"model":"fallback-model","served":true}"#),
+                model => panic!("unexpected upstream model {model:?}"),
+            };
+            assert_eq!(request["model"], expected);
+            assert_eq!(request["messages"][0]["content"], "hello");
+            write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        }
+    });
+    let body = r#"{"model":"fast","messages":[{"role":"user","content":"hello"}]}"#;
+    let response = server.send(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {GATEWAY_KEY}\r\n\
+             Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.json(),
+        serde_json::json!({"model":"fallback-model","served":true})
+    );
+    mock.join().unwrap();
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{log:?}");
+}
+
+#[test]
+fn an_alias_requiring_a_disabled_provider_fails_startup() {
+    let config = RoutingConfigFile::new(
+        r#"
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "anthropic"
+model = "private-deployment-sentinel"
+"#,
+    );
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Server::spawn_with_config(
+        occupied.local_addr().unwrap().port(),
+        &[("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY)],
+        Some(&config.0),
+    );
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    assert!(
+        stderr.contains(r#"model alias "fast" requires NARADA_ANTHROPIC_API_KEY"#),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-deployment-sentinel"), "{stderr}");
+    assert!(!stderr.contains(GATEWAY_KEY), "{stderr}");
+    assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
 }

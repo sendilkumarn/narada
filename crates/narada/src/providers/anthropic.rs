@@ -113,7 +113,6 @@ pub(crate) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
     })
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
     super::replace_model(body, model)
 }

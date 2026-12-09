@@ -69,13 +69,14 @@ fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
         .layer(middleware::from_fn(normalize_body_limit))
 }
 
+/// Marks provider responses whose HTTP status must survive body-limit normalization.
+#[derive(Clone)]
+struct UpstreamResponse;
+
 async fn normalize_body_limit(request: Request, next: Next) -> Response {
     let response = next.run(request).await;
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
-        && response
-            .extensions()
-            .get::<inference::UpstreamResponse>()
-            .is_none()
+        && response.extensions().get::<UpstreamResponse>().is_none()
         && response.extensions().get::<GatewayError>().is_none()
     {
         return GatewayError::RequestBodyTooLarge.into_response();

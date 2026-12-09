@@ -37,7 +37,6 @@ impl Adapter {
     }
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 pub(super) fn replace_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let object = value.as_object_mut()?;

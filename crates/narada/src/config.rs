@@ -40,7 +40,6 @@ pub(crate) struct Config {
     pub(crate) providers: ProvidersConfig,
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     models: Vec<ModelConfig>,
 }
 
@@ -118,17 +117,14 @@ impl Default for RoutingConfig {
 }
 
 impl RoutingConfig {
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn max_attempts(&self) -> u32 {
         self.max_attempts
     }
 
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn breaker_failure_threshold(&self) -> u32 {
         self.breaker_failure_threshold
     }
 
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn breaker_cooldown(&self) -> Duration {
         Duration::from_secs(self.breaker_cooldown_seconds)
     }
@@ -183,14 +179,12 @@ impl RoutingConfig {
     }
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 #[derive(Debug)]
 pub(crate) struct ModelConfig {
     name: String,
     deployments: Vec<DeploymentConfig>,
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 impl ModelConfig {
     pub(crate) fn name(&self) -> &str {
         &self.name
@@ -201,7 +195,6 @@ impl ModelConfig {
     }
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 #[derive(Debug)]
 pub(crate) struct DeploymentConfig {
     provider: DeploymentProvider,
@@ -210,7 +203,6 @@ pub(crate) struct DeploymentConfig {
     weight: u16,
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 impl DeploymentConfig {
     pub(crate) fn provider(&self) -> DeploymentProvider {
         self.provider
@@ -729,7 +721,6 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn models(&self) -> &[ModelConfig] {
         &self.models
     }
