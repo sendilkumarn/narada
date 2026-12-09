@@ -545,6 +545,13 @@ fn unsupported(path: impl Into<String>) -> TranslationError {
     TranslationError::new(UnsupportedParameter, Some(path.into()))
 }
 
+/// The top-level `model` string of a JSON object body, if present.
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+pub(crate) fn alias_model(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    value.as_object()?.get("model")?.as_str().map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::providers::capabilities::Provider;
@@ -1127,6 +1134,30 @@ mod tests {
                 "unsupported_feature",
                 Some(param),
             );
+        }
+    }
+
+    #[test]
+    fn alias_model_extracts_any_top_level_model_string() {
+        assert_eq!(alias_model(br#"{"model":"fast"}"#).as_deref(), Some("fast"));
+        assert_eq!(
+            alias_model(br#"{"model":"anthropic/claude-sonnet-4-5"}"#).as_deref(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(alias_model(br#"{"model":""}"#).as_deref(), Some(""));
+
+        for invalid in [
+            br#"{}"# as &[u8],
+            br#"{"model":null}"#,
+            br#"{"model":42}"#,
+            br#"{"model":["fast"]}"#,
+            br#"{"nested":{"model":"fast"}}"#,
+            br#"[]"#,
+            br#""fast""#,
+            br#"{not json"#,
+            b"",
+        ] {
+            assert_eq!(alias_model(invalid), None);
         }
     }
 }

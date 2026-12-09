@@ -113,6 +113,11 @@ pub(crate) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
     })
 }
 
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    super::replace_model(body, model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::headers::{HOP_BY_HOP, UPSTREAM_REQUEST_ID_HEADER};
@@ -306,5 +311,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, payload);
+    }
+
+    #[test]
+    fn with_model_delegates_to_replace_model() {
+        let rewritten = with_model(br#"{"model":"fast","max_tokens":16}"#, "claude-haiku-5-5")
+            .expect("valid object");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"model": "claude-haiku-5-5", "max_tokens": 16})
+        );
+        assert_eq!(with_model(b"[]", "claude-haiku-5-5"), None);
     }
 }

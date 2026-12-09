@@ -37,6 +37,17 @@ impl Adapter {
     }
 }
 
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+pub(super) fn replace_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object_mut()?;
+    object.insert(
+        "model".to_owned(),
+        serde_json::Value::String(model.to_owned()),
+    );
+    Some(value.to_string().into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::HeaderValue;
@@ -73,6 +84,53 @@ mod tests {
             let headers = adapter.response_headers(&upstream);
             assert_eq!(headers.len(), 1);
             assert_eq!(headers[headers::UPSTREAM_REQUEST_ID_HEADER], upstream_id);
+        }
+    }
+
+    #[test]
+    fn replace_model_rewrites_only_top_level_model_and_preserves_other_fields() {
+        let input = serde_json::json!({
+            "model": "fast",
+            "temperature": 0.5,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi", "model": "nested-keep"}],
+            "metadata": {"model": "also-keep", "tag": "v1"}
+        });
+        let rewritten =
+            replace_model(input.to_string().as_bytes(), "gpt-5-mini").expect("valid object");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "model": "gpt-5-mini",
+                "temperature": 0.5,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi", "model": "nested-keep"}],
+                "metadata": {"model": "also-keep", "tag": "v1"}
+            })
+        );
+    }
+
+    #[test]
+    fn replace_model_inserts_when_absent_and_rejects_non_objects() {
+        let rewritten =
+            replace_model(br#"{"messages":[]}"#, "claude-haiku-5-5").expect("valid object");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"model": "claude-haiku-5-5", "messages": []})
+        );
+
+        for invalid in [
+            b"[]" as &[u8],
+            b"[{\"model\":\"a\"}]",
+            b"\"string\"",
+            b"123",
+            b"null",
+            b"{not json",
+            b"",
+        ] {
+            assert_eq!(replace_model(invalid, "gpt-5-mini"), None);
         }
     }
 }

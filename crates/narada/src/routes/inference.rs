@@ -480,6 +480,8 @@ mod tests {
                 StatusCode::BAD_GATEWAY
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -522,6 +524,16 @@ mod tests {
                 "upstream_timeout",
                 "timeout_error",
                 "Upstream response timed out",
+            ),
+            NoAvailableDeployment => (
+                "no_available_deployment",
+                "overloaded_error",
+                "No deployment is currently available",
+            ),
+            ModelNotOnRoute => (
+                "model_not_supported",
+                "invalid_request_error",
+                "Model is not supported on this route",
             ),
         };
         let expected = match provider {

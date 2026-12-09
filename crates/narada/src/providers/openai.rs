@@ -90,6 +90,11 @@ pub(crate) fn response_headers(upstream: &HeaderMap) -> HeaderMap {
     })
 }
 
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
+    super::replace_model(body, model)
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
@@ -210,5 +215,17 @@ mod tests {
         let headers = response_headers(upstream.headers());
         assert_eq!(headers.len(), 1);
         assert_eq!(headers["cache-control"], "no-cache");
+    }
+
+    #[test]
+    fn with_model_delegates_to_replace_model() {
+        let rewritten =
+            with_model(br#"{"model":"fast","max_tokens":16}"#, "gpt-5-mini").expect("valid object");
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"model": "gpt-5-mini", "max_tokens": 16})
+        );
+        assert_eq!(with_model(b"[]", "gpt-5-mini"), None);
     }
 }
