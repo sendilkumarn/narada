@@ -17,13 +17,13 @@ of version 0.1.0.
 - Provider credentials and minimal gateway authentication before exposing inference endpoints
 - Integration tests with mock upstream providers
 
-## Milestone 3 — Anthropic native integration (implemented, in review)
+## Milestone 3 — Anthropic native integration (implemented)
 
 - Anthropic Messages API with native request handling and streaming
 - Provider-specific error handling
 - Capability modeling
 
-## Milestone 4 — Protocol translation
+## Milestone 4 — Protocol translation (implemented, in review)
 
 - Internal protocol representation and OpenAI-to-Anthropic translation
 - Streaming event translation and tool calling

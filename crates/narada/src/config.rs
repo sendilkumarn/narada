@@ -40,6 +40,51 @@ pub(crate) struct Config {
     #[serde(skip)]
     pub(crate) gateway: GatewayConfig,
     pub(crate) providers: ProvidersConfig,
+    pub(crate) translation: TranslationConfig,
+}
+
+const DEFAULT_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TranslationConfig {
+    default_max_tokens: u32,
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            default_max_tokens: 4096,
+        }
+    }
+}
+
+impl TranslationConfig {
+    pub(crate) fn default_max_tokens(&self) -> u32 {
+        self.default_max_tokens
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.default_max_tokens,
+            &lookup,
+            "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !DEFAULT_MAX_TOKENS_RANGE.contains(&self.default_max_tokens) {
+            return Err(ConfigError::InvalidSetting(
+                "translation.default_max_tokens must be between 1 and 1000000",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -508,10 +553,12 @@ impl Config {
         )?;
         config.providers.openai.apply_env_overrides(&lookup)?;
         config.providers.anthropic.apply_env_overrides(&lookup)?;
+        config.translation.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
         config.providers.anthropic.validate()?;
+        config.translation.validate()?;
         Ok(config)
     }
 
@@ -736,6 +783,10 @@ mod tests {
         );
         assert_provider_defaults(&example.providers.openai, &defaults.providers.openai);
         assert_provider_defaults(&example.providers.anthropic, &defaults.providers.anthropic);
+        assert_eq!(
+            example.translation.default_max_tokens(),
+            defaults.translation.default_max_tokens()
+        );
     }
 
     #[test]
@@ -784,6 +835,7 @@ mod tests {
             "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
+            "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
         ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
         let mut expected = [secret_names.as_slice(), provider_names.as_slice()].concat();
@@ -814,6 +866,10 @@ mod tests {
         for example in [config, defaults_from_env] {
             assert_provider_defaults(&example.providers.openai, &defaults.providers.openai);
             assert_provider_defaults(&example.providers.anthropic, &defaults.providers.anthropic);
+            assert_eq!(
+                example.translation.default_max_tokens(),
+                defaults.translation.default_max_tokens()
+            );
             assert!(example.gateway.api_keys.is_empty());
         }
     }
@@ -869,6 +925,96 @@ mod tests {
         assert_eq!(anthropic.pool_max_idle_per_host(), 32);
         assert!(anthropic.api_key().is_none());
         assert!(config.gateway.api_keys.is_empty());
+        assert_eq!(config.translation.default_max_tokens(), 4096);
+    }
+
+    #[test]
+    fn translation_default_max_tokens_loads_overrides_and_validates() {
+        let from_file = load_file(
+            "translation-settings",
+            "[translation]\ndefault_max_tokens = 2048",
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(from_file.translation.default_max_tokens(), 2048);
+
+        for bound in ["1", "1000000"] {
+            let overridden = load_file(
+                "translation-override",
+                "[translation]\ndefault_max_tokens = 2048",
+                env_from(&[("NARADA_TRANSLATION_DEFAULT_MAX_TOKENS", bound)]),
+            )
+            .unwrap();
+            assert_eq!(
+                overridden.translation.default_max_tokens(),
+                bound.parse::<u32>().unwrap()
+            );
+        }
+
+        for out_of_range in ["0", "1000001"] {
+            let env_error = Config::load_with_env(
+                None,
+                env_from(&[("NARADA_TRANSLATION_DEFAULT_MAX_TOKENS", out_of_range)]),
+            )
+            .unwrap_err();
+            assert!(matches!(env_error, ConfigError::InvalidSetting(_)));
+            assert!(
+                env_error
+                    .to_string()
+                    .contains("translation.default_max_tokens")
+            );
+            if out_of_range != "0" {
+                assert_omits_value(&env_error, out_of_range);
+            }
+
+            let input = format!("[translation]\ndefault_max_tokens = {out_of_range}");
+            let file_error = load_file("translation-bounds", &input, no_env).unwrap_err();
+            assert!(matches!(file_error, ConfigError::InvalidSetting(_)));
+            assert!(
+                file_error
+                    .to_string()
+                    .contains("translation.default_max_tokens")
+            );
+            if out_of_range != "0" {
+                assert_omits_value(&file_error, out_of_range);
+            }
+        }
+
+        for malformed in [
+            "",
+            "-1",
+            "1.5",
+            " 4096",
+            "numeric-placeholder",
+            "4294967296",
+        ] {
+            let error = Config::load_with_env(
+                None,
+                env_from(&[("NARADA_TRANSLATION_DEFAULT_MAX_TOKENS", malformed)]),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                ConfigError::InvalidEnv {
+                    name: "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
+                    ..
+                }
+            ));
+            assert_eq!(
+                error.to_string(),
+                "invalid value for NARADA_TRANSLATION_DEFAULT_MAX_TOKENS; expected an integer from 1 to 1000000"
+            );
+            if !malformed.is_empty() {
+                assert_omits_value(&error, malformed);
+            }
+        }
+
+        let unknown_input = "[translation]\nunknown = 'toml-sentinel-placeholder'";
+        let deserialize_error = toml::from_str::<Config>(unknown_input).unwrap_err();
+        assert!(deserialize_error.message().contains("unknown field"));
+        let toml_error = Config::parse_file(Path::new("test.toml"), unknown_input).unwrap_err();
+        assert!(matches!(toml_error, ConfigError::Toml { .. }));
+        assert_omits_value(&toml_error, "toml-sentinel");
     }
 
     #[test]
@@ -1328,6 +1474,7 @@ mod tests {
             "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
             "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
+            "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
         ] {
             let error = Config::load_with_env(None, |key| {
                 if key == name {

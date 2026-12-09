@@ -95,7 +95,8 @@ fn configure_inference(config: &Config) -> Result<Option<Inference>> {
         providers.push((adapter, transport));
     }
     let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
-    Ok((!providers.is_empty()).then(|| Inference::new(keys, providers)))
+    Ok((!providers.is_empty())
+        .then(|| Inference::new(keys, providers, config.translation.default_max_tokens())))
 }
 
 async fn serve<L: Listener>(

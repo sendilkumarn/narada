@@ -74,7 +74,7 @@ async fn normalize_body_limit(request: Request, next: Next) -> Response {
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && response
             .extensions()
-            .get::<inference::NativeResponse>()
+            .get::<inference::UpstreamResponse>()
             .is_none()
         && response.extensions().get::<GatewayError>().is_none()
     {

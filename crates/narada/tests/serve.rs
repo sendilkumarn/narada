@@ -16,8 +16,9 @@ use std::{
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-const SETTINGS: [&str; 19] = [
+const SETTINGS: [&str; 20] = [
     "NARADA_SERVER_HOST",
+    "NARADA_TRANSLATION_DEFAULT_MAX_TOKENS",
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
@@ -634,4 +635,158 @@ fn missing_credentials_disable_providers_and_name_only_the_missing_settings() {
             assert_eq!(config[0]["fields"]["missing_settings"], missing.join(", "));
         }
     }
+}
+
+#[test]
+fn translates_a_streamed_tool_call_and_exits_cleanly_on_sigterm() {
+    let openai = TcpListener::bind("127.0.0.1:0").unwrap();
+    let anthropic = TcpListener::bind("127.0.0.1:0").unwrap();
+    let openai_url = format!("http://{}/v1", openai.local_addr().unwrap());
+    let anthropic_url = format!("http://{}", anthropic.local_addr().unwrap());
+    let server = Server::start(&[
+        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        ("NARADA_OPENAI_BASE_URL", &openai_url),
+        ("NARADA_ANTHROPIC_API_KEY", ANTHROPIC_KEY),
+        ("NARADA_ANTHROPIC_BASE_URL", &anthropic_url),
+        ("NARADA_TRANSLATION_DEFAULT_MAX_TOKENS", "256"),
+    ]);
+
+    let (release, proceed) = mpsc::channel();
+    let mock = thread::spawn(move || {
+        let (stream, _) = anthropic.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        assert!(head.starts_with("POST /v1/messages HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("x-api-key: {ANTHROPIC_KEY}\r\n")));
+        assert!(head.contains("anthropic-version: 2023-06-01\r\n"));
+        assert!(!head.contains(GATEWAY_KEY));
+        let size = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let mut body = vec![0; size];
+        stream.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "model": "example", "max_tokens": 256, "stream": true,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Find Utrecht"}]}],
+                "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            })
+        );
+        let stream = stream.get_mut();
+        let start = concat!(
+            "data: ",
+            r#"{"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":2}}}"#,
+            "\n\n",
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\
+             Request-Id: translated-upstream\r\n\r\n{:x}\r\n{start}\r\n",
+            start.len(),
+        )
+        .unwrap();
+        proceed.recv_timeout(TIMEOUT).unwrap();
+
+        let end = concat!(
+            "data: ",
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"lookup"}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Utrecht\"}"}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}"#,
+            "\n\n",
+            "data: ",
+            r#"{"type":"message_stop"}"#,
+            "\n\n",
+        );
+        write!(stream, "{:x}\r\n{end}\r\n0\r\n\r\n", end.len()).unwrap();
+    });
+
+    let mut client = BufReader::new(server.connect());
+    let body = serde_json::json!({
+        "model": "anthropic/example", "stream": true,
+        "messages": [{"role": "user", "content": "Find Utrecht"}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    })
+    .to_string();
+    write!(
+        client.get_mut(),
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\n\
+         Authorization: Bearer {GATEWAY_KEY}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+    let head = Response::parse(&read_head(&mut client));
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-type"), Some("text/event-stream"));
+    assert_eq!(head.header("cache-control"), Some("no-cache"));
+    assert_eq!(
+        head.header("x-upstream-request-id"),
+        Some("translated-upstream")
+    );
+    let first = read_chunk(&mut client);
+    let first = std::str::from_utf8(&first).unwrap();
+    let chunk =
+        |event: &str| serde_json::from_str::<Value>(event.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(
+        chunk(first.trim_end())["choices"][0]["delta"]["role"],
+        "assistant"
+    );
+    release.send(()).unwrap();
+    let mut rest = Vec::new();
+    loop {
+        let chunk = read_chunk(&mut client);
+        if chunk.is_empty() {
+            break;
+        }
+        rest.extend(chunk);
+    }
+    let rest = std::str::from_utf8(&rest).unwrap();
+    let events: Vec<_> = rest
+        .strip_suffix("data: [DONE]\n\n")
+        .unwrap()
+        .trim_end()
+        .split("\n\n")
+        .map(chunk)
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["model"], "anthropic/example");
+    assert_eq!(
+        events[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(
+        events[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+        r#"{"city":"Utrecht"}"#
+    );
+    assert_eq!(events[2]["choices"][0]["finish_reason"], "tool_calls");
+    mock.join().unwrap();
+
+    openai.set_nonblocking(true).unwrap();
+    assert_eq!(
+        openai.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+    let events = json_lines(&log);
+    let fields = events
+        .iter()
+        .map(|event| &event["fields"])
+        .find(|fields| fields["message"] == "Upstream exchange completed")
+        .unwrap();
+    assert_eq!(fields["provider"], "anthropic");
+    assert_eq!(fields["mode"], "translated");
+    assert_eq!(fields["request_id"], head.request_id());
 }

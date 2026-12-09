@@ -9,6 +9,7 @@ mod routes;
 mod server;
 mod shutdown;
 mod telemetry;
+mod translate;
 mod transport;
 
 #[cfg(test)]

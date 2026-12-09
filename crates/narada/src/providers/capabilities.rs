@@ -35,7 +35,7 @@ impl Operation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Feature {
     Streaming,
     ToolUse,
@@ -48,12 +48,11 @@ pub(crate) enum Feature {
 #[derive(Debug)]
 pub(crate) struct Capabilities {
     pub(crate) operations: &'static [Operation],
-    #[allow(dead_code)] // Feature validation is deferred until Milestone 4.
     pub(crate) features: &'static [Feature],
 }
 
-#[allow(dead_code)] // Capability validation is deferred until Milestone 4.
 impl Capabilities {
+    #[allow(dead_code)] // Reserved for operation capability checks.
     pub(crate) fn supports_operation(&self, op: Operation) -> bool {
         self.operations.contains(&op)
     }
