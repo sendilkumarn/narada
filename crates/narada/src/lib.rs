@@ -6,6 +6,8 @@ mod config;
 mod error;
 mod providers;
 mod routes;
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+mod routing;
 mod server;
 mod shutdown;
 mod telemetry;
