@@ -4,14 +4,15 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1 and 2)
+## Implemented architecture (Milestones 1–3)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
-loads and validates typed configuration, initializes tracing, builds the
-upstream transport and inference state when enabled, and binds an HTTP
-listener. The Axum router is constructed separately from listener binding and
-exposes liveness, readiness, version metadata, and—when both gateway and
-OpenAI keys are configured—`POST /v1/chat/completions`.
+loads and validates typed configuration, initializes tracing, builds each
+enabled provider's adapter and upstream transport, and binds an HTTP listener.
+The Axum router is constructed separately from listener binding and exposes
+liveness, readiness, version metadata, and the native routes for each enabled
+provider (`POST /v1/chat/completions` for OpenAI, `POST /v1/messages` for
+Anthropic).
 
 Middleware assigns a gateway-generated request ID, bounds the request body,
 and records the method, matched route template, response status, and
@@ -21,25 +22,35 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 2 runs
-without a database or remote telemetry. The implemented Milestone 2 modules
-preserve clear boundaries:
+until multiple crates have a concrete shared responsibility. Milestone 3 runs
+without a database or remote telemetry. The implemented modules preserve clear
+boundaries:
 
-- `config`: Typed settings for `server`, `logging`, `gateway`, and
-  `providers.openai`. Secrets are loaded only from environment variables and
-  redacted in `Debug` output.
-- `auth`: Static gateway key set and bearer-token middleware for inference
-  routes, using constant-time comparison across all configured keys. No
-  provider knowledge.
+- `config`: Typed settings for `server`, `logging`, `gateway`,
+  `providers.openai`, and `providers.anthropic`, with independent per-provider
+  enablement. Secrets are loaded only from environment variables and redacted
+  in `Debug` output.
+- `auth`: Static gateway key set and middleware with a per-route set of
+  accepted credential headers (`Authorization: Bearer` on OpenAI; `x-api-key`
+  or `Authorization: Bearer` on Anthropic), using constant-time comparison
+  across all configured keys. No provider knowledge.
+- `error`: `GatewayError` and its rendering in each error dialect (`narada` and
+  `anthropic`), applied to all gateway-generated rejections on matched routes.
 - `transport`: Shared pooled HTTP(S) client built on `hyper-util` and
   `hyper-rustls`, owning connect and response-header timeouts and upstream
-  error classification. No provider knowledge.
-- `providers::openai`: Builds upstream Chat Completions requests (URL,
-  provider credential, allowlisted headers) and filters upstream response
+  error classification. Each enabled provider gets its own `Transport` instance
+  with that provider's settings. No provider knowledge.
+- `providers`: Shared header-forwarding helpers (`providers::headers`), static
+  per-provider capability declarations (`providers::capabilities`), one adapter
+  module per provider (`providers::openai`, `providers::anthropic`), and an
+  `Adapter` enum dispatching to them. Adapters build upstream requests (URL,
+  provider credential, allowlisted headers) and filter upstream response
   headers. No socket handling.
-- `routes::inference`: Axum handler wiring authentication, the OpenAI
-  adapter, and the shared transport; streams request and response bodies in
-  both directions and emits one `info` event per upstream exchange.
+- `routes::inference`: Capability-driven route mounting that exposes one native
+  route per operation declared by each enabled provider, wiring authentication,
+  the provider's `Adapter`, its `Transport`, and its error dialect; streams
+  request and response bodies in both directions and emits one `info` event per
+  upstream exchange.
 
 ## Planned data and control planes
 
@@ -70,8 +81,9 @@ flowchart LR
 ```
 
 The diagram depicts the planned system. Only the HTTP foundation, static
-gateway authentication, shared upstream transport, and native OpenAI Chat
-Completions passthrough are implemented.
+gateway authentication, per-provider upstream transports, provider error
+dialects, static capability declarations, and native OpenAI Chat Completions
+and Anthropic Messages passthrough are implemented.
 
 ### Provider protocols and transport
 

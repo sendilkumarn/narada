@@ -35,12 +35,19 @@ Narada is for development and evaluation. It binds to loopback by default and
 serves clients over plain HTTP without TLS termination. Keep the service on a
 trusted local interface or behind a TLS-terminating reverse proxy.
 
-Gateway authentication uses static shared bearer keys loaded from
-`NARADA_GATEWAY_API_KEYS`. There is no per-key policy, tenant isolation,
-rate limiting, usage metering, or key storage. Both gateway keys and the
-provider key (`NARADA_OPENAI_API_KEY`) are held in memory from environment
-variables and omitted from logs, errors, and debug output.
+Gateway authentication uses static shared keys loaded from
+`NARADA_GATEWAY_API_KEYS`. The OpenAI route accepts `Authorization: Bearer`
+only; the Anthropic route accepts `x-api-key` or `Authorization: Bearer` (with
+exactly one credential header present). There is no per-key policy, tenant
+isolation, rate limiting, usage metering, or key storage. Both gateway keys and
+the configured provider keys (`NARADA_OPENAI_API_KEY` and
+`NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
+omitted from logs, errors, and debug output.
 
-Plain `http://` values for `providers.openai.base_url` are accepted for local
-providers and testing, but send the provider API key unencrypted. Use
-`https://` for any non-local upstream.
+Provider-level capability flags are declared statically for route mounting and
+are not enforced on request bodies yet.
+
+Plain `http://` values for `providers.openai.base_url` and
+`providers.anthropic.base_url` are accepted for local providers and testing,
+but send the provider API key unencrypted. Use `https://` for any non-local
+upstream.

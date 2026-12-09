@@ -9,7 +9,7 @@ Cargo workspace, HTTP server, typed configuration, structured logging,
 testing, CI, Docker packaging, and project documentation. This is the scope
 of version 0.1.0.
 
-## Milestone 2 — OpenAI native integration (implemented, in review)
+## Milestone 2 — OpenAI native integration (implemented)
 
 - Shared HTTP transport and connection pooling
 - Native OpenAI Chat Completions passthrough
@@ -17,7 +17,7 @@ of version 0.1.0.
 - Provider credentials and minimal gateway authentication before exposing inference endpoints
 - Integration tests with mock upstream providers
 
-## Milestone 3 — Anthropic native integration
+## Milestone 3 — Anthropic native integration (implemented, in review)
 
 - Anthropic Messages API with native request handling and streaming
 - Provider-specific error handling
