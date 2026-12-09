@@ -24,3 +24,23 @@ pool_max_idle_per_host = 32
 
 [translation]
 default_max_tokens = 4096
+
+[routing]
+max_attempts = 3
+breaker_failure_threshold = 5
+breaker_cooldown_seconds = 30
+
+# Model aliases are configured in TOML. Enable each provider used by an alias.
+# [[models]]
+# name = "fast"
+#
+# [[models.deployments]]
+# provider = "anthropic"
+# model = "claude-haiku-5-5"
+# priority = 0 # Lower priorities are tried first.
+# weight = 3   # Relative share within the same priority.
+#
+# [[models.deployments]]
+# provider = "openai"
+# model = "gpt-5-mini"
+# priority = 1
