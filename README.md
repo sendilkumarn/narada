@@ -3,11 +3,11 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 3).** Narada provides native OpenAI
-> Chat Completions and Anthropic Messages passthrough over per-provider pooled
-> upstream transports with static gateway API keys. It is not production-ready;
-> protocol translation, routing, and usage metering are not implemented yet.
-> See the [roadmap](ROADMAP.md).
+> **Status: early development (Milestone 4).** Narada provides native OpenAI
+> Chat Completions and Anthropic Messages passthrough, plus OpenAI-to-Anthropic
+> protocol translation over per-provider pooled upstream transports with static
+> gateway API keys. It is not production-ready; routing and usage metering are
+> not implemented yet. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -16,11 +16,11 @@ hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
 
 Narada provides an HTTP server, typed configuration, structured logs, request
 IDs, body limits, health checks, bounded graceful shutdown, static gateway
-authentication, provider-specific error dialects, and native OpenAI Chat
-Completions and Anthropic Messages passthrough. Protocol translation, routing,
-retries, rate limits, usage metering, and per-key policy are planned. Use this
-build for local development and evaluation. See
-[the security policy](SECURITY.md) for deployment limitations.
+authentication, provider-specific error dialects, native OpenAI Chat
+Completions and Anthropic Messages passthrough, and OpenAI-to-Anthropic
+protocol translation. Routing, retries, rate limits, usage metering, and
+per-key policy are planned. Use this build for local development and
+evaluation. See [the security policy](SECURITY.md) for deployment limitations.
 
 Narada runs as a single Tokio process with an Axum router. The
 [architecture guide](docs/architecture.md) covers the current process
@@ -75,6 +75,7 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.anthropic.response_header_timeout_seconds` | `NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
+| `translation.default_max_tokens` | `NARADA_TRANSLATION_DEFAULT_MAX_TOKENS` | `4096` | Integer 1–1000000 |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -127,17 +128,21 @@ configured deadline emits a warning and ends with a successful exit.
 
 ## Chat Completions
 
-`POST /v1/chat/completions` forwards requests to `{base_url}/chat/completions`
-as a native OpenAI passthrough. Each provider is enabled independently: OpenAI
-is enabled when both `NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are
-set. When disabled, `/v1/chat/completions` is not mounted and returns `404`
-with `not_found`. At startup, Narada logs an `info` event
+`POST /v1/chat/completions` is mounted when OpenAI or Anthropic is enabled.
+Each provider is enabled independently: OpenAI is enabled when both
+`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are set, and Anthropic is
+enabled when both `NARADA_GATEWAY_API_KEYS` and `NARADA_ANTHROPIC_API_KEY` are
+set. When neither provider is enabled, `/v1/chat/completions` is not mounted
+and returns `404` with `not_found`. At startup, Narada logs an `info` event
 `"Inference provider configured"` for each provider with `provider`, `enabled`,
 and (when disabled) `missing_settings`.
 
-Provider capabilities are declared statically per provider internally and used
-to mount enabled provider routes; capability flags are not enforced on request
-bodies yet.
+Requests for OpenAI models forward to `{base_url}/chat/completions` as a native
+OpenAI passthrough. When Anthropic is also enabled, requests whose `model`
+starts with `anthropic/` are translated to Anthropic Messages (see
+[Translation](#translation)). Provider capabilities are declared statically per
+provider internally and enforced on translated requests; native passthrough
+does not parse or validate request bodies.
 
 Clients authenticate with `Authorization: Bearer <gateway key>`. The examples
 read one of the configured gateway keys from a client-side `GATEWAY_KEY`
@@ -271,6 +276,115 @@ same status code and message as the `narada` envelope. `401` responses include
 | `upstream_unavailable` | 502 | `api_error` |
 | `upstream_error` | 502 | `api_error` |
 | `upstream_timeout` | 504 | `timeout_error` |
+
+## Translation
+
+OpenAI Chat Completions clients can call Anthropic models through
+`POST /v1/chat/completions` by prefixing the model name with `anthropic/`
+(for example `anthropic/claude-sonnet-5-5`). Narada strips the `anthropic/`
+prefix, translates the request into an Anthropic Messages call to
+`{base_url}/v1/messages`, and translates the response or stream back into Chat
+Completions format. Translation never applies to `/v1/messages`.
+
+When Anthropic is disabled, `POST /v1/chat/completions` streams request bodies
+to OpenAI unparsed and unbuffered. When Anthropic is enabled, the chat route
+buffers the request body (bounded by `server.max_request_body_bytes`; exceeding
+it returns `413`) and inspects the top-level `model` field:
+
+- `anthropic/<model>` with a non-empty `<model>` selects translation.
+- Any other request (another model, a missing or non-string `model`, or a
+  non-object JSON body) is forwarded to OpenAI with its original bytes
+  unchanged when OpenAI is enabled, or rejected with `400`
+  (`model_not_supported`) when OpenAI is disabled.
+
+Non-streaming example:
+
+```sh
+curl -i http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"anthropic/claude-sonnet-5-5","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+OpenAI SDKs work by setting `base_url` to `http://127.0.0.1:4000/v1`, setting
+the API key to a configured gateway key, and passing `anthropic/<model>` as the
+`model`.
+
+### Parameters and validation
+
+Explicit `null` for an optional field is treated as absent.
+
+Supported parameters:
+
+- `model` (`anthropic/<model>`), `messages` (`system`, `developer`, `user`,
+  `assistant`, and `tool` roles; text and `image_url` base64 data URLs or
+  `http://`/`https://` URLs; `tool_calls` with JSON-object `arguments` and tool
+  results). `system` and `developer` messages are hoisted; consecutive messages
+  with the same role are merged; the first non-system message must be `user`.
+- `max_completion_tokens` and `max_tokens` (`max_completion_tokens` takes
+  precedence; if neither is set, `translation.default_max_tokens` is used).
+- `temperature` (`0`–`1`), `top_p` (`0`–`1`), `stop` (string or up to 4
+  non-empty strings).
+- `stream` and `stream_options` (`include_usage` only; requires `stream: true`).
+- `tools` (function tools; missing `parameters` defaults to
+  `{"type":"object"}`), `tool_choice` (`"auto"`, `"none"`, `"required"`, or a
+  named function), `parallel_tool_calls`, and `user` (mapped to Anthropic
+  `metadata.user_id`).
+
+Accepted only with their default values:
+
+- `n` (`1`), `logprobs` (`false`), `presence_penalty` (`0`),
+  `frequency_penalty` (`0`), `response_format` (`{"type":"text"}`),
+  `modalities` (`["text"]`), and `store` (`false`).
+
+Rejected with `400`:
+
+- Structured output (`response_format` other than `text`), reasoning
+  (`reasoning_effort`), documents and files (`file` parts), audio, `name` on
+  messages, `function` messages, `strict: true` on tools, non-null `refusal`
+  values, `temperature` above `1`, non-default values of accept-only-default
+  parameters, and any unknown parameter.
+
+### Response and streaming behavior
+
+- Response metadata: `id` is `chatcmpl-<anthropic id>`, `object` is
+  `chat.completion`, `created` is Narada's Unix timestamp, and `model` is the
+  prefixed model string sent by the client. Non-text, non-tool blocks (such as
+  `thinking`) are dropped.
+- Finish reasons: `end_turn`, `stop_sequence`, and `pause_turn` map to `stop`;
+  `max_tokens` maps to `length`; `tool_use` maps to `tool_calls`; `refusal`
+  maps to `content_filter`.
+- Usage: `prompt_tokens` sums Anthropic's `input_tokens`,
+  `cache_read_input_tokens`, and `cache_creation_input_tokens`;
+  `completion_tokens` is `output_tokens`; `total_tokens` is their sum;
+  `prompt_tokens_details.cached_tokens` is `cache_read_input_tokens`.
+- Streaming: returns `text/event-stream` with `data: <chunk JSON>\n\n` chunks
+  and a final `data: [DONE]\n\n`, translating text deltas, tool-call starts and
+  argument deltas, finish reasons, and (when `stream_options.include_usage` is
+  `true`) a final usage chunk with `choices: []`. Streams are translated
+  incrementally without buffering the whole response; each upstream SSE event
+  is bounded to 1 MiB, client disconnect cancels the upstream request, and
+  malformed events or truncated streams close the client stream with an error.
+- Headers: translated upstream requests do not forward client headers (Narada
+  sends `content-type`, `anthropic-version: 2023-06-01`, `x-api-key`, `host`,
+  and `x-request-id`). Translated responses return Narada's `content-type` and
+  `x-request-id`, plus upstream `retry-after` and `request-id` (as
+  `x-upstream-request-id`).
+
+### Translation errors
+
+Errors on the translated path use `{"error":{"code","message","type","param"}}`.
+Gateway errors from earlier milestones (`401`, `413`, `502`, `504`) keep the
+standard Narada envelope.
+
+| Condition | Status | `code` | `type` | `param` |
+| --- | --- | --- | --- | --- |
+| Body is not valid JSON or a field has the wrong type or value | 400 | `invalid_request` | `invalid_request_error` | offending field path (for example `messages[2].content`) or `null` |
+| Unknown or unsupported parameter, or a non-default value of an accept-only-default parameter | 400 | `unsupported_parameter` | `invalid_request_error` | the field path |
+| Request needs an unsupported feature | 400 | `unsupported_feature` | `invalid_request_error` | the field path |
+| Non-prefixed model when OpenAI is disabled | 400 | `model_not_supported` | `invalid_request_error` | `model` |
+| Anthropic error response (`{"type":"error","error":{"type","message"}}`) | upstream status | the Anthropic error type | the Anthropic error type | `null` |
+| Anthropic non-2xx response that is not that JSON shape | 502 | `upstream_error` | `api_error` | `null` |
 
 ## Docker
 

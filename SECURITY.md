@@ -44,8 +44,15 @@ the configured provider keys (`NARADA_OPENAI_API_KEY` and
 `NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
 omitted from logs, errors, and debug output.
 
-Provider-level capability flags are declared statically for route mounting and
-are not enforced on request bodies yet.
+Provider-level capability flags are declared statically and enforced on
+translated requests; native passthrough routes do not parse or validate request
+bodies.
+
+When Anthropic is enabled, `POST /v1/chat/completions` buffers the request body
+(bounded by `server.max_request_body_bytes`) and parses it to inspect `model`
+and translate `anthropic/<model>` requests. The translator rejects unknown
+parameters rather than ignoring them. Upstream Anthropic error messages are
+passed through to clients on translated responses, as on native passthrough.
 
 Plain `http://` values for `providers.openai.base_url` and
 `providers.anthropic.base_url` are accepted for local providers and testing,
