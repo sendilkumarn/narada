@@ -23,13 +23,13 @@ of version 0.1.0.
 - Provider-specific error handling
 - Capability modeling
 
-## Milestone 4 — Protocol translation (implemented, in review)
+## Milestone 4 — Protocol translation (implemented)
 
 - Internal protocol representation and OpenAI-to-Anthropic translation
 - Streaming event translation and tool calling
 - Capability validation
 
-## Milestone 5 — Routing and resilience
+## Milestone 5 — Routing and resilience (implemented, in review)
 
 - Model aliases and provider deployments
 - Priority and weighted routing
