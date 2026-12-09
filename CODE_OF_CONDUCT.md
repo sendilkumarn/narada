@@ -54,8 +54,9 @@ further defined and clarified by project maintainers.
 
 ## Enforcement
 
-Narada's confidential reporting contact is pending. Keep identifying details
-and incident reports out of public project spaces. Project maintainers are
+Report incidents confidentially to the maintainers at
+[hello@sendilkumarn.com](mailto:hello@sendilkumarn.com). Keep identifying
+details and incident reports out of public project spaces. Project maintainers are
 expected to review reports fairly, respond in proportion to the circumstances,
 and protect the reporter's confidentiality.
 
