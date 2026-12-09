@@ -44,7 +44,13 @@ impl Inference {
     }
 
     pub(super) fn router(self, max_request_body_bytes: usize) -> Router {
-        let auth = middleware::from_fn_with_state(self.keys.clone(), require_gateway_key);
+        let auth = middleware::from_fn_with_state(
+            crate::auth::GatewayAuth::new(
+                self.keys.clone(),
+                crate::auth::CredentialHeaders::Bearer,
+            ),
+            require_gateway_key,
+        );
         super::with_body_limit(
             Router::new()
                 .route(

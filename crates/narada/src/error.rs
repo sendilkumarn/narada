@@ -1,10 +1,13 @@
 use axum::{
     Json,
+    extract::{Request, State},
     http::{HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GatewayError {
     NotFound,
     MethodNotAllowed,
@@ -13,6 +16,13 @@ pub(crate) enum GatewayError {
     UpstreamUnavailable,
     UpstreamTimeout,
     UpstreamError,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+pub(crate) enum ErrorDialect {
+    Narada,
+    Anthropic,
 }
 
 #[derive(Serialize)]
@@ -26,42 +36,100 @@ struct ErrorDetails {
     message: &'static str,
 }
 
+#[derive(Serialize)]
+struct AnthropicErrorEnvelope {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    error: AnthropicErrorDetails,
+}
+
+#[derive(Serialize)]
+struct AnthropicErrorDetails {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: &'static str,
+}
+
 impl GatewayError {
     pub(crate) fn code(&self) -> &'static str {
         self.details().1
     }
 
-    fn details(&self) -> (StatusCode, &'static str, &'static str) {
+    /// Renders the error in the given dialect. The response carries the
+    /// `GatewayError` as an extension.
+    pub(crate) fn render(self, dialect: ErrorDialect) -> Response {
+        let (status, code, anthropic_type, message) = self.details();
+        let mut response = match dialect {
+            ErrorDialect::Narada => (
+                status,
+                Json(ErrorEnvelope {
+                    error: ErrorDetails { code, message },
+                }),
+            )
+                .into_response(),
+            ErrorDialect::Anthropic => (
+                status,
+                Json(AnthropicErrorEnvelope {
+                    kind: "error",
+                    error: AnthropicErrorDetails {
+                        kind: anthropic_type,
+                        message,
+                    },
+                }),
+            )
+                .into_response(),
+        };
+        if matches!(self, Self::Unauthorized) {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response.extensions_mut().insert(self);
+        response
+    }
+
+    fn details(&self) -> (StatusCode, &'static str, &'static str, &'static str) {
         match self {
-            Self::NotFound => (StatusCode::NOT_FOUND, "not_found", "Route not found"),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "not_found_error",
+                "Route not found",
+            ),
             Self::MethodNotAllowed => (
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method_not_allowed",
+                "invalid_request_error",
                 "Method not allowed for this route",
             ),
             Self::RequestBodyTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_body_too_large",
+                "request_too_large",
                 "Request body exceeds the configured limit",
             ),
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
+                "authentication_error",
                 "Missing or invalid gateway API key",
             ),
             Self::UpstreamUnavailable => (
                 StatusCode::BAD_GATEWAY,
                 "upstream_unavailable",
+                "api_error",
                 "Upstream is unavailable",
             ),
             Self::UpstreamTimeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream_timeout",
+                "timeout_error",
                 "Upstream response timed out",
             ),
             Self::UpstreamError => (
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
+                "api_error",
                 "Upstream protocol error",
             ),
         }
@@ -70,37 +138,59 @@ impl GatewayError {
 
 impl IntoResponse for GatewayError {
     fn into_response(self) -> Response {
-        let (status, code, message) = self.details();
-        let mut response = (
-            status,
-            Json(ErrorEnvelope {
-                error: ErrorDetails { code, message },
-            }),
-        )
-            .into_response();
-        if matches!(self, Self::Unauthorized) {
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        }
-        response
+        self.render(ErrorDialect::Narada)
     }
+}
+
+/// Axum middleware for `middleware::from_fn_with_state(dialect, apply_dialect)`:
+/// re-renders any response that carries a `GatewayError` extension in `dialect`.
+/// Responses without the extension (e.g. native upstream responses) are
+/// returned untouched.
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+pub(crate) async fn apply_dialect(
+    State(dialect): State<ErrorDialect>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    let Some(&error) = response.extensions().get::<GatewayError>() else {
+        return response;
+    };
+    let mut rendered = error.render(dialect);
+    for (name, value) in response.headers() {
+        if name == header::CONTENT_TYPE
+            || name == header::CONTENT_LENGTH
+            || name == header::WWW_AUTHENTICATE
+        {
+            continue;
+        }
+        rendered.headers_mut().append(name.clone(), value.clone());
+    }
+    rendered
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::{body::to_bytes, http::header};
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{HeaderName, Request as HttpRequest, header},
+        middleware,
+        routing::get,
+    };
     use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     use super::*;
 
     #[tokio::test]
-    async fn every_error_has_a_stable_status_code_and_sanitized_message() {
-        for (error, status, code, message, www_authenticate) in [
+    async fn every_error_has_a_stable_status_code_and_sanitized_message_in_both_dialects() {
+        for (error, status, code, anthropic_type, message, www_authenticate) in [
             (
                 GatewayError::NotFound,
                 StatusCode::NOT_FOUND,
                 "not_found",
+                "not_found_error",
                 "Route not found",
                 None,
             ),
@@ -108,6 +198,7 @@ mod tests {
                 GatewayError::MethodNotAllowed,
                 StatusCode::METHOD_NOT_ALLOWED,
                 "method_not_allowed",
+                "invalid_request_error",
                 "Method not allowed for this route",
                 None,
             ),
@@ -115,6 +206,7 @@ mod tests {
                 GatewayError::RequestBodyTooLarge,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_body_too_large",
+                "request_too_large",
                 "Request body exceeds the configured limit",
                 None,
             ),
@@ -122,6 +214,7 @@ mod tests {
                 GatewayError::Unauthorized,
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
+                "authentication_error",
                 "Missing or invalid gateway API key",
                 Some("Bearer"),
             ),
@@ -129,6 +222,7 @@ mod tests {
                 GatewayError::UpstreamUnavailable,
                 StatusCode::BAD_GATEWAY,
                 "upstream_unavailable",
+                "api_error",
                 "Upstream is unavailable",
                 None,
             ),
@@ -136,6 +230,7 @@ mod tests {
                 GatewayError::UpstreamTimeout,
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream_timeout",
+                "timeout_error",
                 "Upstream response timed out",
                 None,
             ),
@@ -143,23 +238,190 @@ mod tests {
                 GatewayError::UpstreamError,
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
+                "api_error",
                 "Upstream protocol error",
                 None,
             ),
         ] {
-            let response = error.into_response();
-            assert_eq!(response.status(), status);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            // Narada dialect via IntoResponse.
+            let narada = error.into_response();
+            assert_eq!(narada.status(), status);
+            assert_eq!(narada.headers()[header::CONTENT_TYPE], "application/json");
             assert_eq!(
-                response
+                narada
                     .headers()
                     .get(header::WWW_AUTHENTICATE)
                     .and_then(|value| value.to_str().ok()),
                 www_authenticate
             );
-            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(narada.extensions().get::<GatewayError>(), Some(&error));
+            let body = to_bytes(narada.into_body(), 1024).await.unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body, json!({"error": {"code": code, "message": message}}));
+
+            // Anthropic dialect via render.
+            let anthropic = error.render(ErrorDialect::Anthropic);
+            assert_eq!(anthropic.status(), status);
+            assert_eq!(
+                anthropic.headers()[header::CONTENT_TYPE],
+                "application/json"
+            );
+            assert_eq!(
+                anthropic
+                    .headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                www_authenticate
+            );
+            assert_eq!(anthropic.extensions().get::<GatewayError>(), Some(&error));
+            let body = to_bytes(anthropic.into_body(), 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "type": "error",
+                    "error": {
+                        "type": anthropic_type,
+                        "message": message
+                    }
+                })
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn apply_dialect_rewrites_gateway_errors_and_preserves_unrelated_headers() {
+        let app = Router::new()
+            .route(
+                "/unauthorized",
+                get(|| async {
+                    let mut response = GatewayError::Unauthorized.into_response();
+                    response.headers_mut().insert(
+                        HeaderName::from_static("x-preserved"),
+                        HeaderValue::from_static("keep-me"),
+                    );
+                    response
+                }),
+            )
+            .route(
+                "/method-not-allowed",
+                get(|| async {
+                    let mut response = GatewayError::MethodNotAllowed.into_response();
+                    response
+                        .headers_mut()
+                        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+                    response
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                ErrorDialect::Anthropic,
+                apply_dialect,
+            ));
+
+        let response = app
+            .clone()
+            .oneshot(
+                HttpRequest::get("/unauthorized")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(response.headers()["x-preserved"], "keep-me");
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "authentication_error",
+                    "message": "Missing or invalid gateway API key"
+                }
+            })
+        );
+
+        let response = app
+            .oneshot(
+                HttpRequest::get("/method-not-allowed")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::ALLOW], "POST");
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Method not allowed for this route"
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_dialect_leaves_responses_without_extension_untouched() {
+        const NATIVE_413: &[u8] = b"raw-upstream-413-payload";
+        const NATIVE_401: &[u8] = b"{\"custom\":\"upstream-401\"}";
+
+        let app = Router::new()
+            .route(
+                "/native-413",
+                get(|| async {
+                    (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        [(header::CONTENT_TYPE, "text/plain")],
+                        NATIVE_413,
+                    )
+                }),
+            )
+            .route(
+                "/native-401",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (header::WWW_AUTHENTICATE, "Custom"),
+                        ],
+                        NATIVE_401,
+                    )
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                ErrorDialect::Anthropic,
+                apply_dialect,
+            ));
+
+        let response = app
+            .clone()
+            .oneshot(HttpRequest::get("/native-413").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), NATIVE_413);
+
+        let response = app
+            .oneshot(HttpRequest::get("/native-401").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Custom");
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), NATIVE_401);
     }
 }
