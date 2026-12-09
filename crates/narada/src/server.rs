@@ -12,8 +12,8 @@ use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
     auth::GatewayKeys,
-    config::{Config, InferenceStatus, Secret},
-    providers::openai::OpenAi,
+    config::{Config, ProviderEnablement, Secret},
+    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, Readiness},
     shutdown,
     transport::{Transport, TransportSettings},
@@ -43,30 +43,59 @@ pub(crate) async fn run(config: &Config) -> Result<()> {
 }
 
 fn configure_inference(config: &Config) -> Result<Option<Inference>> {
-    let missing_settings = match config.inference_status() {
-        InferenceStatus::Enabled => {
-            let openai = &config.providers.openai;
-            let key = openai
-                .api_key()
-                .context("enabled inference requires NARADA_OPENAI_API_KEY")?;
-            let adapter = OpenAi::new(openai.base_url(), key.expose())
-                .context("cannot configure OpenAI adapter")?;
-            let transport = Transport::new(&TransportSettings {
-                connect_timeout: openai.connect_timeout(),
-                response_header_timeout: openai.response_header_timeout(),
-                pool_idle_timeout: openai.pool_idle_timeout(),
-                pool_max_idle_per_host: openai.pool_max_idle_per_host(),
-            })
-            .context("cannot initialize upstream transport")?;
-            let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
-            return Ok(Some(Inference::new(adapter, transport, keys)));
+    let mut providers = Vec::new();
+    for (provider, settings, enablement) in [
+        (
+            Provider::OpenAi,
+            &config.providers.openai,
+            config.openai_enablement(),
+        ),
+        (
+            Provider::Anthropic,
+            &config.providers.anthropic,
+            config.anthropic_enablement(),
+        ),
+    ] {
+        if let ProviderEnablement::Disabled { missing_settings } = enablement {
+            tracing::info!(
+                provider = provider.name(),
+                enabled = false,
+                missing_settings,
+                "Inference provider configured"
+            );
+            continue;
         }
-        InferenceStatus::MissingGatewayKeys => "NARADA_GATEWAY_API_KEYS",
-        InferenceStatus::MissingProviderKey => "NARADA_OPENAI_API_KEY",
-        InferenceStatus::MissingBoth => "NARADA_GATEWAY_API_KEYS, NARADA_OPENAI_API_KEY",
-    };
-    tracing::info!(missing_settings, "Inference disabled");
-    Ok(None)
+
+        let key = settings
+            .api_key()
+            .with_context(|| format!("enabled {} provider requires an API key", provider.name()))?
+            .expose();
+        let base_url = settings.base_url();
+        let adapter = match provider {
+            Provider::OpenAi => Adapter::OpenAi(
+                OpenAi::new(base_url, key).context("cannot configure OpenAI adapter")?,
+            ),
+            Provider::Anthropic => Adapter::Anthropic(
+                Anthropic::new(base_url, key).context("cannot configure Anthropic adapter")?,
+            ),
+        };
+        let transport = Transport::new(&TransportSettings {
+            connect_timeout: settings.connect_timeout(),
+            response_header_timeout: settings.response_header_timeout(),
+            pool_idle_timeout: settings.pool_idle_timeout(),
+            pool_max_idle_per_host: settings.pool_max_idle_per_host(),
+        })
+        .with_context(|| format!("cannot initialize {} upstream transport", provider.name()))?;
+
+        tracing::info!(
+            provider = provider.name(),
+            enabled = true,
+            "Inference provider configured"
+        );
+        providers.push((adapter, transport));
+    }
+    let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
+    Ok((!providers.is_empty()).then(|| Inference::new(keys, providers)))
 }
 
 async fn serve<L: Listener>(

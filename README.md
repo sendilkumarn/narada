@@ -3,10 +3,11 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 2).** Narada adds OpenAI Chat
-> Completions passthrough over a pooled upstream transport with static gateway
-> API keys. It is not production-ready; protocol translation, routing, and
-> usage metering are not implemented yet. See the [roadmap](ROADMAP.md).
+> **Status: early development (Milestone 3).** Narada provides native OpenAI
+> Chat Completions and Anthropic Messages passthrough over per-provider pooled
+> upstream transports with static gateway API keys. It is not production-ready;
+> protocol translation, routing, and usage metering are not implemented yet.
+> See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -15,9 +16,10 @@ hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
 
 Narada provides an HTTP server, typed configuration, structured logs, request
 IDs, body limits, health checks, bounded graceful shutdown, static gateway
-authentication, and native OpenAI Chat Completions passthrough. Protocol
-translation, routing, retries, rate limits, usage metering, and per-key policy
-are planned. Use this build for local development and evaluation. See
+authentication, provider-specific error dialects, and native OpenAI Chat
+Completions and Anthropic Messages passthrough. Protocol translation, routing,
+retries, rate limits, usage metering, and per-key policy are planned. Use this
+build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
 Narada runs as a single Tokio process with an Axum router. The
@@ -67,14 +69,26 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.openai.response_header_timeout_seconds` | `NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
 | `providers.openai.pool_idle_timeout_seconds` | `NARADA_OPENAI_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.openai.pool_max_idle_per_host` | `NARADA_OPENAI_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
+| `providers.anthropic.base_url` | `NARADA_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Absolute `http` or `https` URL with a host, without user info, query, or fragment (trailing `/` removed; excludes `/v1`) |
+| — (environment-only) | `NARADA_ANTHROPIC_API_KEY` | unset | 1–1024 visible ASCII characters |
+| `providers.anthropic.connect_timeout_seconds` | `NARADA_ANTHROPIC_CONNECT_TIMEOUT_SECONDS` | `10` | Integer 1–300 seconds |
+| `providers.anthropic.response_header_timeout_seconds` | `NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
+| `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
+| `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
 
-Secrets (`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY`) are read only
-from the environment; placing them in TOML fails as an unknown field.
+The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
+Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
+(`{base_url}/v1/messages`).
+
+Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
+`NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
+TOML fails as an unknown field.
 
 > [!WARNING]
-> Setting `providers.openai.base_url` (or `NARADA_OPENAI_BASE_URL`) to a plain
-> `http://` URL sends the provider API key unencrypted. Use `http://` only for
-> local providers or tests on a trusted interface.
+> Setting a provider's `base_url` (`providers.openai.base_url`,
+> `providers.anthropic.base_url`, or their environment overrides) to a plain
+> `http://` URL sends that provider's API key unencrypted. Use `http://` only
+> for local providers or tests on a trusted interface.
 
 Narada rejects unreadable selected files, unknown TOML fields, and malformed
 or mistyped values. It validates the effective settings after overrides.
@@ -114,10 +128,16 @@ configured deadline emits a warning and ends with a successful exit.
 ## Chat Completions
 
 `POST /v1/chat/completions` forwards requests to `{base_url}/chat/completions`
-as a native OpenAI passthrough. Inference is enabled only when both
-`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are set. When either is
-missing, `/v1/chat/completions` is not routed and returns `404` with
-`not_found`, and startup logs an `info` event naming the missing setting.
+as a native OpenAI passthrough. Each provider is enabled independently: OpenAI
+is enabled when both `NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are
+set. When disabled, `/v1/chat/completions` is not mounted and returns `404`
+with `not_found`. At startup, Narada logs an `info` event
+`"Inference provider configured"` for each provider with `provider`, `enabled`,
+and (when disabled) `missing_settings`.
+
+Provider capabilities are declared statically per provider internally and used
+to mount enabled provider routes; capability flags are not enforced on request
+bodies yet.
 
 Clients authenticate with `Authorization: Bearer <gateway key>`. The examples
 read one of the configured gateway keys from a client-side `GATEWAY_KEY`
@@ -170,6 +190,87 @@ envelope (`error.code` and `error.message`):
 
 If an upstream failure occurs after response headers are sent, Narada closes
 the client response stream with an error instead of appending a JSON body.
+
+## Messages
+
+`POST /v1/messages` forwards requests to `{base_url}/v1/messages` as a native
+Anthropic passthrough. Anthropic is enabled independently when both
+`NARADA_GATEWAY_API_KEYS` and `NARADA_ANTHROPIC_API_KEY` are set. When
+disabled, `/v1/messages` is not mounted and returns `404` with `not_found` in
+the Narada error envelope.
+
+Clients authenticate with `x-api-key: <gateway key>` (the Anthropic SDK
+default) or `Authorization: Bearer <gateway key>`, with exactly one credential
+header present. Anthropic SDKs work by setting their base URL to
+`http://127.0.0.1:4000` and their API key to a configured gateway key.
+
+Non-streaming request:
+
+```sh
+curl -i http://127.0.0.1:4000/v1/messages \
+  -H "x-api-key: $GATEWAY_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-5-5","max_tokens":128,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Streaming request (`-N` disables output buffering in `curl`):
+
+```sh
+curl -N http://127.0.0.1:4000/v1/messages \
+  -H "x-api-key: $GATEWAY_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-5-5","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Request bodies stream unchanged and unparsed up to
+`server.max_request_body_bytes`. Image and document inputs can be large;
+operators may need to raise `server.max_request_body_bytes` above the 1 MiB
+default. Client query strings are dropped. Upstream statuses and bodies pass
+through unchanged, including Anthropic error responses and `529` overloaded
+responses.
+
+Narada does not add a default `anthropic-version` header: a request without one
+reaches Anthropic unchanged and receives Anthropic's own error.
+
+Forwarded request headers (all others, including `authorization`, `x-api-key`,
+`cookie`, `host`, hop-by-hop headers, `x-stainless-*`, and `x-forwarded-*`, are
+dropped): `content-type`, `accept`, `anthropic-version`, and `anthropic-beta`.
+Narada sets `x-api-key` to the provider key, `host` for the upstream authority,
+and `x-request-id` to Narada's generated request ID.
+
+Forwarded response headers (`anthropic-organization-id`, `content-length`, and
+hop-by-hop headers are not copied): `content-type`, `cache-control`,
+`retry-after`, `x-should-retry`, and any header starting with
+`anthropic-ratelimit-`. The upstream `request-id` header is returned as
+`x-upstream-request-id`, while Narada's own ID remains in `x-request-id`.
+
+### Error formats
+
+Gateway-generated errors on a provider route use that route's error dialect.
+Unmatched paths and disabled providers use the `narada` envelope. Native
+upstream errors are never rewritten.
+
+| Route | Dialect |
+| --- | --- |
+| Health, readiness, version, fallback | `narada` |
+| `/v1/chat/completions` | `narada` |
+| `/v1/messages` | `anthropic` |
+
+The `anthropic` dialect renders
+`{"type":"error","error":{"type":"<type>","message":"<message>"}}` with the
+same status code and message as the `narada` envelope. `401` responses include
+`WWW-Authenticate: Bearer` in both dialects.
+
+| Gateway error | Status | Anthropic `error.type` |
+| --- | --- | --- |
+| `unauthorized` | 401 | `authentication_error` |
+| `method_not_allowed` | 405 | `invalid_request_error` |
+| `request_body_too_large` | 413 | `request_too_large` |
+| `upstream_unavailable` | 502 | `api_error` |
+| `upstream_error` | 502 | `api_error` |
+| `upstream_timeout` | 504 | `timeout_error` |
 
 ## Docker
 
