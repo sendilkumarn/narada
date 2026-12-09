@@ -7,6 +7,8 @@ mod routes;
 mod server;
 mod shutdown;
 mod telemetry;
+#[allow(dead_code)] // Wired into the inference route in a later commit.
+mod transport;
 
 use anyhow::{Context, Result};
 use clap::Parser;
