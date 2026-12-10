@@ -60,7 +60,6 @@ impl AliasTable {
     /// keeps a deployment of it; otherwise its breaker starts closed. Plans
     /// and permits from this table keep working, and outcomes recorded on a
     /// kept breaker count in the new table.
-    #[allow(dead_code, reason = "called by the snapshot swap once it lands")]
     pub(crate) fn reconfigure(&self, aliases: Vec<(String, Vec<DeploymentSpec>)>) -> Self {
         let mut kept = HashMap::new();
         for (alias, specs) in &aliases {

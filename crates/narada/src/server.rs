@@ -7,67 +7,260 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::{Router, serve::Listener};
-use tokio::{net::TcpListener, sync::oneshot, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{oneshot, watch},
+    time::{Instant, timeout_at},
+};
 
 use crate::{
-    access::keys::KeyStore,
+    access::keys,
+    admin,
     auth::GatewayKeys,
-    catalog::build,
+    catalog::{Catalog, build},
     config::{Config, ProviderEnablement, Secret},
-    limits::admission::Limiter,
-    metering::{
-        pricing::PriceTable,
-        sink::{FileSettings, UsageSink, UsageWriter},
+    control::{
+        AdminKeys, Control,
+        rows::{self, Stored},
+        snapshot::{Live, Snapshot, seed},
     },
+    metering::sink::{FileSettings, UsageSink, UsageWriter},
     providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
-    routes::{self, Inference, Meter, Readiness},
-    routing::{breaker::BreakerSettings, plan::AliasTable},
+    routes::{self, Inference, InferenceSettings, Readiness},
+    routing::breaker::BreakerSettings,
     shutdown,
+    storage::{self, Storage, retention::RetentionTask, usage::DatabaseWriter},
     transport::{Transport, TransportSettings},
 };
 
-pub(crate) async fn run(config: &Config) -> Result<()> {
+const SECONDS_PER_DAY: u64 = 86_400;
+
+pub(crate) async fn run(config: Config) -> Result<()> {
     config.check_serve()?;
-    let (meter, usage_writer) = configure_metering(config)?;
-    let inference = configure_inference(config, meter)?;
-    let config = &config.server;
+    let storage = open_storage(&config).await?;
+    let breaker = BreakerSettings {
+        failure_threshold: config.routing.breaker_failure_threshold(),
+        cooldown: config.routing.breaker_cooldown(),
+    };
+    let (snapshot, stored) = match &storage {
+        Some(storage) => {
+            let stored = load_catalog(storage).await?;
+            check_admin_keys(&config, &stored.catalog)?;
+            let snapshot = build_snapshot(&config, stored.catalog.clone(), breaker)?;
+            // Budgets and quotas continue from the usage stored for their
+            // current periods.
+            seed(storage, snapshot.limiter(), None, SystemTime::now())
+                .await
+                .context("cannot read stored usage from the database at storage.sqlite_path")?;
+            (snapshot, Some(stored))
+        }
+        // Provider enablement still reads the TOML catalog, so it is copied.
+        None => (
+            build_snapshot(&config, config.catalog().clone(), breaker)?,
+            None,
+        ),
+    };
+    log_catalog(&snapshot);
+    let (sink, writers) = configure_metering(&config, storage.as_ref(), snapshot.catalog())?;
+    let retention = match (&storage, config.storage().usage_retention_days()) {
+        (Some(storage), Some(days)) => {
+            Some(storage.spawn_retention(Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)))
+        }
+        _ => None,
+    };
+
+    // The snapshot changes while serving only through the admin listener.
+    let (live, control) = match (storage, stored) {
+        (Some(storage), Some(stored)) if !config.admin().keys().is_empty() => {
+            let live = Live::swappable(snapshot);
+            let control = Control::new(
+                storage,
+                live.clone(),
+                stored,
+                AdminKeys::new(config.admin().keys()),
+                |provider| config.enablement(provider),
+            );
+            (live, Some(Arc::new(control)))
+        }
+        _ => (Live::fixed(snapshot), None),
+    };
+    let inference = configure_inference(&config, live, sink)?;
+
+    let server = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
-    let address = config.address();
+    let address = server.address();
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot bind HTTP listener to {address}"))?;
-
     let readiness = Readiness::default();
-    let app = routes::router(readiness.clone(), config.max_request_body_bytes, inference);
+    let app = routes::router(readiness.clone(), server.max_request_body_bytes, inference);
     tracing::info!(%address, "HTTP listener bound");
-    let result = serve(
-        listener,
-        app,
-        readiness,
-        shutdown,
-        config.shutdown_timeout(),
-    )
-    .await;
-    if let Some(writer) = usage_writer {
-        // The usage file drains within the grace period that began with the
-        // shutdown signal, after the HTTP server has finished or given up.
-        let deadline = match &result {
-            Ok(Some(deadline)) => *deadline,
-            _ => Instant::now() + config.shutdown_timeout(),
-        };
-        writer.shutdown(deadline).await;
+
+    let (stop_admin, admin_stopped) = watch::channel(false);
+    let admin = match control {
+        Some(control) => {
+            let address = config.admin().address();
+            let listener = TcpListener::bind(address)
+                .await
+                .with_context(|| format!("cannot bind admin listener to {address}"))?;
+            tracing::info!(%address, "Admin listener bound");
+            Some(tokio::spawn(serve_admin(
+                listener,
+                admin::router(control),
+                admin_stopped,
+                server.shutdown_timeout(),
+            )))
+        }
+        None => None,
+    };
+
+    // One signal stops both listeners; readiness covers inference only.
+    let signal = async {
+        let result = shutdown.await;
+        stop_admin.send_replace(true);
+        result
+    };
+    let result = serve(listener, app, readiness, signal, server.shutdown_timeout()).await;
+    stop_admin.send_replace(true);
+    // Writers drain within the grace period that began with the shutdown
+    // signal, after the HTTP servers have finished or given up.
+    let deadline = match &result {
+        Ok(Some(deadline)) => *deadline,
+        _ => Instant::now() + server.shutdown_timeout(),
+    };
+    if let Some(admin) = admin {
+        match timeout_at(deadline, admin).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => tracing::warn!(error = %error, "Admin server failed"),
+            Ok(Err(_)) => tracing::warn!("Admin server failed"),
+            Err(_) => tracing::warn!("Admin shutdown deadline reached"),
+        }
     }
+    writers.shutdown(retention, deadline).await;
     result.map(drop).context("HTTP server failed")
 }
 
-/// Builds the price table and the usage sink. Opens the usage file, if
-/// configured, and starts its writer.
-fn configure_metering(config: &Config) -> Result<(Arc<Meter>, Option<UsageWriter>)> {
-    let prices = PriceTable::new(build::price_entries(config.catalog()));
+/// Opens and migrates the database when `storage.sqlite_path` is set.
+async fn open_storage(config: &Config) -> Result<Option<Storage>> {
+    let Some(path) = config.storage().sqlite_path() else {
+        return Ok(None);
+    };
+    let path = path.to_owned();
+    let settings = storage::Settings {
+        usage_queue_capacity: config.storage().usage_queue_capacity(),
+        ..storage::Settings::default()
+    };
+    // The error names the setting rather than the path.
+    let storage = tokio::task::spawn_blocking(move || Storage::open(&path, settings))
+        .await
+        .context("cannot open the database at storage.sqlite_path")?
+        .context("cannot open the database at storage.sqlite_path")?;
+    tracing::info!(schema_version = storage.schema_version(), "Storage opened");
+    Ok(Some(storage))
+}
+
+/// Reads and validates the stored catalog.
+async fn load_catalog(storage: &Storage) -> Result<Stored> {
+    let rows = storage
+        .run(|storage| storage.load_catalog())
+        .await
+        .context("cannot read the catalog from the database at storage.sqlite_path")?;
+    let stored = rows::load(rows)?;
+    let catalog = &stored.catalog;
+    tracing::info!(
+        organizations = catalog.organizations().len(),
+        teams = catalog.team_count(),
+        keys = catalog.keys().count(),
+        models = catalog.models().len(),
+        pricing_entries = catalog.pricing().len(),
+        "Catalog loaded"
+    );
+    Ok(stored)
+}
+
+/// Admin keys must never authenticate as gateway keys, nor the reverse.
+fn check_admin_keys(config: &Config, catalog: &Catalog) -> Result<()> {
+    let admin_keys = AdminKeys::new(config.admin().keys());
+    if catalog
+        .keys()
+        .any(|(_, _, key)| admin_keys.contains(key.digest()))
+    {
+        bail!("invalid admin.keys; an admin key sha256 equals a stored virtual key sha256");
+    }
+    if config
+        .gateway
+        .api_keys
+        .iter()
+        .any(|key| admin_keys.contains(&keys::digest(key.expose().as_bytes())))
+    {
+        bail!("invalid admin.keys; an admin key must differ from every gateway API key");
+    }
+    Ok(())
+}
+
+/// Builds the first snapshot, after checking that every alias names an
+/// enabled provider.
+fn build_snapshot(config: &Config, catalog: Catalog, breaker: BreakerSettings) -> Result<Snapshot> {
+    build::check_alias_providers(&catalog, |provider| config.enablement(provider))?;
+    Ok(Snapshot::build(catalog, breaker)?)
+}
+
+fn log_catalog(snapshot: &Snapshot) {
+    let catalog = snapshot.catalog();
+    let store = snapshot.virtual_keys();
+    if !store.is_empty() {
+        tracing::info!(
+            organizations = catalog.organizations().len(),
+            teams = catalog.team_count(),
+            keys = store.len(),
+            inactive_keys = store.inactive_at(SystemTime::now()),
+            "Virtual keys configured"
+        );
+    }
+    let levels = build::limit_scopes(catalog)
+        .iter()
+        .filter(|(_, limits)| !limits.is_empty())
+        .count();
+    if levels > 0 {
+        tracing::info!(levels, "Limits configured");
+    }
+}
+
+/// The writers that drain at shutdown.
+struct Writers {
+    file: Option<UsageWriter>,
+    database: Option<DatabaseWriter>,
+}
+
+impl Writers {
+    /// Drains the database writer, stops retention, and drains the usage
+    /// file, all by `deadline`.
+    async fn shutdown(self, retention: Option<RetentionTask>, deadline: Instant) {
+        if let Some(writer) = self.database {
+            writer.shutdown(deadline).await;
+        }
+        if let Some(retention) = retention
+            && timeout_at(deadline, retention.stop()).await.is_err()
+        {
+            tracing::warn!("Usage retention stop deadline reached");
+        }
+        if let Some(writer) = self.file {
+            writer.shutdown(deadline).await;
+        }
+    }
+}
+
+/// Builds the usage sink: the log, the usage file if configured, and the
+/// database with storage. Starts their writers.
+fn configure_metering(
+    config: &Config,
+    storage: Option<&Storage>,
+    catalog: &Catalog,
+) -> Result<(UsageSink, Writers)> {
     let metering = &config.metering;
-    let (sink, writer) = match metering.usage_log_path() {
+    let (sink, file) = match metering.usage_log_path() {
         Some(path) => {
             // The error names the setting rather than the path.
             let (sink, writer) = UsageSink::with_file(FileSettings {
@@ -81,16 +274,25 @@ fn configure_metering(config: &Config) -> Result<(Arc<Meter>, Option<UsageWriter
         }
         None => (UsageSink::log_only(), None),
     };
+    let (sink, database) = match storage {
+        Some(storage) => {
+            let (recorder, writer) = storage
+                .spawn_usage_writer()
+                .context("cannot open the database at storage.sqlite_path")?;
+            (sink.with_recorder(Arc::new(recorder)), Some(writer))
+        }
+        None => (sink, None),
+    };
     tracing::info!(
-        pricing_entries = config.catalog().pricing().len(),
-        usage_file = writer.is_some(),
+        pricing_entries = catalog.pricing().len(),
+        usage_file = file.is_some(),
+        usage_database = database.is_some().then_some(true),
         "Metering configured"
     );
-    Ok((Arc::new(Meter { prices, sink }), writer))
+    Ok((sink, Writers { file, database }))
 }
 
-fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Inference>> {
-    let aliases = configure_aliases(config)?;
+fn configure_inference(config: &Config, live: Live, sink: UsageSink) -> Result<Option<Inference>> {
     let mut providers = Vec::new();
     for (provider, settings, enablement) in [
         (
@@ -143,61 +345,44 @@ fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Infe
         providers.push((adapter, transport));
     }
     let static_keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
-    let virtual_keys = configure_virtual_keys(config)?;
-    let limiter = configure_limits(config);
     Ok((!providers.is_empty()).then(|| {
-        Inference::new(
+        Inference::from_live(
             static_keys,
-            virtual_keys,
             providers,
-            config.translation.default_max_tokens(),
-            aliases,
-            config.routing.max_attempts(),
-            meter,
+            live,
+            sink,
+            InferenceSettings {
+                default_max_tokens: config.translation.default_max_tokens(),
+                max_attempts: config.routing.max_attempts(),
+                default_output_tokens: config.limits.default_output_tokens(),
+            },
         )
-        .with_limits(limiter, config.limits.default_output_tokens())
     }))
 }
 
-/// Builds the per-process limit state of every organization, team, and key.
-fn configure_limits(config: &Config) -> Arc<Limiter> {
-    let scopes = build::limit_scopes(config.catalog());
-    let levels = scopes
-        .iter()
-        .filter(|(_, limits)| !limits.is_empty())
-        .count();
-    if levels > 0 {
-        tracing::info!(levels, "Limits configured");
+/// Serves the admin router until `stop`, then drains within
+/// `shutdown_timeout`.
+async fn serve_admin(
+    listener: TcpListener,
+    app: Router,
+    mut stop: watch::Receiver<bool>,
+    shutdown_timeout: Duration,
+) -> io::Result<()> {
+    let mut graceful = stop.clone();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = graceful.wait_for(|stopped| *stopped).await;
+        })
+        .into_future();
+    let mut server = pin!(server);
+    let stopped = async move {
+        // The guard is not `Send`, so it is dropped here.
+        stop.wait_for(|stopped| *stopped).await.map(drop)
+    };
+    tokio::select! {
+        _ = stopped => shutdown::drain(server, shutdown_timeout).await,
+        result = &mut server => result,
     }
-    Arc::new(Limiter::new(scopes))
-}
-
-/// Builds the virtual key store. Each key's policy holds its organization,
-/// team, and key allowlists, in that order.
-fn configure_virtual_keys(config: &Config) -> Result<KeyStore> {
-    let catalog = config.catalog();
-    let store = build::key_store(catalog)?;
-    if !store.is_empty() {
-        tracing::info!(
-            organizations = catalog.organizations().len(),
-            teams = catalog.team_count(),
-            keys = store.len(),
-            inactive_keys = store.inactive_at(SystemTime::now()),
-            "Virtual keys configured"
-        );
-    }
-    Ok(store)
-}
-
-fn configure_aliases(config: &Config) -> Result<AliasTable> {
-    build::check_alias_providers(config.catalog(), |provider| config.enablement(provider))?;
-    Ok(AliasTable::new(
-        build::alias_specs(config.catalog()),
-        BreakerSettings {
-            failure_threshold: config.routing.breaker_failure_threshold(),
-            cooldown: config.routing.breaker_cooldown(),
-        },
-    ))
 }
 
 /// Serves until the shutdown signal, then drains within `shutdown_timeout`.

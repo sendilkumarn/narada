@@ -23,13 +23,6 @@ pub(crate) struct CatalogSpec {
     pub(crate) pricing: Vec<PricingSpec>,
 }
 
-impl CatalogSpec {
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.organizations.is_empty() && self.models.is_empty() && self.pricing.is_empty()
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OrganizationSpec {
@@ -97,7 +90,6 @@ const GENERATED_KEY_PREFIX: &str = "nk_";
 
 /// A key creation body: a [`KeySpec`] whose `sha256` may be omitted, in which
 /// case Narada generates the key.
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NewKeySpec {
@@ -131,7 +123,6 @@ impl fmt::Debug for NewKeySpec {
     }
 }
 
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 impl NewKeySpec {
     /// Returns the key spec to validate. Without a `sha256`, generates the key
     /// `nk_` followed by the hex of `random` (32 bytes from the OS random
@@ -226,7 +217,6 @@ pub(crate) struct PricingSpec {
 /// A partial update of an organization or team. Present fields replace the
 /// stored ones; `null` clears an optional field. The id may be repeated but
 /// never changed.
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LevelPatch {
@@ -240,12 +230,6 @@ pub(crate) struct LevelPatch {
     pub(crate) limits: Option<Option<LimitsSpec>>,
 }
 
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
-pub(crate) type OrganizationPatch = LevelPatch;
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
-pub(crate) type TeamPatch = LevelPatch;
-
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 impl LevelPatch {
     /// The names of the fields present, for the audit log.
     pub(crate) fn field_names(&self) -> Vec<&'static str> {
@@ -262,7 +246,6 @@ impl LevelPatch {
 
 /// A partial update of a virtual key, like [`LevelPatch`]. The id and hash
 /// are immutable; rotate a key by creating another.
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KeyPatch {
@@ -280,7 +263,6 @@ pub(crate) struct KeyPatch {
     pub(crate) limits: Option<Option<LimitsSpec>>,
 }
 
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 impl KeyPatch {
     /// The names of the fields present, for the audit log.
     pub(crate) fn field_names(&self) -> Vec<&'static str> {
@@ -298,7 +280,6 @@ impl KeyPatch {
 }
 
 /// Distinguishes a present field, including `null`, from an absent one.
-#[allow(dead_code, reason = "used by the Milestone 9 control plane")]
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error> {

@@ -10,19 +10,17 @@
 //! See `docs/prompts/009-control-plane.md` and ADR-011.
 
 pub(crate) mod build;
+mod edit;
 pub(crate) mod entity;
 pub(crate) mod spec;
 pub(crate) mod time;
 mod types;
 pub(crate) mod validate;
 
-#[allow(unused_imports, reason = "used by the Milestone 9 control plane")]
 pub(crate) use entity::EntityError;
-#[allow(unused_imports, reason = "used by the Milestone 9 control plane")]
-pub(crate) use types::{
-    Allowlists, Catalog, Deployment, DeploymentProvider, Key, Model, Organization, PricingEntry,
-    RouteName, Team,
-};
+#[cfg(test)]
+pub(crate) use types::RouteName;
+pub(crate) use types::{Catalog, DeploymentProvider, Key, Model, Organization, PricingEntry, Team};
 
 #[cfg(test)]
 mod tests;

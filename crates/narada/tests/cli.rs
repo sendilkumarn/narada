@@ -5,13 +5,19 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-const SETTINGS: [&str; 6] = [
+const SETTINGS: &[&str] = &[
     "NARADA_SERVER_HOST",
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
     "NARADA_LOGGING_LEVEL",
     "NARADA_LOGGING_FORMAT",
+    "NARADA_STORAGE_SQLITE_PATH",
+    "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+    "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+    "NARADA_ADMIN_HOST",
+    "NARADA_ADMIN_PORT",
+    "NARADA_ADMIN_KEYS",
 ];
 
 /// Runs narada with only the given settings in its environment.
@@ -256,4 +262,266 @@ fn keys_hash_rejects_invalid_input_without_echoing_it() {
         assert!(!message.contains("placeholder"), "{message}");
         assert!(!message.contains("kkkk"), "{message}");
     }
+}
+
+/// A unique directory under Cargo's integration test directory, removed on drop.
+struct TempDirectory(PathBuf);
+
+impl TempDirectory {
+    fn new(prefix: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const CATALOG: &str = r#"
+[[organizations]]
+id = "acme"
+
+[[organizations.teams]]
+id = "search"
+
+[[organizations.teams.keys]]
+id = "search-prod"
+sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
+
+[[organizations.teams.keys]]
+id = "search-dev"
+sha256 = "00000000000000000000000000000000000000000000000000000000000000bb"
+
+[[models]]
+name = "fast"
+[[models.deployments]]
+provider = "openai"
+model = "gpt-test"
+
+[[pricing]]
+provider = "openai"
+model = "gpt-*"
+effective_from = 2026-01-01T00:00:00Z
+input_per_million = "1"
+output_per_million = "2"
+"#;
+
+/// Writes a config with storage at `database` and `catalog`.
+fn storage_config(directory: &TempDirectory, database: &std::path::Path, catalog: &str) -> PathBuf {
+    let path = directory.0.join("narada.toml");
+    let contents = format!(
+        "[storage]\nsqlite_path = {:?}\n{catalog}",
+        database.to_str().unwrap()
+    );
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+#[test]
+fn db_import_copies_the_catalog_once_with_an_audit_row() {
+    let directory = TempDirectory::new("db-import");
+    let database = directory.0.join("database-sentinel.db");
+    let config = storage_config(&directory, &database, CATALOG);
+    let args = ["db", "import", "--config", config.to_str().unwrap()];
+
+    let output = cli(&args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "Imported 1 organizations, 1 teams, 2 keys, 1 model aliases, and 1 pricing entries\n"
+    );
+
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let keys: i64 = connection
+        .query_row("SELECT count(*) FROM virtual_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(keys, 2);
+    let audit: (String, String, String, String) = connection
+        .query_row(
+            "SELECT actor, action, target_type, fields FROM audit_events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        audit,
+        (
+            "cli".to_owned(),
+            "catalog.import".to_owned(),
+            "catalog".to_owned(),
+            r#"["organizations","models","pricing"]"#.to_owned(),
+        )
+    );
+    drop(connection);
+
+    // A second import is refused and changes nothing.
+    let again = cli(&args);
+    assert_eq!(again.status.code(), Some(1));
+    let message = stderr(&again);
+    assert!(message.contains("already has catalog rows"), "{message}");
+    assert!(!message.contains("sentinel"), "{message}");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    let audits: i64 = connection
+        .query_row("SELECT count(*) FROM audit_events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(audits, 1);
+
+    // Serving refuses the same file while it still has a TOML catalog.
+    let served = cli_with_env(
+        &["serve", "--config", config.to_str().unwrap()],
+        &[("NARADA_SERVER_PORT", "1")],
+    );
+    assert_eq!(served.status.code(), Some(1));
+    assert!(
+        stderr(&served).contains("narada db import"),
+        "{}",
+        stderr(&served)
+    );
+}
+
+#[test]
+fn db_import_requires_storage_and_a_catalog() {
+    let directory = TempDirectory::new("db-import-invalid");
+    let without_storage = directory.0.join("plain.toml");
+    fs::write(&without_storage, CATALOG).unwrap();
+    let output = cli(&[
+        "db",
+        "import",
+        "--config",
+        without_storage.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("db import requires storage.sqlite_path"),
+        "{}",
+        stderr(&output)
+    );
+
+    let database = directory.0.join("empty.db");
+    let empty = storage_config(&directory, &database, "");
+    let output = cli(&["db", "import", "--config", empty.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("no organizations, models, or pricing"),
+        "{}",
+        stderr(&output)
+    );
+
+    let invalid = storage_config(
+        &directory,
+        &database,
+        "[[organizations]]\nid = \"Invalid Sentinel\"\n",
+    );
+    let output = cli(&["db", "import", "--config", invalid.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(message.contains("organizations[0].id"), "{message}");
+    assert!(!message.contains("Sentinel"), "{message}");
+
+    // The parent directory must exist; the error names the setting only.
+    let missing = directory.0.join("missing-sentinel").join("narada.db");
+    let config = storage_config(&directory, &missing, CATALOG);
+    let output = cli(&["db", "import", "--config", config.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let message = stderr(&output);
+    assert!(message.contains("storage.sqlite_path"), "{message}");
+    assert!(!message.contains("missing-sentinel"), "{message}");
+}
+
+#[test]
+fn db_backup_writes_an_owner_only_copy_and_never_overwrites() {
+    let directory = TempDirectory::new("db-backup");
+    let database = directory.0.join("narada.db");
+    let config = storage_config(&directory, &database, CATALOG);
+    let config = config.to_str().unwrap();
+
+    // Without a database there is nothing to back up.
+    let destination = directory.0.join("copy.db");
+    let output = cli(&[
+        "db",
+        "backup",
+        "--config",
+        config,
+        destination.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("storage.sqlite_path"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!destination.exists());
+
+    assert!(cli(&["db", "import", "--config", config]).status.success());
+    let output = cli(&[
+        "db",
+        "backup",
+        "--config",
+        config,
+        destination.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "Backup written\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&destination).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let copy = rusqlite::Connection::open(&destination).unwrap();
+    let keys: i64 = copy
+        .query_row("SELECT count(*) FROM virtual_keys", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(keys, 2);
+    drop(copy);
+
+    let before = fs::read(&destination).unwrap();
+    let output = cli(&[
+        "db",
+        "backup",
+        "--config",
+        config,
+        destination.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(fs::read(&destination).unwrap(), before);
+
+    // Backup requires storage.
+    let plain = directory.0.join("plain.toml");
+    fs::write(&plain, "").unwrap();
+    let output = cli(&[
+        "db",
+        "backup",
+        "--config",
+        plain.to_str().unwrap(),
+        directory.0.join("other.db").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("db backup requires storage.sqlite_path"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn db_commands_are_listed_in_help() {
+    let output = cli(&["db", "--help"]);
+    assert!(output.status.success());
+    let help = stdout(&output);
+    assert!(help.contains("import"), "{help}");
+    assert!(help.contains("backup"), "{help}");
+    let output = cli(&["db", "backup", "--help"]);
+    assert!(stdout(&output).contains("--config <FILE>"));
+    assert!(stdout(&output).contains("<DESTINATION>"));
 }

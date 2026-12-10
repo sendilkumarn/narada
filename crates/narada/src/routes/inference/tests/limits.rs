@@ -124,10 +124,10 @@ impl Gateway {
             vec![(ALIAS.to_owned(), deployments)]
         };
         let meter = Arc::new(Meter {
-            prices: PriceTable::new(vec![
+            prices: Arc::new(PriceTable::new(vec![
                 price(Provider::OpenAi, "gpt-test*", 1_000_000, 2_000_000),
                 price(Provider::Anthropic, "claude-test*", 3_000_000, 15_000_000),
-            ]),
+            ])),
             sink: UsageSink::log_only(),
         });
         let inference = Inference::new(

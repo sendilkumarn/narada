@@ -139,7 +139,10 @@ impl UsageFile {
         Self {
             dir,
             writer: Some(writer),
-            meter: Arc::new(Meter { prices, sink }),
+            meter: Arc::new(Meter {
+                prices: Arc::new(prices),
+                sink,
+            }),
         }
     }
 

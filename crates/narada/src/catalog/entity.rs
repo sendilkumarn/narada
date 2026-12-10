@@ -1,7 +1,6 @@
 //! Validation of one entity from a management API body, with paths relative
 //! to the body, against the uniqueness context of the current catalog.
 //! Field errors are checked before conflicts.
-#![allow(dead_code, reason = "used by the Milestone 9 management API")]
 
 use thiserror::Error;
 
@@ -154,6 +153,7 @@ pub(crate) fn model(spec: ModelSpec) -> Result<Model, EntityError> {
 /// # Errors
 /// Returns [`EntityError::Invalid`] for an invalid field and
 /// [`EntityError::Conflict`] for an alias name already in the catalog.
+#[cfg(test)]
 pub(crate) fn new_model(catalog: &Catalog, spec: ModelSpec) -> Result<Model, EntityError> {
     let model = model(spec)?;
     if catalog.model(&model.name).is_some() {

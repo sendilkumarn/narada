@@ -31,9 +31,11 @@ use crate::{
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
 
-/// Prices and the destination of usage events, shared by all requests.
+/// The prices of one request's snapshot and the destination of its usage
+/// events. Cheap to clone.
+#[derive(Clone)]
 pub(crate) struct Meter {
-    pub(crate) prices: PriceTable,
+    pub(crate) prices: Arc<PriceTable>,
     pub(crate) sink: UsageSink,
 }
 
@@ -50,7 +52,7 @@ pub(super) struct RoutedAttempt {
 
 /// Everything a usage event needs that is known before the upstream answers.
 pub(super) struct Attempt {
-    pub(super) meter: Arc<Meter>,
+    pub(super) meter: Meter,
     pub(super) request_id: Uuid,
     pub(super) principal: Principal,
     pub(super) operation: Operation,
@@ -70,7 +72,7 @@ pub(super) struct Attempt {
 impl Attempt {
     /// The single attempt of a direct (unrouted) request.
     pub(super) fn direct(
-        meter: Arc<Meter>,
+        meter: Meter,
         request_id: Uuid,
         principal: Principal,
         operation: Operation,

@@ -96,7 +96,6 @@ impl UsageSink {
     }
 
     /// Also hands every event to `recorder`.
-    #[allow(dead_code, reason = "wired up by the Milestone 9 server")]
     pub(crate) fn with_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
         self.recorder = Some(recorder);
         self

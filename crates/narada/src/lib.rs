@@ -1,13 +1,11 @@
 //! Narada's executable and management HTTP endpoints.
 
 mod access;
-#[allow(dead_code)]
 mod admin;
 mod auth;
 mod catalog;
 mod cli;
 mod config;
-#[allow(dead_code)]
 mod control;
 mod error;
 mod limits;
@@ -17,7 +15,6 @@ mod routes;
 mod routing;
 mod server;
 mod shutdown;
-#[allow(dead_code)]
 mod storage;
 mod telemetry;
 mod translate;
@@ -46,12 +43,13 @@ pub fn run() -> Result<()> {
                 .enable_all()
                 .build()
                 .context("cannot create the Tokio runtime")?;
-            let result = runtime.block_on(server::run(&config));
+            let result = runtime.block_on(server::run(config));
             // Axum runs each connection in a Tokio task. Dropping the owned
             // runtime cancels any connection still active after the drain.
             drop(runtime);
             result
         }
         cli::Command::Keys(command) => command.run(),
+        cli::Command::Db(command) => command.run(),
     }
 }

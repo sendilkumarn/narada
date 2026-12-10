@@ -35,13 +35,14 @@ use crate::{
     auth::{
         Authenticator, CredentialHeaders, GatewayAuth, GatewayKeys, log_denied, require_gateway_key,
     },
+    control::snapshot::{Live, Snapshot},
     error::{ErrorDialect, GatewayError, apply_dialect},
-    limits::{Estimate, admission::Limiter},
+    limits::Estimate,
+    metering::sink::UsageSink,
     providers::{
         Adapter,
         capabilities::{Operation, Provider},
     },
-    routing::plan::AliasTable,
     translate::{
         self, anthropic,
         error::{TranslationError, TranslationErrorCode},
@@ -50,6 +51,9 @@ use crate::{
     transport::{Transport, TransportError},
 };
 
+#[cfg(test)]
+use crate::{limits::admission::Limiter, routing::plan::AliasTable};
+
 use self::{
     admitted::Admitted,
     metered::{Attempt, Observed, request_stream_usage},
@@ -57,20 +61,52 @@ use self::{
 
 /// The output token estimate of an unlimited gateway; never used while no
 /// level sets a token or cost limit.
+#[cfg(test)]
 const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 
 pub(crate) struct Inference {
     authenticator: Authenticator,
+    live: Live,
     providers: Vec<(Adapter, Transport)>,
     default_max_tokens: u32,
-    aliases: AliasTable,
     max_attempts: u32,
-    meter: Arc<Meter>,
-    limiter: Arc<Limiter>,
+    sink: UsageSink,
     default_output_tokens: u32,
 }
 
+/// Inference settings that do not change while serving.
+pub(crate) struct InferenceSettings {
+    pub(crate) default_max_tokens: u32,
+    pub(crate) max_attempts: u32,
+    /// The output token estimate of requests without a positive limit of
+    /// their own.
+    pub(crate) default_output_tokens: u32,
+}
+
 impl Inference {
+    /// Serves `providers` with the catalog of `live`. Each request reads the
+    /// current snapshot at its start; static keys come from `static_keys`.
+    pub(crate) fn from_live(
+        static_keys: GatewayKeys,
+        providers: Vec<(Adapter, Transport)>,
+        live: Live,
+        sink: UsageSink,
+        settings: InferenceSettings,
+    ) -> Self {
+        Self {
+            authenticator: Authenticator::new(static_keys, KeyStore::default()),
+            live,
+            providers,
+            default_max_tokens: settings.default_max_tokens,
+            max_attempts: settings.max_attempts,
+            sink,
+            default_output_tokens: settings.default_output_tokens,
+        }
+    }
+
+    /// Serves a fixed snapshot of `virtual_keys` and `aliases` priced by
+    /// `meter`, without limits.
+    #[cfg(test)]
     pub(crate) fn new(
         static_keys: GatewayKeys,
         virtual_keys: KeyStore,
@@ -80,22 +116,31 @@ impl Inference {
         max_attempts: u32,
         meter: Arc<Meter>,
     ) -> Self {
-        Self {
-            authenticator: Authenticator::new(static_keys, virtual_keys),
-            providers,
-            default_max_tokens,
+        let snapshot = Snapshot::from_parts(
+            crate::catalog::Catalog::default(),
+            virtual_keys,
             aliases,
-            max_attempts,
-            meter,
-            limiter: Arc::new(Limiter::new(Vec::new())),
-            default_output_tokens: DEFAULT_OUTPUT_TOKENS,
-        }
+            (*meter.prices).clone(),
+            Arc::new(Limiter::new(Vec::new())),
+        );
+        Self::from_live(
+            static_keys,
+            providers,
+            Live::fixed(snapshot),
+            meter.sink.clone(),
+            InferenceSettings {
+                default_max_tokens,
+                max_attempts,
+                default_output_tokens: DEFAULT_OUTPUT_TOKENS,
+            },
+        )
     }
 
     /// Enforces `limiter`, estimating `default_output_tokens` output tokens
     /// for requests without a positive limit of their own.
+    #[cfg(test)]
     pub(crate) fn with_limits(mut self, limiter: Arc<Limiter>, default_output_tokens: u32) -> Self {
-        self.limiter = limiter;
+        self.live = Live::fixed(self.live.load().with_limiter(limiter));
         self.default_output_tokens = default_output_tokens;
         self
     }
@@ -113,24 +158,31 @@ impl Inference {
             .find(|(adapter, _)| adapter.provider() == provider)
     }
 
+    /// The prices of `snapshot` and the usage sink, for one request's attempts.
+    fn meter(&self, snapshot: &Snapshot) -> Meter {
+        Meter {
+            prices: Arc::clone(snapshot.prices()),
+            sink: self.sink.clone(),
+        }
+    }
+
     /// Estimates a buffered request (section 4), pricing it with every
     /// (provider, model) that could serve it at the current time.
-    fn estimate(&self, operation: Operation, body: &[u8]) -> Estimate {
+    fn estimate(&self, snapshot: &Snapshot, operation: Operation, body: &[u8]) -> Estimate {
         let request = estimate::request(body, operation, self.default_output_tokens);
         let Some(model) = request.model.as_deref() else {
             return estimate::estimate(request.tokens, []);
         };
-        let prices = &self.meter.prices;
+        let prices = snapshot.prices();
         let now = SystemTime::now();
         let price = |(provider, model): (Provider, &str)| {
             prices.price(provider, model, now).map(|(price, _)| price)
         };
-        if self.aliases.contains(model) {
+        let aliases = snapshot.aliases();
+        if aliases.contains(model) {
             return estimate::estimate(
                 request.tokens,
-                self.aliases
-                    .eligible_models(model, operation)
-                    .filter_map(price),
+                aliases.eligible_models(model, operation).filter_map(price),
             );
         }
         let translated = (operation == Operation::ChatCompletions
@@ -146,21 +198,14 @@ impl Inference {
 
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
         let inference = Arc::new(self);
-        // Model allowlists are checked against the buffered body, from which
-        // token and cost limits also estimate.
-        let needs_body =
-            inference.authenticator.restricts_models() || inference.limiter.needs_estimate();
+        // Without management changes, the snapshot read here serves every
+        // request, so the buffering decisions are made once.
+        let snapshot = inference.live.load();
+        let swappable = inference.live.is_swappable();
         for operation in [Operation::ChatCompletions, Operation::Messages] {
-            let (credentials, dialect, routes_require_buffer) = match operation {
-                // Streaming chat bodies may need stream usage requested.
-                Operation::ChatCompletions => {
-                    (CredentialHeaders::Bearer, ErrorDialect::Narada, true)
-                }
-                Operation::Messages => (
-                    CredentialHeaders::BearerOrApiKey,
-                    ErrorDialect::Anthropic,
-                    inference.aliases.serves(operation),
-                ),
+            let (credentials, dialect) = match operation {
+                Operation::ChatCompletions => (CredentialHeaders::Bearer, ErrorDialect::Narada),
+                Operation::Messages => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
             };
             let native = inference.providers.iter().find(|(adapter, _)| {
                 adapter
@@ -168,29 +213,58 @@ impl Inference {
                     .capabilities()
                     .supports_operation(operation)
             });
-            let buffer = routes_require_buffer || (needs_body && native.is_some());
-            let route = if buffer {
-                post(buffered).with_state(BufferedInference {
-                    inference: Arc::clone(&inference),
-                    operation,
-                    max_request_body_bytes,
-                })
-            } else if let Some(native) = native {
-                post(forward).with_state(NativeInference {
-                    upstream: native.clone(),
-                    meter: Arc::clone(&inference.meter),
-                    limiter: Arc::clone(&inference.limiter),
-                    operation,
-                })
-            } else {
-                continue;
+            let buffered_state = BufferedInference {
+                inference: Arc::clone(&inference),
+                operation,
+                max_request_body_bytes,
+            };
+            let route = match (operation, native) {
+                // Streaming chat bodies may need stream usage requested.
+                (Operation::ChatCompletions, _) => post(buffered).with_state(buffered_state),
+                // Changes can add model allowlists, token and cost limits,
+                // and aliases while serving, so each request decides.
+                (Operation::Messages, Some(native)) if swappable => {
+                    post(dispatch).with_state(DispatchInference {
+                        buffered: buffered_state,
+                        native: NativeInference {
+                            upstream: native.clone(),
+                            inference: Arc::clone(&inference),
+                            operation,
+                        },
+                    })
+                }
+                (Operation::Messages, native) => {
+                    // Model allowlists are checked against the buffered
+                    // body, from which token and cost limits also estimate.
+                    let buffer = snapshot.aliases().serves(operation)
+                        || (snapshot.needs_body() && native.is_some());
+                    if buffer {
+                        post(buffered).with_state(buffered_state)
+                    } else if let Some(native) = native {
+                        post(forward).with_state(NativeInference {
+                            upstream: native.clone(),
+                            inference: Arc::clone(&inference),
+                            operation,
+                        })
+                    } else {
+                        continue;
+                    }
+                }
             };
             let auth = middleware::from_fn_with_state(
                 GatewayAuth::new(inference.authenticator.clone(), credentials, operation),
                 require_gateway_key,
             );
+            // The snapshot is read once, before authentication, and used
+            // for the whole request.
+            let route = route
+                .route_layer(auth)
+                .route_layer(middleware::from_fn_with_state(
+                    inference.live.clone(),
+                    with_snapshot,
+                ));
             let router = with_inference_limits(
-                Router::new().route(operation.path(), route.route_layer(auth)),
+                Router::new().route(operation.path(), route),
                 max_request_body_bytes,
             );
             let router = match dialect {
@@ -202,6 +276,50 @@ impl Inference {
             app = app.merge(router);
         }
         app
+    }
+}
+
+/// Carries the current snapshot as a request extension.
+async fn with_snapshot(State(live): State<Live>, mut request: Request, next: Next) -> Response {
+    request.extensions_mut().insert(live.load());
+    next.run(request).await
+}
+
+/// The Messages route of a gateway whose catalog may change while serving.
+#[derive(Clone)]
+struct DispatchInference {
+    buffered: BufferedInference,
+    native: NativeInference,
+}
+
+/// Buffers the request when the request's snapshot needs its body, and
+/// forwards it unbuffered otherwise, as a fixed gateway decides at startup.
+async fn dispatch(
+    State(state): State<DispatchInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
+    request_id: Extension<Uuid>,
+    exceeded: Extension<UploadLimit>,
+    request: Request,
+) -> Response {
+    if snapshot.aliases().serves(state.buffered.operation) || snapshot.needs_body() {
+        buffered(
+            State(state.buffered),
+            Extension(snapshot),
+            request_id,
+            exceeded,
+            request,
+        )
+        .await
+    } else {
+        forward(
+            State(state.native),
+            Extension(snapshot),
+            request_id,
+            exceeded,
+            request,
+        )
+        .await
+        .into_response()
     }
 }
 
@@ -222,6 +340,7 @@ struct BufferedInference {
 
 async fn buffered(
     State(state): State<BufferedInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
@@ -256,7 +375,7 @@ async fn buffered(
     let inference = &state.inference;
     let policy = principal.policy();
     // The client's model as sent, parsed once for the policy and alias routing.
-    let model = (policy.restricts_models() || !inference.aliases.is_empty())
+    let model = (policy.restricts_models() || !snapshot.aliases().is_empty())
         .then(|| alias_model(&body))
         .flatten();
     if !policy.allows_model(model.as_deref()) {
@@ -264,17 +383,18 @@ async fn buffered(
         return GatewayError::ModelNotPermitted.into_response();
     }
 
-    let estimate = if inference.limiter.needs_estimate() {
-        inference.estimate(state.operation, &body)
+    let estimate = if snapshot.limiter().needs_estimate() {
+        inference.estimate(&snapshot, state.operation, &body)
     } else {
         Estimate::default()
     };
-    let admitted = match Admitted::admit(&inference.limiter, request_id, &principal, estimate) {
+    let admitted = match Admitted::admit(snapshot.limiter(), request_id, &principal, estimate) {
         Ok(admitted) => admitted,
         Err(error) => return error.into_response(),
     };
+    let meter = inference.meter(&snapshot);
 
-    if let Some(alias) = model.filter(|model| inference.aliases.contains(model)) {
+    if let Some(alias) = model.filter(|model| snapshot.aliases().contains(model)) {
         if exceeded.0.load(Ordering::Acquire) {
             admitted.not_sent();
             return GatewayError::RequestBodyTooLarge.into_response();
@@ -283,6 +403,8 @@ async fn buffered(
             request_id,
             principal,
             admitted,
+            snapshot,
+            meter,
         };
         let response = state
             .route_alias(alias, parts.headers, body, &caller, &exceeded)
@@ -311,7 +433,7 @@ async fn buffered(
             parts.headers.get(REQUEST_ID_HEADER),
         );
         let mut attempt = Attempt::direct(
-            Arc::clone(&inference.meter),
+            meter,
             request_id,
             principal.clone(),
             state.operation,
@@ -340,7 +462,7 @@ async fn buffered(
         return model_not_on_route(state.operation);
     };
     let mut attempt = Attempt::direct(
-        Arc::clone(&inference.meter),
+        meter,
         request_id,
         principal.clone(),
         state.operation,
@@ -374,6 +496,9 @@ struct Caller {
     request_id: Uuid,
     principal: Principal,
     admitted: Admitted,
+    /// The snapshot read at the request's start.
+    snapshot: Arc<Snapshot>,
+    meter: Meter,
 }
 
 /// The provider that serves `operation` natively.
@@ -413,13 +538,13 @@ fn model_not_on_route(operation: Operation) -> Response {
 #[derive(Clone)]
 struct NativeInference {
     upstream: (Adapter, Transport),
-    meter: Arc<Meter>,
-    limiter: Arc<Limiter>,
+    inference: Arc<Inference>,
     operation: Operation,
 }
 
 async fn forward(
     State(native): State<NativeInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
@@ -429,9 +554,14 @@ async fn forward(
         return Err(GatewayError::Unauthorized);
     };
     // Unbuffered routes have no token or cost limits to estimate for.
-    let admitted = Admitted::admit(&native.limiter, request_id, &principal, Estimate::default())?;
+    let admitted = Admitted::admit(
+        snapshot.limiter(),
+        request_id,
+        &principal,
+        Estimate::default(),
+    )?;
     let mut attempt = Attempt::direct(
-        native.meter,
+        native.inference.meter(&snapshot),
         request_id,
         principal,
         native.operation,
@@ -692,7 +822,7 @@ mod tests {
     /// Logs usage events without prices or a usage file.
     fn log_only_meter() -> Arc<Meter> {
         Arc::new(Meter {
-            prices: PriceTable::default(),
+            prices: Arc::default(),
             sink: UsageSink::log_only(),
         })
     }

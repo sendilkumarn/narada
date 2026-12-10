@@ -99,7 +99,6 @@ impl Default for StorageConfig {
 }
 
 impl StorageConfig {
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// The database file; `None` disables storage.
     pub(crate) fn sqlite_path(&self) -> Option<&Path> {
         self.sqlite_path.as_deref()
@@ -109,13 +108,11 @@ impl StorageConfig {
         self.sqlite_path.is_some()
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// Days of usage events kept; `None` keeps all usage.
     pub(crate) fn usage_retention_days(&self) -> Option<u32> {
         self.usage_retention_days
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// The capacity of the queue of usage events awaiting the database.
     pub(crate) fn usage_queue_capacity(&self) -> usize {
         self.usage_queue_capacity
@@ -208,12 +205,10 @@ impl Default for AdminConfig {
 }
 
 impl AdminConfig {
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn address(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// The admin keys; the admin listener runs only when there is one.
     pub(crate) fn keys(&self) -> &[AdminKey] {
         &self.keys
@@ -242,12 +237,10 @@ pub(crate) struct AdminKey {
 }
 
 impl AdminKey {
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn digest(&self) -> &Digest {
         &self.digest
     }
@@ -1063,13 +1056,11 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// Storage settings (`[storage]`).
     pub(crate) fn storage(&self) -> &StorageConfig {
         &self.storage
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// Admin listener settings and keys (`[admin]`).
     pub(crate) fn admin(&self) -> &AdminConfig {
         &self.admin
@@ -1080,7 +1071,6 @@ impl Config {
         &self.catalog
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     /// Takes the TOML catalog, leaving an empty one.
     pub(crate) fn take_catalog(&mut self) -> Catalog {
         mem::take(&mut self.catalog)

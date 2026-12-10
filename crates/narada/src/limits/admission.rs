@@ -24,7 +24,6 @@ pub(crate) struct Limiter {
 }
 
 /// The result of [`Limiter::reconfigure`].
-#[allow(dead_code, reason = "built by the snapshot swap once it lands")]
 pub(crate) struct Reconfigured {
     pub(crate) limiter: Limiter,
     /// New or changed scopes with a budget or quota: their ledgers start
@@ -105,7 +104,6 @@ impl Limiter {
     /// empty ledgers). Removed scopes are dropped; admissions already holding
     /// their state settle on it. Scopes with empty limits are skipped, and
     /// the wall clock is kept.
-    #[allow(dead_code, reason = "called by the snapshot swap once it lands")]
     pub(crate) fn reconfigure(&self, scopes: Vec<(Scope, Limits)>) -> Reconfigured {
         // As in `new`, a scope listed twice takes its last limits.
         let configured: HashMap<Scope, Limits> = scopes
@@ -142,7 +140,6 @@ impl Limiter {
     /// when `None`; scopes without such a ledger are skipped), with the start
     /// of the period containing `now`. A scope with both a budget and a
     /// quota yields two queries, since their periods may differ.
-    #[allow(dead_code, reason = "called by storage seeding once it lands")]
     pub(crate) fn spend_queries(
         &self,
         scopes: Option<&[Scope]>,
@@ -188,7 +185,6 @@ impl Limiter {
     /// per fresh ledger, with the sum of stored usage since the query's
     /// `since` and the same `now`; it rolls off when that period ends.
     /// Returns whether the scope has such a ledger.
-    #[allow(dead_code, reason = "called by storage seeding once it lands")]
     pub(crate) fn seed_spend(
         &self,
         scope: &Scope,

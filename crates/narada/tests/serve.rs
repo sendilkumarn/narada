@@ -46,6 +46,12 @@ const SETTINGS: &[&str] = &[
     "NARADA_METERING_USAGE_LOG_MAX_FILES",
     "NARADA_METERING_USAGE_QUEUE_CAPACITY",
     "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+    "NARADA_STORAGE_SQLITE_PATH",
+    "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+    "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+    "NARADA_ADMIN_HOST",
+    "NARADA_ADMIN_PORT",
+    "NARADA_ADMIN_KEYS",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -1395,4 +1401,209 @@ fn an_unopenable_usage_file_fails_startup_without_its_path() {
     );
     assert!(!stderr.contains("sentinel"), "{stderr}");
     assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
+}
+
+const ADMIN_KEY: &str = "placeholder-admin-key-sentinel";
+
+/// Sends an admin request with `ADMIN_KEY` to `address`.
+fn admin_request(address: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Response {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {ADMIN_KEY}\r\n\
+         Connection: close\r\n"
+    );
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+    } else {
+        request.push_str("\r\n");
+    }
+    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    Response::parse(&raw)
+}
+
+#[test]
+fn manages_a_key_through_the_admin_listener_and_stores_its_usage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = TempDirectory::new("control");
+    let database = directory.0.join("narada.db");
+    let admin_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let mut server = Server::start(&[
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        (
+            "NARADA_OPENAI_BASE_URL",
+            &format!("http://{}/v1", upstream.local_addr().unwrap()),
+        ),
+        ("NARADA_STORAGE_SQLITE_PATH", database.to_str().unwrap()),
+        ("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY))),
+        ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+    ]);
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+    assert_eq!(
+        std::fs::metadata(&database).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Create a tenant and a key through the API.
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations",
+        Some(r#"{"id":"acme"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams",
+        Some(r#"{"id":"search"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams/search/keys",
+        Some(r#"{"id":"search-prod"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(created.header("cache-control"), Some("no-store"));
+    let key = created.json()["key"].as_str().unwrap().to_owned();
+    // The admin key never authenticates inference.
+    assert_eq!(
+        server.send(&chat_request(ADMIN_KEY, "gpt-test")).status,
+        401
+    );
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = concat!(
+            r#"{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-test","#,
+            r#""choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}"#,
+        );
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    });
+    let response = server.send(&chat_request(&key, "gpt-test"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    mock.join().unwrap();
+
+    // Usage reaches the database shortly after the response.
+    let deadline = Instant::now() + TIMEOUT;
+    let usage = loop {
+        let usage = admin_request(admin, "GET", "/admin/v1/usage?group_by=key", None);
+        assert_eq!(usage.status, 200, "{}", usage.body);
+        let usage = usage.json();
+        if !usage["rows"].as_array().unwrap().is_empty() {
+            break usage;
+        }
+        assert!(Instant::now() < deadline, "usage was not stored");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        usage["rows"],
+        serde_json::json!([{
+            "key_id": "search-prod", "requests": 1, "attempts": 1,
+            "input_tokens": 12, "output_tokens": 3, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "cost_usd": "0.0", "unpriced_attempts": 1,
+        }])
+    );
+
+    let audit = admin_request(admin, "GET", "/admin/v1/audit", None).json();
+    let actions: Vec<_> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            assert_eq!(event["actor"], "ops");
+            event["action"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        ["key.create", "team.create", "organization.create"]
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+    let log_text = log.join("\n");
+    for secret in [
+        key.as_str(),
+        &key_hash(&key),
+        ADMIN_KEY,
+        &key_hash(ADMIN_KEY),
+    ] {
+        assert!(!log_text.contains(secret), "{log_text}");
+    }
+    let events = json_lines(&log);
+    let messages: Vec<_> = events
+        .iter()
+        .map(|event| event["fields"]["message"].as_str().unwrap_or_default())
+        .collect();
+    for expected in [
+        "Storage opened",
+        "Catalog loaded",
+        "Admin listener bound",
+        "Admin change",
+        "Usage database drained",
+    ] {
+        assert!(messages.contains(&expected), "{expected}: {log_text}");
+    }
+    let admin_requests: Vec<_> = completed_requests(&events)
+        .into_iter()
+        .filter(|fields| fields["listener"] == "admin")
+        .collect();
+    assert!(admin_requests.len() >= 5, "{log_text}");
+    assert!(
+        admin_requests
+            .iter()
+            .any(|fields| fields["route"] == "/admin/v1/organizations/{organization}/teams"),
+        "{log_text}"
+    );
+}
+
+#[test]
+fn admin_keys_without_storage_fail_startup() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Server::spawn(
+        occupied.local_addr().unwrap().port(),
+        &[("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY)))],
+    );
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    assert!(
+        stderr.contains("admin.keys requires storage.sqlite_path"),
+        "{stderr}"
+    );
 }

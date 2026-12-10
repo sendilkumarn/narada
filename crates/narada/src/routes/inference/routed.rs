@@ -35,7 +35,7 @@ impl BufferedInference {
             caller.admitted.not_sent();
             response
         };
-        let mut plan = match self.inference.aliases.plan(
+        let mut plan = match caller.snapshot.aliases().plan(
             &alias,
             self.operation,
             &mut OsRng,
@@ -109,7 +109,7 @@ impl BufferedInference {
             };
 
             let metered = Attempt {
-                meter: Arc::clone(&self.inference.meter),
+                meter: caller.meter.clone(),
                 request_id: caller.request_id,
                 principal: caller.principal.clone(),
                 operation: self.operation,

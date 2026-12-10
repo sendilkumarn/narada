@@ -39,10 +39,6 @@ pub(crate) fn current(period: Period, now: SystemTime) -> (u64, Option<u64>) {
 /// The start of the period containing `now`: midnight UTC of the current
 /// day or of the first day of the current month; `None` for `Total`, which
 /// has no start. Times before the epoch count as the epoch.
-#[allow(
-    dead_code,
-    reason = "used by storage seeding once the snapshot swap lands"
-)]
 pub(crate) fn start(period: Period, now: SystemTime) -> Option<SystemTime> {
     let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let day = since_epoch.as_secs() / SECONDS_PER_DAY;

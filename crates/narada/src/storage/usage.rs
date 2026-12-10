@@ -72,6 +72,7 @@ impl Storage {
     ///
     /// # Errors
     /// A database error; nothing is inserted then.
+    #[cfg(test)]
     pub(crate) fn insert_usage(&self, events: &[UsageEvent]) -> Result<usize, StorageError> {
         insert_events(&mut self.connection(), events)
     }

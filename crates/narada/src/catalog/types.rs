@@ -38,7 +38,7 @@ impl Catalog {
     }
 
     /// The stored form of the catalog.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
+    #[cfg(test)]
     pub(crate) fn to_spec(&self) -> CatalogSpec {
         CatalogSpec {
             organizations: self
@@ -64,19 +64,16 @@ impl Catalog {
         &self.pricing
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn is_empty(&self) -> bool {
         self.organizations.is_empty() && self.models.is_empty() && self.pricing.is_empty()
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn organization(&self, id: &str) -> Option<&Organization> {
         self.organizations
             .iter()
             .find(|organization| organization.id == id)
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn team(&self, organization: &str, team: &str) -> Option<&Team> {
         self.organization(organization)?
             .teams
@@ -85,12 +82,10 @@ impl Catalog {
     }
 
     /// A key with its organization and team.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn key(&self, id: &str) -> Option<(&Organization, &Team, &Key)> {
         self.keys().find(|(_, _, key)| key.id == id)
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn model(&self, name: &str) -> Option<&Model> {
         self.models.iter().find(|model| model.name == name)
     }
@@ -222,7 +217,7 @@ impl Organization {
     }
 
     /// The stored form, with teams and keys.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
+    #[cfg(test)]
     pub(crate) fn to_spec(&self) -> OrganizationSpec {
         OrganizationSpec {
             teams: self.teams.iter().map(Team::to_spec).collect(),
@@ -231,7 +226,6 @@ impl Organization {
     }
 
     /// The stored form of the organization's own fields.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn to_spec_without_teams(&self) -> OrganizationSpec {
         OrganizationSpec {
             id: self.id.clone(),
@@ -274,7 +268,7 @@ impl Team {
     }
 
     /// The stored form, with keys.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
+    #[cfg(test)]
     pub(crate) fn to_spec(&self) -> TeamSpec {
         TeamSpec {
             keys: self.keys.iter().map(Key::to_spec).collect(),
@@ -283,7 +277,6 @@ impl Team {
     }
 
     /// The stored form of the team's own fields.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn to_spec_without_keys(&self) -> TeamSpec {
         TeamSpec {
             id: self.id.clone(),
@@ -316,7 +309,6 @@ impl Key {
     }
 
     /// The digest as 64 lowercase hexadecimal characters.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn sha256(&self) -> String {
         keys::to_hex(&self.digest)
     }
@@ -343,7 +335,6 @@ impl Key {
     }
 
     /// The stored form, including the hash.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn to_spec(&self) -> KeySpec {
         KeySpec {
             id: self.id.clone(),
@@ -420,7 +411,6 @@ impl Model {
         &self.deployments
     }
 
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn to_spec(&self) -> ModelSpec {
         ModelSpec {
             name: self.name.clone(),
@@ -512,7 +502,6 @@ impl PricingEntry {
     }
 
     /// The stored form, with both cache prices written out.
-    #[allow(dead_code, reason = "used by the Milestone 9 control plane")]
     pub(crate) fn to_spec(&self) -> PricingSpec {
         let price = |picodollars: u64| format_millionths(u128::from(picodollars));
         PricingSpec {
