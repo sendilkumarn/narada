@@ -4,7 +4,7 @@ use std::{
     fmt, fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::http::Uri;
@@ -41,6 +41,7 @@ pub(crate) struct Config {
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
     models: Vec<ModelConfig>,
+    organizations: Vec<OrganizationConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +53,7 @@ struct FileConfig {
     translation: TranslationConfig,
     routing: RoutingConfig,
     models: Vec<FileModelConfig>,
+    organizations: Vec<FileOrganizationConfig>,
 }
 
 const DEFAULT_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
@@ -247,19 +249,19 @@ impl FileModelConfig {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
             })
         {
-            return Err(ConfigError::InvalidModel {
+            return Err(ConfigError::InvalidEntry {
                 path: format!("models[{index}].name"),
                 expected: "1 to 128 characters from A-Z, a-z, 0-9, '.', '_', ':', or '-'",
             });
         }
         if !seen.insert(self.name.clone()) {
-            return Err(ConfigError::InvalidModel {
+            return Err(ConfigError::InvalidEntry {
                 path: format!("models[{index}].name"),
                 expected: "a unique model alias name",
             });
         }
         if !(1..=16).contains(&self.deployments.len()) {
-            return Err(ConfigError::InvalidModel {
+            return Err(ConfigError::InvalidEntry {
                 path: format!("models[{index}].deployments"),
                 expected: "1 to 16 deployments",
             });
@@ -299,7 +301,7 @@ impl FileDeploymentConfig {
         model_index: usize,
         deployment_index: usize,
     ) -> Result<DeploymentConfig, ConfigError> {
-        let invalid = |field, expected| ConfigError::InvalidModel {
+        let invalid = |field, expected| ConfigError::InvalidEntry {
             path: format!("models[{model_index}].deployments[{deployment_index}].{field}"),
             expected,
         };
@@ -325,6 +327,425 @@ impl FileDeploymentConfig {
             priority,
             weight,
         })
+    }
+}
+
+const MAX_TENANCY_ENTRIES: usize = 1000;
+const TENANT_ID_EXPECTED: &str = "1 to 64 characters from a-z, 0-9, '-', or '_'";
+const KEY_ID_EXPECTED: &str = "1 to 128 characters from a-z, 0-9, '-', '_', or '.'";
+const EXPIRES_AT_EXPECTED: &str =
+    "an offset date-time with date, time, and offset, at or after 1970-01-01T00:00:00Z";
+
+/// An inference route that a tenancy allowlist may name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RouteName {
+    ChatCompletions,
+    Messages,
+}
+
+/// Optional route and model allowlists; `None` means the level does not restrict.
+#[derive(Debug)]
+struct Allowlists {
+    routes: Option<Vec<RouteName>>,
+    models: Option<Vec<String>>,
+}
+
+impl Allowlists {
+    fn validate(
+        path: &str,
+        routes: Option<Vec<String>>,
+        models: Option<Vec<String>>,
+    ) -> Result<Self, ConfigError> {
+        Ok(Self {
+            routes: routes
+                .map(|routes| validate_routes(&format!("{path}.routes"), routes))
+                .transpose()?,
+            models: models
+                .map(|models| validate_model_patterns(&format!("{path}.models"), models))
+                .transpose()?,
+        })
+    }
+}
+
+fn validate_routes(path: &str, routes: Vec<String>) -> Result<Vec<RouteName>, ConfigError> {
+    if !(1..=2).contains(&routes.len()) {
+        return Err(invalid_entry(path.to_owned(), "1 to 2 routes"));
+    }
+    let mut parsed = Vec::with_capacity(routes.len());
+    for (index, route) in routes.iter().enumerate() {
+        let route: RouteName = parse_enum(route).map_err(|_| {
+            invalid_entry(format!("{path}[{index}]"), "chat_completions or messages")
+        })?;
+        if parsed.contains(&route) {
+            return Err(invalid_entry(format!("{path}[{index}]"), "a unique route"));
+        }
+        parsed.push(route);
+    }
+    Ok(parsed)
+}
+
+fn validate_model_patterns(path: &str, models: Vec<String>) -> Result<Vec<String>, ConfigError> {
+    if !(1..=64).contains(&models.len()) {
+        return Err(invalid_entry(path.to_owned(), "1 to 64 model patterns"));
+    }
+    let mut seen = HashSet::with_capacity(models.len());
+    for (index, pattern) in models.iter().enumerate() {
+        if !valid_model_pattern(pattern) {
+            return Err(invalid_entry(
+                format!("{path}[{index}]"),
+                "1 to 256 visible ASCII characters with '*' only as the last character",
+            ));
+        }
+        if !seen.insert(pattern.as_str()) {
+            return Err(invalid_entry(
+                format!("{path}[{index}]"),
+                "a unique model pattern",
+            ));
+        }
+    }
+    Ok(models)
+}
+
+fn valid_model_pattern(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    (1..=256).contains(&bytes.len())
+        && bytes.iter().all(u8::is_ascii_graphic)
+        && bytes
+            .split_last()
+            .is_some_and(|(_, prefix)| !prefix.contains(&b'*'))
+}
+
+fn valid_tenancy_id(value: &str, max_len: usize, allow_dot: bool) -> bool {
+    (1..=max_len).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'-' | b'_')
+                || (allow_dot && byte == b'.')
+        })
+}
+
+fn invalid_entry(path: String, expected: &'static str) -> ConfigError {
+    ConfigError::InvalidEntry { path, expected }
+}
+
+/// Key identifiers and hashes, which must be unique across the configuration.
+#[derive(Default)]
+struct SeenKeys {
+    ids: HashSet<String>,
+    hashes: HashSet<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileOrganizationConfig {
+    id: String,
+    routes: Option<Vec<String>>,
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    teams: Vec<FileTeamConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileTeamConfig {
+    id: String,
+    routes: Option<Vec<String>>,
+    models: Option<Vec<String>>,
+    #[serde(default)]
+    keys: Vec<FileKeyConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileKeyConfig {
+    id: String,
+    sha256: String,
+    expires_at: Option<toml::value::Datetime>,
+    #[serde(default)]
+    disabled: bool,
+    routes: Option<Vec<String>>,
+    models: Option<Vec<String>>,
+}
+
+fn validate_organizations(
+    organizations: Vec<FileOrganizationConfig>,
+) -> Result<Vec<OrganizationConfig>, ConfigError> {
+    if organizations.len() > MAX_TENANCY_ENTRIES {
+        return Err(invalid_entry(
+            "organizations".to_owned(),
+            "at most 1000 organizations",
+        ));
+    }
+    let mut ids = HashSet::with_capacity(organizations.len());
+    let mut seen_keys = SeenKeys::default();
+    organizations
+        .into_iter()
+        .enumerate()
+        .map(|(index, organization)| {
+            organization.validate(&format!("organizations[{index}]"), &mut ids, &mut seen_keys)
+        })
+        .collect()
+}
+
+impl FileOrganizationConfig {
+    fn validate(
+        self,
+        path: &str,
+        ids: &mut HashSet<String>,
+        seen_keys: &mut SeenKeys,
+    ) -> Result<OrganizationConfig, ConfigError> {
+        if !valid_tenancy_id(&self.id, 64, false) {
+            return Err(invalid_entry(format!("{path}.id"), TENANT_ID_EXPECTED));
+        }
+        if !ids.insert(self.id.clone()) {
+            return Err(invalid_entry(
+                format!("{path}.id"),
+                "an organization id unique among organizations",
+            ));
+        }
+        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        if self.teams.len() > MAX_TENANCY_ENTRIES {
+            return Err(invalid_entry(format!("{path}.teams"), "at most 1000 teams"));
+        }
+        let mut team_ids = HashSet::with_capacity(self.teams.len());
+        let teams = self
+            .teams
+            .into_iter()
+            .enumerate()
+            .map(|(index, team)| {
+                team.validate(&format!("{path}.teams[{index}]"), &mut team_ids, seen_keys)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(OrganizationConfig {
+            id: self.id,
+            allowlists,
+            teams,
+        })
+    }
+}
+
+impl FileTeamConfig {
+    fn validate(
+        self,
+        path: &str,
+        ids: &mut HashSet<String>,
+        seen_keys: &mut SeenKeys,
+    ) -> Result<TeamConfig, ConfigError> {
+        if !valid_tenancy_id(&self.id, 64, false) {
+            return Err(invalid_entry(format!("{path}.id"), TENANT_ID_EXPECTED));
+        }
+        if !ids.insert(self.id.clone()) {
+            return Err(invalid_entry(
+                format!("{path}.id"),
+                "a team id unique within its organization",
+            ));
+        }
+        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        if self.keys.len() > MAX_TENANCY_ENTRIES {
+            return Err(invalid_entry(format!("{path}.keys"), "at most 1000 keys"));
+        }
+        let keys = self
+            .keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| key.validate(&format!("{path}.keys[{index}]"), seen_keys))
+            .collect::<Result<_, _>>()?;
+        Ok(TeamConfig {
+            id: self.id,
+            allowlists,
+            keys,
+        })
+    }
+}
+
+impl FileKeyConfig {
+    fn validate(self, path: &str, seen_keys: &mut SeenKeys) -> Result<KeyConfig, ConfigError> {
+        if !valid_tenancy_id(&self.id, 128, true) {
+            return Err(invalid_entry(format!("{path}.id"), KEY_ID_EXPECTED));
+        }
+        if !seen_keys.ids.insert(self.id.clone()) {
+            return Err(invalid_entry(
+                format!("{path}.id"),
+                "a key id unique across the configuration",
+            ));
+        }
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(invalid_entry(
+                format!("{path}.sha256"),
+                "64 lowercase hexadecimal characters",
+            ));
+        }
+        if !seen_keys.hashes.insert(self.sha256.clone()) {
+            return Err(invalid_entry(
+                format!("{path}.sha256"),
+                "a sha256 unique across the configuration",
+            ));
+        }
+        let expires_at = self
+            .expires_at
+            .map(|datetime| {
+                offset_datetime_to_system_time(datetime)
+                    .ok_or_else(|| invalid_entry(format!("{path}.expires_at"), EXPIRES_AT_EXPECTED))
+            })
+            .transpose()?;
+        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        Ok(KeyConfig {
+            id: self.id,
+            sha256: self.sha256,
+            expires_at,
+            disabled: self.disabled,
+            allowlists,
+        })
+    }
+}
+
+/// Converts a TOML offset date-time to a system time. Returns `None` for a
+/// local date, time, or date-time, and for instants before the Unix epoch.
+fn offset_datetime_to_system_time(datetime: toml::value::Datetime) -> Option<SystemTime> {
+    let (Some(date), Some(time), Some(offset)) = (datetime.date, datetime.time, datetime.offset)
+    else {
+        return None;
+    };
+    let offset_minutes = match offset {
+        toml::value::Offset::Z => 0,
+        toml::value::Offset::Custom { minutes } => i64::from(minutes),
+    };
+    let days = days_from_civil(
+        i64::from(date.year),
+        i64::from(date.month),
+        i64::from(date.day),
+    );
+    let seconds = days * 86_400
+        + i64::from(time.hour) * 3_600
+        + i64::from(time.minute) * 60
+        + i64::from(time.second.unwrap_or(0))
+        - offset_minutes * 60;
+    let seconds = u64::try_from(seconds).ok()?;
+    let nanoseconds = time.nanosecond.unwrap_or(0);
+    if nanoseconds >= 1_000_000_000 {
+        return None;
+    }
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanoseconds))
+}
+
+/// Days from 1970-01-01 to the proleptic Gregorian `year`-`month`-`day`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Count years from March so that the leap day ends the year.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month_from_march = (month + 9) % 12;
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+#[derive(Debug)]
+pub(crate) struct OrganizationConfig {
+    id: String,
+    allowlists: Allowlists,
+    teams: Vec<TeamConfig>,
+}
+
+#[allow(dead_code)] // Wired into authentication in a later commit.
+impl OrganizationConfig {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
+        self.allowlists.routes.as_deref()
+    }
+
+    pub(crate) fn models(&self) -> Option<&[String]> {
+        self.allowlists.models.as_deref()
+    }
+
+    pub(crate) fn teams(&self) -> &[TeamConfig] {
+        &self.teams
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TeamConfig {
+    id: String,
+    allowlists: Allowlists,
+    keys: Vec<KeyConfig>,
+}
+
+#[allow(dead_code)] // Wired into authentication in a later commit.
+impl TeamConfig {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
+        self.allowlists.routes.as_deref()
+    }
+
+    pub(crate) fn models(&self) -> Option<&[String]> {
+        self.allowlists.models.as_deref()
+    }
+
+    pub(crate) fn keys(&self) -> &[KeyConfig] {
+        &self.keys
+    }
+}
+
+pub(crate) struct KeyConfig {
+    id: String,
+    sha256: String,
+    expires_at: Option<SystemTime>,
+    disabled: bool,
+    allowlists: Allowlists,
+}
+
+#[allow(dead_code)] // Wired into authentication in a later commit.
+impl KeyConfig {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The lowercase hex SHA-256 of the key; the key itself is never stored.
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(crate) fn expires_at(&self) -> Option<SystemTime> {
+        self.expires_at
+    }
+
+    pub(crate) fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
+        self.allowlists.routes.as_deref()
+    }
+
+    pub(crate) fn models(&self) -> Option<&[String]> {
+        self.allowlists.models.as_deref()
+    }
+}
+
+impl fmt::Debug for KeyConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The hash is derived from key material, so debug output omits it.
+        formatter
+            .debug_struct("KeyConfig")
+            .field("id", &self.id)
+            .field("sha256", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("disabled", &self.disabled)
+            .field("allowlists", &self.allowlists)
+            .finish()
     }
 }
 
@@ -586,8 +1007,11 @@ impl ProviderConfig {
         Ok(())
     }
 
-    fn enablement(&self, gateway: &GatewayConfig) -> ProviderEnablement {
-        let missing_settings = match (gateway.api_keys.is_empty(), self.api_key().is_none()) {
+    /// Gateway access is satisfied by static keys or by any configured
+    /// virtual key, enabled or not.
+    fn enablement(&self, gateway: &GatewayConfig, has_virtual_keys: bool) -> ProviderEnablement {
+        let no_gateway_keys = gateway.api_keys.is_empty() && !has_virtual_keys;
+        let missing_settings = match (no_gateway_keys, self.api_key().is_none()) {
             (false, false) => return ProviderEnablement::Enabled,
             (true, false) => "NARADA_GATEWAY_API_KEYS",
             (false, true) => self.provider.settings().api_key,
@@ -713,8 +1137,9 @@ pub(crate) enum ConfigError {
     NonUnicodeEnv(&'static str),
     #[error("invalid configuration: {0}")]
     InvalidSetting(&'static str),
+    /// A TOML entry, named by its full path, is invalid. Never holds a value.
     #[error("invalid {path}; expected {expected}")]
-    InvalidModel {
+    InvalidEntry {
         path: String,
         expected: &'static str,
     },
@@ -725,12 +1150,28 @@ impl Config {
         &self.models
     }
 
+    #[allow(dead_code)] // Wired into authentication in a later commit.
+    pub(crate) fn organizations(&self) -> &[OrganizationConfig] {
+        &self.organizations
+    }
+
+    fn has_virtual_keys(&self) -> bool {
+        self.organizations
+            .iter()
+            .flat_map(|organization| &organization.teams)
+            .any(|team| !team.keys.is_empty())
+    }
+
     pub(crate) fn openai_enablement(&self) -> ProviderEnablement {
-        self.providers.openai.enablement(&self.gateway)
+        self.providers
+            .openai
+            .enablement(&self.gateway, self.has_virtual_keys())
     }
 
     pub(crate) fn anthropic_enablement(&self) -> ProviderEnablement {
-        self.providers.anthropic.enablement(&self.gateway)
+        self.providers
+            .anthropic
+            .enablement(&self.gateway, self.has_virtual_keys())
     }
 
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
@@ -842,6 +1283,7 @@ impl Config {
             .enumerate()
             .map(|(index, model)| model.validate(index, &mut seen))
             .collect::<Result<_, _>>()?;
+        let organizations = validate_organizations(file.organizations)?;
         Ok(Self {
             server: file.server,
             logging: file.logging,
@@ -849,6 +1291,7 @@ impl Config {
             translation: file.translation,
             routing: file.routing,
             models,
+            organizations,
             ..Self::default()
         })
     }
@@ -1402,15 +1845,7 @@ mod tests {
 
     #[test]
     fn routing_example_alias_can_be_uncommented_and_loaded() {
-        let input = fs::read_to_string(example_path()).unwrap();
-        let alias_start = input.find("# [[models]]").unwrap();
-        let (settings, alias) = input.split_at(alias_start);
-        let uncommented = alias
-            .lines()
-            .filter_map(|line| line.strip_prefix("# "))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let input = format!("{settings}{uncommented}\n");
+        let input = uncomment_example_block("# [[models]]");
         let config = load_file("routing-example", &input, no_env).unwrap();
         let [alias] = config.models() else {
             panic!("expected one alias");
@@ -1427,6 +1862,22 @@ mod tests {
         assert_eq!(second.model(), "gpt-5-mini");
         assert_eq!(second.priority(), 1);
         assert_eq!(second.weight(), 1);
+    }
+
+    /// Returns the example file with the commented block that starts at
+    /// `marker` and ends before the next blank line uncommented.
+    fn uncomment_example_block(marker: &str) -> String {
+        let input = fs::read_to_string(example_path()).unwrap();
+        let start = input.find(marker).unwrap();
+        let (settings, rest) = input.split_at(start);
+        let end = rest.find("\n\n").unwrap_or(rest.len());
+        let (block, remainder) = rest.split_at(end);
+        let uncommented = block
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("{settings}{uncommented}\n{remainder}")
     }
 
     const MODEL_DEPLOYMENT: &str =
@@ -1486,7 +1937,7 @@ mod tests {
             } else {
                 "1 to 128 characters from A-Z, a-z, 0-9, '.', '_', ':', or '-'"
             };
-            assert_invalid_model(&input, "models[1].name", expected, "alias-sentinel");
+            assert_invalid_entry(&input, "models[1].name", expected, "alias-sentinel");
         }
     }
 
@@ -1498,7 +1949,7 @@ mod tests {
             MODEL_DEPLOYMENT.repeat(17),
         ] {
             let input = format!("[[models]]\nname = 'alias-sentinel'\n{deployments}");
-            assert_invalid_model(
+            assert_invalid_entry(
                 &input,
                 "models[0].deployments",
                 "1 to 16 deployments",
@@ -1522,7 +1973,7 @@ mod tests {
                 "[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}\
                  [[models.deployments]]\nprovider = 'openai'\nmodel = {model}"
             );
-            assert_invalid_model(
+            assert_invalid_entry(
                 &input,
                 "models[0].deployments[1].model",
                 "1 to 256 visible ASCII characters",
@@ -1533,7 +1984,7 @@ mod tests {
             "[[models]]\nname = 'alias'\n{MODEL_DEPLOYMENT}\
              [[models.deployments]]\nprovider = 'provider-sentinel'\nmodel = 'x'"
         );
-        assert_invalid_model(
+        assert_invalid_entry(
             &input,
             "models[0].deployments[1].provider",
             "openai or anthropic",
@@ -1556,7 +2007,7 @@ mod tests {
             } else {
                 value.to_string()
             };
-            assert_invalid_model(
+            assert_invalid_entry(
                 &input,
                 &format!("models[0].deployments[1].{field}"),
                 expected,
@@ -1565,10 +2016,10 @@ mod tests {
         }
     }
 
-    fn assert_invalid_model(input: &str, path: &str, expected: &str, sentinel: &str) {
+    fn assert_invalid_entry(input: &str, path: &str, expected: &str, sentinel: &str) {
         let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
         assert!(
-            matches!(&error, ConfigError::InvalidModel { path: reported, .. } if reported == path)
+            matches!(&error, ConfigError::InvalidEntry { path: reported, .. } if reported == path)
         );
         assert_eq!(
             error.to_string(),
@@ -2364,5 +2815,560 @@ mod tests {
         let error = Config::load_with_env(Some(&missing), no_env).unwrap_err();
         assert!(error.to_string().contains("missing.toml"));
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    fn hash(index: usize) -> String {
+        format!("{index:064x}")
+    }
+
+    fn key_toml(id: &str, index: usize) -> String {
+        format!(
+            "[[organizations.teams.keys]]\nid = '{id}'\nsha256 = '{}'\n",
+            hash(index)
+        )
+    }
+
+    /// One organization `org` with one team `team` and the given keys.
+    fn tenancy(keys: &str) -> String {
+        format!("[[organizations]]\nid = 'org'\n[[organizations.teams]]\nid = 'team'\n{keys}")
+    }
+
+    fn unix_seconds(time: Option<SystemTime>) -> (u64, u32) {
+        let elapsed = time
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        (elapsed.as_secs(), elapsed.subsec_nanos())
+    }
+
+    #[test]
+    fn tenancy_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [[organizations]]");
+        let config = load_file(
+            "tenancy-example",
+            &input,
+            env_from(&[("NARADA_OPENAI_API_KEY", "openai-key-placeholder")]),
+        )
+        .unwrap();
+        let [organization] = config.organizations() else {
+            panic!("expected one organization");
+        };
+        assert_eq!(organization.id(), "acme");
+        assert_eq!(
+            organization.routes(),
+            Some([RouteName::ChatCompletions, RouteName::Messages].as_slice())
+        );
+        assert!(organization.models().is_none());
+        let [team] = organization.teams() else {
+            panic!("expected one team");
+        };
+        assert_eq!(team.id(), "search");
+        assert!(team.routes().is_none());
+        assert_eq!(
+            team.models(),
+            Some(
+                ["fast", "anthropic/*", "gpt-5*"]
+                    .map(str::to_owned)
+                    .as_slice()
+            )
+        );
+        let [new, old] = team.keys() else {
+            panic!("expected two keys");
+        };
+        assert_eq!(new.id(), "search-prod-2027-03");
+        assert_eq!(new.sha256(), hash(1));
+        assert!(new.expires_at().is_none());
+        assert!(!new.disabled());
+        assert!(new.routes().is_none() && new.models().is_none());
+        assert_eq!(old.id(), "search-prod-2026-12");
+        assert_eq!(old.sha256(), hash(2));
+        assert_eq!(unix_seconds(old.expires_at()), (1_803_859_200, 0));
+        assert!(!old.disabled());
+        assert_eq!(old.routes(), Some([RouteName::ChatCompletions].as_slice()));
+        assert_eq!(config.openai_enablement(), ProviderEnablement::Enabled);
+        // The alias block stays commented.
+        assert!(config.models().is_empty());
+    }
+
+    #[test]
+    fn example_file_has_no_active_tenancy() {
+        let config = Config::load_with_env(Some(&example_path()), no_env).unwrap();
+        assert!(config.organizations().is_empty());
+        assert!(Config::default().organizations().is_empty());
+    }
+
+    #[test]
+    fn tenancy_accepts_inclusive_bounds_and_defaults() {
+        let tenant_id = format!("az09-_{}", "a".repeat(58));
+        let key_id = format!("az09-_.{}", "b".repeat(121));
+        let pattern = format!("{}*", "!~/".repeat(85));
+        let models: Vec<_> = (0..63)
+            .map(|index| format!("'m{index}'"))
+            .chain(["'*'".to_owned()])
+            .collect();
+        let input = format!(
+            "[[organizations]]\nid = '{tenant_id}'\nroutes = ['messages', 'chat_completions']\n\
+             [[organizations.teams]]\nid = '{tenant_id}'\nmodels = [{}]\n\
+             [[organizations.teams.keys]]\nid = '{key_id}'\nsha256 = '0123456789abcdef{}'\n\
+             expires_at = 1970-01-01T00:00:00Z\ndisabled = true\n\
+             routes = ['messages']\nmodels = ['{pattern}', 'a']\n{}",
+            models.join(", "),
+            "0".repeat(48),
+            key_toml("k", 1),
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        let organization = &config.organizations()[0];
+        assert_eq!(organization.id(), tenant_id);
+        assert_eq!(
+            organization.routes(),
+            Some([RouteName::Messages, RouteName::ChatCompletions].as_slice())
+        );
+        let team = &organization.teams()[0];
+        assert_eq!(team.id(), tenant_id);
+        assert_eq!(team.models().unwrap().len(), 64);
+        let [first, second] = team.keys() else {
+            panic!("expected two keys");
+        };
+        assert_eq!(first.id(), key_id);
+        assert_eq!(first.expires_at(), Some(SystemTime::UNIX_EPOCH));
+        assert!(first.disabled());
+        assert_eq!(first.routes(), Some([RouteName::Messages].as_slice()));
+        assert_eq!(first.models().unwrap()[0], pattern);
+        assert_eq!(second.id(), "k");
+        assert!(!second.disabled());
+        assert!(second.expires_at().is_none());
+        assert!(second.routes().is_none() && second.models().is_none());
+
+        // Teams and keys are optional, and the same team id may recur in
+        // another organization.
+        let input = "[[organizations]]\nid = 'a'\n[[organizations]]\nid = 'b'\n\
+                     [[organizations.teams]]\nid = 'a'\n[[organizations]]\nid = 'c'\n\
+                     [[organizations.teams]]\nid = 'a'";
+        let config = Config::parse_file(Path::new("test.toml"), input).unwrap();
+        assert_eq!(config.organizations().len(), 3);
+        assert!(config.organizations()[0].teams().is_empty());
+        assert!(config.organizations()[1].teams()[0].keys().is_empty());
+    }
+
+    #[test]
+    fn tenancy_accepts_1000_entries_per_level_and_rejects_1001() {
+        let organizations = |count: usize| {
+            (0..count)
+                .map(|index| format!("[[organizations]]\nid = 'o{index}'\n"))
+                .collect::<String>()
+        };
+        let teams = |count: usize| {
+            let teams: String = (0..count)
+                .map(|index| format!("[[organizations.teams]]\nid = 't{index}'\n"))
+                .collect();
+            format!("[[organizations]]\nid = 'org'\n{teams}")
+        };
+        let keys = |count: usize| {
+            tenancy(
+                &(0..count)
+                    .map(|index| key_toml(&format!("k{index}"), index))
+                    .collect::<String>(),
+            )
+        };
+        let config = Config::parse_file(Path::new("test.toml"), &organizations(1000)).unwrap();
+        assert_eq!(config.organizations().len(), 1000);
+        let config = Config::parse_file(Path::new("test.toml"), &teams(1000)).unwrap();
+        assert_eq!(config.organizations()[0].teams().len(), 1000);
+        let config = Config::parse_file(Path::new("test.toml"), &keys(1000)).unwrap();
+        assert_eq!(config.organizations()[0].teams()[0].keys().len(), 1000);
+
+        assert_invalid_entry(
+            &organizations(1001),
+            "organizations",
+            "at most 1000 organizations",
+            "o1000",
+        );
+        assert_invalid_entry(
+            &teams(1001),
+            "organizations[0].teams",
+            "at most 1000 teams",
+            "t1000",
+        );
+        assert_invalid_entry(
+            &keys(1001),
+            "organizations[0].teams[0].keys",
+            "at most 1000 keys",
+            "k1000",
+        );
+    }
+
+    #[test]
+    fn tenancy_ids_reject_invalid_lengths_and_characters_without_values() {
+        let too_long_tenant = format!("id-sentinel{}", "a".repeat(54));
+        let too_long_key = format!("id-sentinel{}", "a".repeat(118));
+        let tenant_ids = [
+            "",
+            too_long_tenant.as_str(),
+            "id-sentinel-Upper",
+            "id-sentinel.dot",
+            "id-sentinel space",
+            "id-sentinel/slash",
+            "id-sentinelé",
+        ];
+        for id in tenant_ids {
+            let input = format!("[[organizations]]\nid = '{id}'");
+            assert_invalid_entry(
+                &input,
+                "organizations[0].id",
+                TENANT_ID_EXPECTED,
+                "id-sentinel",
+            );
+            let input = format!(
+                "[[organizations]]\nid = 'org'\n[[organizations.teams]]\nid = 'team'\n\
+                 [[organizations.teams]]\nid = '{id}'"
+            );
+            assert_invalid_entry(
+                &input,
+                "organizations[0].teams[1].id",
+                TENANT_ID_EXPECTED,
+                "id-sentinel",
+            );
+        }
+        for id in [
+            "",
+            too_long_key.as_str(),
+            "id-sentinel-Upper",
+            "id-sentinel space",
+            "id-sentinel:colon",
+            "id-sentinelé",
+        ] {
+            let input = tenancy(&format!("{}{}", key_toml("first", 1), key_toml(id, 2)));
+            assert_invalid_entry(
+                &input,
+                "organizations[0].teams[0].keys[1].id",
+                KEY_ID_EXPECTED,
+                "id-sentinel",
+            );
+        }
+    }
+
+    #[test]
+    fn tenancy_duplicates_report_the_later_entry_without_values() {
+        let input = "[[organizations]]\nid = 'dup-sentinel'\n[[organizations]]\nid = 'other'\n\
+                     [[organizations]]\nid = 'dup-sentinel'";
+        assert_invalid_entry(
+            input,
+            "organizations[2].id",
+            "an organization id unique among organizations",
+            "dup-sentinel",
+        );
+        let input = "[[organizations]]\nid = 'org'\n[[organizations.teams]]\nid = 'dup-sentinel'\n\
+                     [[organizations.teams]]\nid = 'dup-sentinel'";
+        assert_invalid_entry(
+            input,
+            "organizations[0].teams[1].id",
+            "a team id unique within its organization",
+            "dup-sentinel",
+        );
+
+        // Key ids and hashes are unique across organizations and teams.
+        let input = format!(
+            "{}[[organizations]]\nid = 'other'\n[[organizations.teams]]\nid = 'team'\n{}",
+            tenancy(&key_toml("dup-sentinel", 1)),
+            key_toml("dup-sentinel", 2),
+        );
+        assert_invalid_entry(
+            &input,
+            "organizations[1].teams[0].keys[0].id",
+            "a key id unique across the configuration",
+            "dup-sentinel",
+        );
+        let input = format!(
+            "{}[[organizations.teams]]\nid = 'other'\n{}{}",
+            tenancy(&key_toml("first", 7)),
+            key_toml("second", 8),
+            key_toml("third", 7),
+        );
+        assert_invalid_entry(
+            &input,
+            "organizations[0].teams[1].keys[1].sha256",
+            "a sha256 unique across the configuration",
+            &hash(7),
+        );
+    }
+
+    #[test]
+    fn key_hashes_must_be_64_lowercase_hex_characters() {
+        let sentinel = "feedface";
+        for value in [
+            String::new(),
+            format!("{sentinel}{}", "0".repeat(55)),
+            format!("{sentinel}{}", "0".repeat(57)),
+            format!("{sentinel}{}", "A".repeat(56)),
+            format!("{sentinel}{}g", "0".repeat(55)),
+            format!("{sentinel}{} ", "0".repeat(55)),
+        ] {
+            let input = tenancy(&format!(
+                "[[organizations.teams.keys]]\nid = 'k'\nsha256 = '{value}'"
+            ));
+            assert_invalid_entry(
+                &input,
+                "organizations[0].teams[0].keys[0].sha256",
+                "64 lowercase hexadecimal characters",
+                sentinel,
+            );
+        }
+    }
+
+    #[test]
+    fn key_expiry_requires_an_offset_date_time_at_or_after_the_epoch() {
+        for value in [
+            "2031-04-05T06:07:08",
+            "2031-04-05",
+            "06:07:08",
+            "1969-12-31T23:59:59Z",
+            "1969-12-31T23:59:59.999999999Z",
+            "1970-01-01T00:30:00+01:00",
+            "1900-03-01T00:00:00Z",
+        ] {
+            let input = tenancy(&format!("{}expires_at = {value}", key_toml("k", 1)));
+            assert_invalid_entry(
+                &input,
+                "organizations[0].teams[0].keys[0].expires_at",
+                EXPIRES_AT_EXPECTED,
+                value,
+            );
+        }
+        // Not TOML date-times, or a time with an offset (invalid TOML).
+        for value in ["'2031-04-05T06:07:08Z'", "1", "true", "06:07:08Z"] {
+            let input = tenancy(&format!("{}expires_at = {value}", key_toml("k", 1)));
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{value}");
+            assert_omits_value(&error, "2031");
+        }
+    }
+
+    #[test]
+    fn offset_date_times_convert_to_unix_time() {
+        for (value, expected) in [
+            ("1970-01-01T00:00:00Z", (0, 0)),
+            ("1970-01-01T01:00:00+01:00", (0, 0)),
+            ("1969-12-31T23:00:00-01:00", (0, 0)),
+            ("2000-02-29T12:00:00Z", (951_825_600, 0)),
+            // A leap day with a negative offset crosses into March in UTC.
+            ("2024-02-29T23:30:00-02:00", (1_709_256_600, 0)),
+            ("2026-12-10T08:15:30+05:45", (1_796_869_830, 0)),
+            ("2027-03-01T00:00:00Z", (1_803_859_200, 0)),
+            ("2038-01-19T03:14:08.25Z", (2_147_483_648, 250_000_000)),
+            ("2038-01-19 03:14:08Z", (2_147_483_648, 0)),
+            ("9999-12-31T23:59:59Z", (253_402_300_799, 0)),
+        ] {
+            let datetime: toml::value::Datetime = value.parse().unwrap();
+            assert_eq!(
+                unix_seconds(offset_datetime_to_system_time(datetime)),
+                expected,
+                "{value}"
+            );
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(1969, 12, 31), -1);
+        assert_eq!(days_from_civil(1900, 3, 1), -25_508);
+        assert_eq!(
+            days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28),
+            2
+        );
+        assert_eq!(
+            days_from_civil(2100, 3, 1) - days_from_civil(2100, 2, 28),
+            1
+        );
+    }
+
+    #[test]
+    fn routes_allowlists_are_validated_at_every_level() {
+        for (level_path, prefix, suffix) in tenancy_levels() {
+            for (routes, path, expected) in [
+                ("[]", "routes", "1 to 2 routes"),
+                (
+                    "['messages', 'chat_completions', 'messages']",
+                    "routes",
+                    "1 to 2 routes",
+                ),
+                (
+                    "['messages', 'route-sentinel']",
+                    "routes[1]",
+                    "chat_completions or messages",
+                ),
+                (
+                    "['messages', 'Messages']",
+                    "routes[1]",
+                    "chat_completions or messages",
+                ),
+                ("['messages', 'messages']", "routes[1]", "a unique route"),
+            ] {
+                let input = format!("{prefix}routes = {routes}\n{suffix}");
+                assert_invalid_entry(
+                    &input,
+                    &format!("{level_path}.{path}"),
+                    expected,
+                    "route-sentinel",
+                );
+            }
+            let input = format!("{prefix}routes = 'route-sentinel'\n{suffix}");
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "route-sentinel");
+        }
+    }
+
+    #[test]
+    fn model_allowlists_are_validated_at_every_level() {
+        let too_many: Vec<_> = (0..65).map(|index| format!("'m{index}'")).collect();
+        let too_many = format!("[{}]", too_many.join(", "));
+        let oversized = format!("['pattern-sentinel{}']", "x".repeat(241));
+        for (level_path, prefix, suffix) in tenancy_levels() {
+            for (models, path, expected) in [
+                ("[]", "models", "1 to 64 model patterns"),
+                (too_many.as_str(), "models", "1 to 64 model patterns"),
+                ("['ok', '']", "models[1]", PATTERN_EXPECTED),
+                ("['ok', '*pattern-sentinel']", "models[1]", PATTERN_EXPECTED),
+                (
+                    "['ok', 'pattern-sentinel*a']",
+                    "models[1]",
+                    PATTERN_EXPECTED,
+                ),
+                (
+                    "['ok', 'pattern-sentinel**']",
+                    "models[1]",
+                    PATTERN_EXPECTED,
+                ),
+                (
+                    "['ok', 'pattern-sentinel x']",
+                    "models[1]",
+                    PATTERN_EXPECTED,
+                ),
+                ("['ok', 'pattern-sentinelé']", "models[1]", PATTERN_EXPECTED),
+                (oversized.as_str(), "models[0]", PATTERN_EXPECTED),
+                (
+                    "['pattern-sentinel*', 'pattern-sentinel*']",
+                    "models[1]",
+                    "a unique model pattern",
+                ),
+            ] {
+                let input = format!("{prefix}models = {models}\n{suffix}");
+                assert_invalid_entry(
+                    &input,
+                    &format!("{level_path}.{path}"),
+                    expected,
+                    "pattern-sentinel",
+                );
+            }
+        }
+    }
+
+    const PATTERN_EXPECTED: &str =
+        "1 to 256 visible ASCII characters with '*' only as the last character";
+
+    /// Each tenancy level's path, the TOML up to its fields, and the rest.
+    fn tenancy_levels() -> [(&'static str, String, String); 3] {
+        [
+            (
+                "organizations[0]",
+                "[[organizations]]\nid = 'org'\n".to_owned(),
+                String::new(),
+            ),
+            (
+                "organizations[0].teams[0]",
+                "[[organizations]]\nid = 'org'\n[[organizations.teams]]\nid = 'team'\n".to_owned(),
+                String::new(),
+            ),
+            (
+                "organizations[0].teams[0].keys[0]",
+                tenancy(&key_toml("k", 1)),
+                String::new(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn tenancy_rejects_unknown_fields_and_missing_fields_at_every_level() {
+        for (_, prefix, _) in tenancy_levels() {
+            let input = format!("{prefix}extra = 'toml-sentinel'");
+            let deserialize_error = toml::from_str::<FileConfig>(&input).unwrap_err();
+            assert!(deserialize_error.message().contains("unknown field"));
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+        }
+        for input in [
+            "[[organizations]]\nname = 'toml-sentinel'".to_owned(),
+            "[[organizations]]\nid = 'org'\n[[organizations.teams]]".to_owned(),
+            tenancy("[[organizations.teams.keys]]\nid = 'toml-sentinel'"),
+            tenancy(&format!(
+                "[[organizations.teams.keys]]\nsha256 = '{}'",
+                hash(1)
+            )),
+            tenancy(&format!("{}disabled = 'toml-sentinel'", key_toml("k", 1))),
+            "[organizations]\nid = 'toml-sentinel'".to_owned(),
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+        }
+    }
+
+    #[test]
+    fn provider_enablement_accepts_virtual_keys_in_place_of_static_keys() {
+        use ProviderEnablement::{Disabled, Enabled};
+
+        let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
+        let gateway = ("NARADA_GATEWAY_API_KEYS", "gateway-key-placeholder");
+        let no_anthropic = Disabled {
+            missing_settings: "NARADA_ANTHROPIC_API_KEY",
+        };
+        let disabled_key = tenancy(&format!("{}disabled = true", key_toml("k", 1)));
+        let expired_key = tenancy(&format!(
+            "{}expires_at = 1970-01-01T00:00:00Z",
+            key_toml("k", 1)
+        ));
+        for keys in [tenancy(&key_toml("k", 1)), disabled_key, expired_key] {
+            for pairs in [[openai].as_slice(), [openai, gateway].as_slice()] {
+                let config = load_file("virtual-enablement", &keys, env_from(pairs)).unwrap();
+                assert_eq!(config.openai_enablement(), Enabled);
+                assert_eq!(config.anthropic_enablement(), no_anthropic);
+            }
+            let config = load_file("virtual-no-provider", &keys, no_env).unwrap();
+            assert_eq!(
+                config.openai_enablement(),
+                Disabled {
+                    missing_settings: "NARADA_OPENAI_API_KEY"
+                }
+            );
+            assert_eq!(config.anthropic_enablement(), no_anthropic);
+        }
+
+        // Organizations and teams without keys do not enable providers.
+        let no_keys = "[[organizations]]\nid = 'org'\n[[organizations.teams]]\nid = 'team'";
+        let config = load_file("virtual-no-keys", no_keys, env_from(&[openai])).unwrap();
+        assert_eq!(
+            config.openai_enablement(),
+            Disabled {
+                missing_settings: "NARADA_GATEWAY_API_KEYS"
+            }
+        );
+        let config = load_file("virtual-no-keys-env", no_keys, no_env).unwrap();
+        assert_eq!(
+            config.anthropic_enablement(),
+            Disabled {
+                missing_settings: "NARADA_GATEWAY_API_KEYS, NARADA_ANTHROPIC_API_KEY"
+            }
+        );
+    }
+
+    #[test]
+    fn config_debug_omits_key_hashes() {
+        let config = Config::parse_file(
+            Path::new("test.toml"),
+            &tenancy(&key_toml("key-id", 0xfeed)),
+        )
+        .unwrap();
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(debug.contains("key-id"));
+            assert!(!debug.contains("feed"));
+        }
     }
 }
