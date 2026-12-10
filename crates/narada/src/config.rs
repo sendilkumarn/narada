@@ -40,8 +40,10 @@ pub(crate) struct Config {
     pub(crate) providers: ProvidersConfig,
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
+    pub(crate) metering: MeteringConfig,
     models: Vec<ModelConfig>,
     organizations: Vec<OrganizationConfig>,
+    pricing: Vec<PricingConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,8 +54,10 @@ struct FileConfig {
     providers: ProvidersConfig,
     translation: TranslationConfig,
     routing: RoutingConfig,
+    metering: MeteringConfig,
     models: Vec<FileModelConfig>,
     organizations: Vec<FileOrganizationConfig>,
+    pricing: Vec<FilePricingConfig>,
 }
 
 const DEFAULT_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
@@ -171,6 +175,116 @@ impl RoutingConfig {
             (
                 (1..=3600).contains(&self.breaker_cooldown_seconds),
                 "routing.breaker_cooldown_seconds must be between 1 and 3600",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+const USAGE_LOG_MAX_BYTES_RANGE: std::ops::RangeInclusive<u64> = 1_048_576..=10_737_418_240;
+const USAGE_LOG_MAX_FILES_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+const USAGE_QUEUE_CAPACITY_RANGE: std::ops::RangeInclusive<usize> = 1..=1_000_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct MeteringConfig {
+    usage_log_path: Option<PathBuf>,
+    usage_log_max_bytes: u64,
+    usage_log_max_files: u32,
+    usage_queue_capacity: usize,
+}
+
+impl Default for MeteringConfig {
+    fn default() -> Self {
+        Self {
+            usage_log_path: None,
+            usage_log_max_bytes: 104_857_600,
+            usage_log_max_files: 5,
+            usage_queue_capacity: 10_000,
+        }
+    }
+}
+
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+impl MeteringConfig {
+    /// The usage file; `None` disables it.
+    pub(crate) fn usage_log_path(&self) -> Option<&Path> {
+        self.usage_log_path.as_deref()
+    }
+
+    pub(crate) fn usage_log_max_bytes(&self) -> u64 {
+        self.usage_log_max_bytes
+    }
+
+    /// The number of rotated files kept besides the active file.
+    pub(crate) fn usage_log_max_files(&self) -> u32 {
+        self.usage_log_max_files
+    }
+
+    pub(crate) fn usage_queue_capacity(&self) -> usize {
+        self.usage_queue_capacity
+    }
+}
+
+impl MeteringConfig {
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        // An empty value unsets a path from the file.
+        apply_override(
+            &mut self.usage_log_path,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "a file path, or empty to disable the usage file",
+            |value| Ok::<_, std::convert::Infallible>((!value.is_empty()).then(|| value.into())),
+        )?;
+        apply_override(
+            &mut self.usage_log_max_bytes,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "an integer from 1048576 to 10737418240",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.usage_log_max_files,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "an integer from 1 to 100",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.usage_queue_capacity,
+            &lookup,
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (valid, message) in [
+            (
+                self.usage_log_path
+                    .as_ref()
+                    .is_none_or(|path| !path.as_os_str().is_empty()),
+                "metering.usage_log_path must be a nonempty file path",
+            ),
+            (
+                USAGE_LOG_MAX_BYTES_RANGE.contains(&self.usage_log_max_bytes),
+                "metering.usage_log_max_bytes must be between 1048576 and 10737418240",
+            ),
+            (
+                USAGE_LOG_MAX_FILES_RANGE.contains(&self.usage_log_max_files),
+                "metering.usage_log_max_files must be between 1 and 100",
+            ),
+            (
+                USAGE_QUEUE_CAPACITY_RANGE.contains(&self.usage_queue_capacity),
+                "metering.usage_queue_capacity must be between 1 and 1000000",
             ),
         ] {
             if !valid {
@@ -333,7 +447,9 @@ impl FileDeploymentConfig {
 const MAX_TENANCY_ENTRIES: usize = 1000;
 const TENANT_ID_EXPECTED: &str = "1 to 64 characters from a-z, 0-9, '-', or '_'";
 const KEY_ID_EXPECTED: &str = "1 to 128 characters from a-z, 0-9, '-', '_', or '.'";
-const EXPIRES_AT_EXPECTED: &str =
+const MODEL_PATTERN_EXPECTED: &str =
+    "1 to 256 visible ASCII characters with '*' only as the last character";
+const OFFSET_DATE_TIME_EXPECTED: &str =
     "an offset date-time with date, time, and offset, at or after 1970-01-01T00:00:00Z";
 
 /// An inference route that a tenancy allowlist may name.
@@ -394,7 +510,7 @@ fn validate_model_patterns(path: &str, models: Vec<String>) -> Result<Vec<String
         if !valid_model_pattern(pattern) {
             return Err(invalid_entry(
                 format!("{path}[{index}]"),
-                "1 to 256 visible ASCII characters with '*' only as the last character",
+                MODEL_PATTERN_EXPECTED,
             ));
         }
         if !seen.insert(pattern.as_str()) {
@@ -591,8 +707,9 @@ impl FileKeyConfig {
         let expires_at = self
             .expires_at
             .map(|datetime| {
-                offset_datetime_to_system_time(datetime)
-                    .ok_or_else(|| invalid_entry(format!("{path}.expires_at"), EXPIRES_AT_EXPECTED))
+                offset_datetime_to_system_time(datetime).ok_or_else(|| {
+                    invalid_entry(format!("{path}.expires_at"), OFFSET_DATE_TIME_EXPECTED)
+                })
             })
             .transpose()?;
         let allowlists = Allowlists::validate(path, self.routes, self.models)?;
@@ -645,6 +762,160 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+const MAX_PRICING_ENTRIES: usize = 10_000;
+const PRICE_EXPECTED: &str = "a decimal string from 0 to 1000000 with at most 6 fractional digits";
+/// The largest price, 1000000 USD per million tokens, in picodollars per token.
+const MAX_PRICE_PICODOLLARS: u64 = 1_000_000_000_000;
+
+/// One versioned price entry. Prices are integer picodollars per token
+/// (USD per million tokens × 10⁶).
+#[derive(Debug)]
+pub(crate) struct PricingConfig {
+    provider: DeploymentProvider,
+    model: String,
+    effective_from: SystemTime,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+}
+
+#[allow(dead_code)] // Wired into the inference routes in a later commit.
+impl PricingConfig {
+    pub(crate) fn provider(&self) -> DeploymentProvider {
+        self.provider
+    }
+
+    /// An exact model, or a prefix ending in `*`.
+    pub(crate) fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub(crate) fn effective_from(&self) -> SystemTime {
+        self.effective_from
+    }
+
+    /// Picodollars per uncached input token.
+    pub(crate) fn input(&self) -> u64 {
+        self.input
+    }
+
+    /// Picodollars per output token.
+    pub(crate) fn output(&self) -> u64 {
+        self.output
+    }
+
+    /// Picodollars per cache-read token.
+    pub(crate) fn cache_read(&self) -> u64 {
+        self.cache_read
+    }
+
+    /// Picodollars per cache-write token.
+    pub(crate) fn cache_write(&self) -> u64 {
+        self.cache_write
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilePricingConfig {
+    provider: String,
+    model: String,
+    effective_from: toml::value::Datetime,
+    input_per_million: String,
+    output_per_million: String,
+    cache_read_per_million: Option<String>,
+    cache_write_per_million: Option<String>,
+}
+
+fn validate_pricing(pricing: Vec<FilePricingConfig>) -> Result<Vec<PricingConfig>, ConfigError> {
+    if pricing.len() > MAX_PRICING_ENTRIES {
+        return Err(invalid_entry(
+            "pricing".to_owned(),
+            "at most 10000 pricing entries",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(pricing.len());
+    pricing
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let path = format!("pricing[{index}]");
+            let entry = entry.validate(&path)?;
+            if !seen.insert((entry.provider, entry.model.clone(), entry.effective_from)) {
+                return Err(invalid_entry(
+                    path,
+                    "a unique provider, model, and effective_from",
+                ));
+            }
+            Ok(entry)
+        })
+        .collect()
+}
+
+impl FilePricingConfig {
+    fn validate(self, path: &str) -> Result<PricingConfig, ConfigError> {
+        let invalid = |field, expected| invalid_entry(format!("{path}.{field}"), expected);
+        let provider =
+            parse_enum(&self.provider).map_err(|_| invalid("provider", "openai or anthropic"))?;
+        if !valid_model_pattern(&self.model) {
+            return Err(invalid("model", MODEL_PATTERN_EXPECTED));
+        }
+        let effective_from = offset_datetime_to_system_time(self.effective_from)
+            .ok_or_else(|| invalid("effective_from", OFFSET_DATE_TIME_EXPECTED))?;
+        let price = |field, value: &str| {
+            parse_price_picodollars(value).ok_or_else(|| invalid(field, PRICE_EXPECTED))
+        };
+        let input = price("input_per_million", &self.input_per_million)?;
+        let output = price("output_per_million", &self.output_per_million)?;
+        let cache_read = self
+            .cache_read_per_million
+            .map(|value| price("cache_read_per_million", &value))
+            .transpose()?
+            .unwrap_or(input);
+        let cache_write = self
+            .cache_write_per_million
+            .map(|value| price("cache_write_per_million", &value))
+            .transpose()?
+            .unwrap_or(input);
+        Ok(PricingConfig {
+            provider,
+            model: self.model,
+            effective_from,
+            input,
+            output,
+            cache_read,
+            cache_write,
+        })
+    }
+}
+
+/// Parses USD per million tokens, `D+(.D{1,6})?` up to 1000000, into
+/// picodollars per token.
+fn parse_price_picodollars(value: &str) -> Option<u64> {
+    let (integer, fraction) = match value.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (value, None),
+    };
+    let all_digits =
+        |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(integer) || fraction.is_some_and(|fraction| !all_digits(fraction)) {
+        return None;
+    }
+    let fraction = fraction.unwrap_or_default();
+    if fraction.len() > 6 {
+        return None;
+    }
+    let mut picodollars: u64 = 0;
+    let padding = std::iter::repeat_n(b'0', 6 - fraction.len());
+    for digit in integer.bytes().chain(fraction.bytes()).chain(padding) {
+        picodollars = picodollars
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+    }
+    (picodollars <= MAX_PRICE_PICODOLLARS).then_some(picodollars)
 }
 
 #[derive(Debug)]
@@ -1151,6 +1422,12 @@ impl Config {
         &self.organizations
     }
 
+    /// Price entries in file order.
+    #[allow(dead_code)] // Wired into the inference routes in a later commit.
+    pub(crate) fn pricing(&self) -> &[PricingConfig] {
+        &self.pricing
+    }
+
     fn has_virtual_keys(&self) -> bool {
         self.organizations
             .iter()
@@ -1242,12 +1519,14 @@ impl Config {
         config.providers.anthropic.apply_env_overrides(&lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
+        config.metering.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
         config.providers.anthropic.validate()?;
         config.translation.validate()?;
         config.routing.validate()?;
+        config.metering.validate()?;
         Ok(config)
     }
 
@@ -1280,14 +1559,17 @@ impl Config {
             .map(|(index, model)| model.validate(index, &mut seen))
             .collect::<Result<_, _>>()?;
         let organizations = validate_organizations(file.organizations)?;
+        let pricing = validate_pricing(file.pricing)?;
         Ok(Self {
             server: file.server,
             logging: file.logging,
             providers: file.providers,
             translation: file.translation,
             routing: file.routing,
+            metering: file.metering,
             models,
             organizations,
+            pricing,
             ..Self::default()
         })
     }
@@ -1496,7 +1778,9 @@ mod tests {
             defaults.translation.default_max_tokens()
         );
         assert_eq!(routing_values(&example), routing_values(&defaults));
+        assert_eq!(metering_values(&example), metering_values(&defaults));
         assert!(example.models().is_empty());
+        assert!(example.pricing().is_empty());
     }
 
     #[test]
@@ -1549,13 +1833,32 @@ mod tests {
             "NARADA_ROUTING_MAX_ATTEMPTS",
             "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
             "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
         ];
+        let example_names = ["NARADA_METERING_USAGE_LOG_PATH"];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
-        let mut expected = [secret_names.as_slice(), default_names.as_slice()].concat();
+        let mut expected = [
+            secret_names.as_slice(),
+            default_names.as_slice(),
+            example_names.as_slice(),
+        ]
+        .concat();
         commented_names.sort_unstable();
         expected.sort_unstable();
         assert_eq!(commented_names, expected);
 
+        let examples: Vec<_> = commented
+            .iter()
+            .copied()
+            .filter(|(name, _)| example_names.contains(name))
+            .collect();
+        let with_examples = Config::load_with_env(None, env_from(&examples)).unwrap();
+        assert_eq!(
+            with_examples.metering.usage_log_path(),
+            Some(Path::new("/var/lib/narada/usage.jsonl"))
+        );
         let default_overrides: Vec<_> = commented
             .into_iter()
             .filter(|(name, _)| default_names.contains(name))
@@ -1585,6 +1888,7 @@ mod tests {
             );
             assert!(example.gateway.api_keys.is_empty());
             assert_eq!(routing_values(&example), routing_values(&defaults));
+            assert_eq!(metering_values(&example), metering_values(&defaults));
             assert!(example.models().is_empty());
         }
     }
@@ -1863,6 +2167,12 @@ mod tests {
     /// Returns the example file with the commented block that starts at
     /// `marker` and ends before the next blank line uncommented.
     fn uncomment_example_block(marker: &str) -> String {
+        uncomment_example_block_levels(marker, 1)
+    }
+
+    /// Like `uncomment_example_block`, but also uncomments optional lines in
+    /// the block that are commented up to `levels` times in total.
+    fn uncomment_example_block_levels(marker: &str, levels: usize) -> String {
         let input = fs::read_to_string(example_path()).unwrap();
         let start = input.find(marker).unwrap();
         let (settings, rest) = input.split_at(start);
@@ -1870,7 +2180,13 @@ mod tests {
         let (block, remainder) = rest.split_at(end);
         let uncommented = block
             .lines()
-            .filter_map(|line| line.strip_prefix("# "))
+            .filter_map(|line| {
+                let mut line = line.strip_prefix("# ")?;
+                for _ in 1..levels {
+                    line = line.strip_prefix("# ").unwrap_or(line);
+                }
+                Some(line)
+            })
             .collect::<Vec<_>>()
             .join("\n");
         format!("{settings}{uncommented}\n{remainder}")
@@ -2510,6 +2826,10 @@ mod tests {
             "NARADA_ROUTING_MAX_ATTEMPTS",
             "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
             "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
         ] {
             let error = Config::load_with_env(None, |key| {
                 if key == name {
@@ -3126,7 +3446,7 @@ mod tests {
             assert_invalid_entry(
                 &input,
                 "organizations[0].teams[0].keys[0].expires_at",
-                EXPIRES_AT_EXPECTED,
+                OFFSET_DATE_TIME_EXPECTED,
                 value,
             );
         }
@@ -3366,5 +3686,503 @@ mod tests {
             assert!(debug.contains("key-id"));
             assert!(!debug.contains("feed"));
         }
+    }
+
+    fn metering_values(config: &Config) -> (Option<&Path>, u64, u32, usize) {
+        (
+            config.metering.usage_log_path(),
+            config.metering.usage_log_max_bytes(),
+            config.metering.usage_log_max_files(),
+            config.metering.usage_queue_capacity(),
+        )
+    }
+
+    #[test]
+    fn metering_defaults_file_settings_and_environment_overrides() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(metering_values(&defaults), (None, 104_857_600, 5, 10_000));
+        assert!(defaults.pricing().is_empty());
+
+        let input = "[metering]\nusage_log_path = 'usage-placeholder.jsonl'\n\
+                     usage_log_max_bytes = 2097152\nusage_log_max_files = 7\n\
+                     usage_queue_capacity = 64";
+        let from_file = load_file("metering-settings", input, no_env).unwrap();
+        assert_eq!(
+            metering_values(&from_file),
+            (Some(Path::new("usage-placeholder.jsonl")), 2_097_152, 7, 64)
+        );
+
+        let partial = load_file(
+            "metering-partial",
+            "[metering]\nusage_log_max_files = 9",
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(metering_values(&partial), (None, 104_857_600, 9, 10_000));
+
+        let overridden = load_file(
+            "metering-override",
+            input,
+            env_from(&[
+                ("NARADA_METERING_USAGE_LOG_PATH", "/override/usage.jsonl"),
+                ("NARADA_METERING_USAGE_LOG_MAX_BYTES", "3145728"),
+                ("NARADA_METERING_USAGE_LOG_MAX_FILES", "11"),
+                ("NARADA_METERING_USAGE_QUEUE_CAPACITY", "128"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            metering_values(&overridden),
+            (Some(Path::new("/override/usage.jsonl")), 3_145_728, 11, 128)
+        );
+
+        // An empty environment value disables a file path from TOML.
+        let unset = load_file(
+            "metering-unset-path",
+            input,
+            env_from(&[("NARADA_METERING_USAGE_LOG_PATH", "")]),
+        )
+        .unwrap();
+        assert_eq!(metering_values(&unset), (None, 2_097_152, 7, 64));
+    }
+
+    #[test]
+    fn metering_example_path_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# usage_log_path");
+        let config = load_file("metering-example", &input, no_env).unwrap();
+        assert_eq!(
+            metering_values(&config),
+            (
+                Some(Path::new("/var/lib/narada/usage.jsonl")),
+                104_857_600,
+                5,
+                10_000
+            )
+        );
+        assert!(config.pricing().is_empty());
+    }
+
+    #[test]
+    fn metering_accepts_inclusive_bounds_from_toml_and_environment() {
+        for (bytes, files, capacity) in [
+            (1_048_576_u64, 1_u32, 1_usize),
+            (10_737_418_240, 100, 1_000_000),
+        ] {
+            let input = format!(
+                "[metering]\nusage_log_max_bytes = {bytes}\nusage_log_max_files = {files}\n\
+                 usage_queue_capacity = {capacity}"
+            );
+            let from_file = load_file("metering-bounds", &input, no_env).unwrap();
+            let overridden = load_file(
+                "metering-bounds-override",
+                "[metering]\nusage_log_max_bytes = 0\nusage_log_max_files = 0\n\
+                 usage_queue_capacity = 0",
+                env_from(&[
+                    ("NARADA_METERING_USAGE_LOG_MAX_BYTES", &bytes.to_string()),
+                    ("NARADA_METERING_USAGE_LOG_MAX_FILES", &files.to_string()),
+                    (
+                        "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+                        &capacity.to_string(),
+                    ),
+                ]),
+            )
+            .unwrap();
+            for config in [from_file, overridden] {
+                assert_eq!(metering_values(&config), (None, bytes, files, capacity));
+            }
+        }
+    }
+
+    #[test]
+    fn metering_rejects_out_of_range_and_malformed_settings_without_values() {
+        for (field, env, range, below, above) in [
+            (
+                "usage_log_max_bytes",
+                "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+                "1048576 and 10737418240",
+                "1048575",
+                "10737418241",
+            ),
+            (
+                "usage_log_max_files",
+                "NARADA_METERING_USAGE_LOG_MAX_FILES",
+                "1 and 100",
+                "0",
+                "101",
+            ),
+            (
+                "usage_queue_capacity",
+                "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+                "1 and 1000000",
+                "0",
+                "1000001",
+            ),
+        ] {
+            for invalid in [below, above] {
+                let input = format!("[metering]\n{field} = {invalid}");
+                let errors = [
+                    load_file("metering-invalid-bounds", &input, no_env).unwrap_err(),
+                    Config::load_with_env(None, env_from(&[(env, invalid)])).unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                    assert_eq!(
+                        error.to_string(),
+                        format!("invalid configuration: metering.{field} must be between {range}")
+                    );
+                    if invalid != "0" {
+                        assert_omits_value(&error, invalid);
+                    }
+                }
+            }
+            let expected = format!(
+                "invalid value for {env}; expected an integer from {}",
+                range.replace(" and ", " to ")
+            );
+            for malformed in ["", "-1", "1.5", " 4", "metering-value-placeholder"] {
+                let error = Config::load_with_env(None, env_from(&[(env, malformed)])).unwrap_err();
+                assert!(matches!(error, ConfigError::InvalidEnv { name, .. } if name == env));
+                assert_eq!(error.to_string(), expected);
+                if !malformed.is_empty() {
+                    assert_omits_value(&error, malformed);
+                }
+            }
+            let input = format!("[metering]\n{field} = 'toml-sentinel'");
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+        }
+
+        let error = load_file(
+            "metering-empty-path",
+            "[metering]\nusage_log_path = ''",
+            no_env,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: metering.usage_log_path must be a nonempty file path"
+        );
+        for input in [
+            "[metering]\nusage_log_path = 12345678",
+            "[metering]\nextra = 'toml-sentinel'",
+            "[metering]\nusage_log_path = 'toml-sentinel'\nusage_log_path = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    #[test]
+    fn prices_parse_into_picodollars_per_token() {
+        for (value, expected) in [
+            ("0", 0),
+            ("0.0", 0),
+            ("0.000000", 0),
+            ("000", 0),
+            ("0.000001", 1),
+            ("0.025", 25_000),
+            ("0.25", 250_000),
+            ("0.3125", 312_500),
+            ("2", 2_000_000),
+            ("2.00", 2_000_000),
+            ("02.5", 2_500_000),
+            ("15", 15_000_000),
+            ("123.456789", 123_456_789),
+            ("999999.999999", 999_999_999_999),
+            ("1000000", 1_000_000_000_000),
+            ("1000000.000000", 1_000_000_000_000),
+            ("00000000000000000000001000000", 1_000_000_000_000),
+        ] {
+            assert_eq!(parse_price_picodollars(value), Some(expected), "{value}");
+        }
+        for value in [
+            "",
+            ".",
+            ".5",
+            "1.",
+            "1..0",
+            "1.0.0",
+            "+1",
+            "-1",
+            "-0",
+            "1e3",
+            "1E3",
+            "1.5e-3",
+            " 1",
+            "1 ",
+            "1 .5",
+            "1._5",
+            "1_000",
+            "1,5",
+            "0x10",
+            "0.0000001",
+            "0.0000000",
+            "1000000.000001",
+            "1000001",
+            "18446744073709551616",
+            "99999999999999999999999999",
+            "inf",
+            "NaN",
+            "١",
+        ] {
+            assert_eq!(parse_price_picodollars(value), None, "{value:?}");
+        }
+    }
+
+    /// A valid pricing entry; append fields to override or extend it.
+    fn price_toml(provider: &str, model: &str, effective_from: &str) -> String {
+        format!(
+            "[[pricing]]\nprovider = '{provider}'\nmodel = '{model}'\n\
+             effective_from = {effective_from}\ninput_per_million = '1'\n\
+             output_per_million = '2'\n"
+        )
+    }
+
+    #[test]
+    fn pricing_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [[pricing]]");
+        let config = load_file("pricing-example", &input, no_env).unwrap();
+        let [entry] = config.pricing() else {
+            panic!("expected one pricing entry");
+        };
+        assert_eq!(entry.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(entry.model(), "gpt-5-mini*");
+        assert_eq!(
+            unix_seconds(Some(entry.effective_from())),
+            (1_767_225_600, 0)
+        );
+        assert_eq!(entry.input(), 250_000);
+        assert_eq!(entry.output(), 2_000_000);
+        // Cache prices default to the input price.
+        assert_eq!(entry.cache_read(), 250_000);
+        assert_eq!(entry.cache_write(), 250_000);
+        assert!(config.models().is_empty());
+        assert!(config.organizations().is_empty());
+
+        let input = uncomment_example_block_levels("# [[pricing]]", 2);
+        let config = load_file("pricing-example-cache", &input, no_env).unwrap();
+        let [entry] = config.pricing() else {
+            panic!("expected one pricing entry");
+        };
+        assert_eq!(entry.input(), 250_000);
+        assert_eq!(entry.output(), 2_000_000);
+        assert_eq!(entry.cache_read(), 25_000);
+        assert_eq!(entry.cache_write(), 312_500);
+    }
+
+    #[test]
+    fn pricing_accepts_inclusive_bounds_and_keeps_file_order() {
+        let longest_model = format!("{}*", "!~/".repeat(85));
+        let input = format!(
+            "{}cache_read_per_million = '0'\ncache_write_per_million = '1000000'\n{}{}",
+            price_toml("anthropic", &longest_model, "1970-01-01T00:00:00Z"),
+            price_toml("openai", "*", "9999-12-31T23:59:59.5-01:00"),
+            price_toml("openai", "x", "2026-01-01T00:00:00Z")
+                .replace("'1'", "'0'")
+                .replace("'2'", "'1000000'"),
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        let [first, second, third] = config.pricing() else {
+            panic!("expected three pricing entries");
+        };
+        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.model(), longest_model);
+        assert_eq!(first.effective_from(), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            (
+                first.input(),
+                first.output(),
+                first.cache_read(),
+                first.cache_write()
+            ),
+            (1_000_000, 2_000_000, 0, 1_000_000_000_000)
+        );
+        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.model(), "*");
+        assert_eq!(
+            unix_seconds(Some(second.effective_from())),
+            (253_402_304_399, 500_000_000)
+        );
+        assert_eq!(third.model(), "x");
+        assert_eq!(
+            (
+                third.input(),
+                third.output(),
+                third.cache_read(),
+                third.cache_write()
+            ),
+            (0, 1_000_000_000_000, 0, 0)
+        );
+    }
+
+    #[test]
+    fn pricing_accepts_10000_entries_and_rejects_10001() {
+        let entries = |count: usize| {
+            (0..count)
+                .map(|index| price_toml("openai", &format!("m{index}"), "2026-01-01T00:00:00Z"))
+                .collect::<String>()
+        };
+        let config = Config::parse_file(Path::new("test.toml"), &entries(10_000)).unwrap();
+        assert_eq!(config.pricing().len(), 10_000);
+        assert_invalid_entry(
+            &entries(10_001),
+            "pricing",
+            "at most 10000 pricing entries",
+            "m10000",
+        );
+    }
+
+    #[test]
+    fn pricing_errors_report_the_indexed_field_without_values() {
+        let first = price_toml("openai", "first", "2026-01-01T00:00:00Z");
+        let second = |provider: &str, model: &str, effective_from: &str| {
+            format!("{first}{}", price_toml(provider, model, effective_from))
+        };
+        let input = second("provider-sentinel", "m", "2026-01-01T00:00:00Z");
+        assert_invalid_entry(
+            &input,
+            "pricing[1].provider",
+            "openai or anthropic",
+            "provider-sentinel",
+        );
+        let input = second("OpenAI", "model-sentinel", "2026-01-01T00:00:00Z");
+        assert_invalid_entry(
+            &input,
+            "pricing[1].provider",
+            "openai or anthropic",
+            "OpenAI",
+        );
+
+        let oversized = format!("model-sentinel{}", "x".repeat(243));
+        for model in [
+            "",
+            oversized.as_str(),
+            "model-sentinel space",
+            "model-sentinel*middle*",
+            "*model-sentinel",
+            "model-sentinel**",
+            "model-sentinelé",
+        ] {
+            let input = second("openai", model, "2026-01-01T00:00:00Z");
+            assert_invalid_entry(
+                &input,
+                "pricing[1].model",
+                PATTERN_EXPECTED,
+                "model-sentinel",
+            );
+        }
+        for value in [
+            "2031-04-05T06:07:08",
+            "2031-04-05",
+            "06:07:08",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:30:00+01:00",
+            "1900-03-01T00:00:00Z",
+        ] {
+            let input = second("openai", "m", value);
+            assert_invalid_entry(
+                &input,
+                "pricing[1].effective_from",
+                OFFSET_DATE_TIME_EXPECTED,
+                value,
+            );
+        }
+
+        for field in [
+            "input_per_million",
+            "output_per_million",
+            "cache_read_per_million",
+            "cache_write_per_million",
+        ] {
+            for value in [
+                "7777.",
+                ".7777",
+                "-7777",
+                "+7777",
+                "7777e1",
+                " 7777",
+                "7777.1234567",
+                "7777777",
+            ] {
+                let entry = price_toml("openai", "m", "2026-01-01T00:00:00Z");
+                let entry = match field {
+                    "input_per_million" => entry.replace("input_per_million = '1'", ""),
+                    "output_per_million" => entry.replace("output_per_million = '2'", ""),
+                    _ => entry,
+                };
+                let input = format!("{first}{entry}{field} = '{value}'\n");
+                assert_invalid_entry(
+                    &input,
+                    &format!("pricing[1].{field}"),
+                    PRICE_EXPECTED,
+                    "7777",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_duplicates_report_the_later_entry_without_values() {
+        let input = format!(
+            "{}{}{}",
+            price_toml("openai", "dup-sentinel", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "other", "2026-01-01T00:00:00Z"),
+            // The same instant written with another offset.
+            price_toml("openai", "dup-sentinel", "2026-01-01T05:30:00+05:30"),
+        );
+        assert_invalid_entry(
+            &input,
+            "pricing[2]",
+            "a unique provider, model, and effective_from",
+            "dup-sentinel",
+        );
+
+        // Entries that differ in any one key field are distinct.
+        let input = format!(
+            "{}{}{}{}",
+            price_toml("openai", "m", "2026-01-01T00:00:00Z"),
+            price_toml("anthropic", "m", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "m*", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "m", "2026-01-01T00:00:00.000000001Z"),
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        assert_eq!(config.pricing().len(), 4);
+    }
+
+    #[test]
+    fn pricing_rejects_unknown_missing_and_mistyped_fields_without_values() {
+        let entry = price_toml("openai", "m", "2026-01-01T00:00:00Z");
+        let mut inputs = vec![
+            format!("{entry}extra = 'toml-sentinel'"),
+            format!("{entry}currency = 'toml-sentinel'"),
+            format!("{entry}cache_read_per_million = 12345678"),
+            format!("{entry}cache_write_per_million = 1.5"),
+            entry.replace("input_per_million = '1'", "input_per_million = 12345678"),
+            entry.replace("2026-01-01T00:00:00Z", "'2026-01-01T00:00:00Z'"),
+            entry.replace("2026-01-01T00:00:00Z", "12345678"),
+            "[pricing]\nprovider = 'toml-sentinel'".to_owned(),
+        ];
+        for field in [
+            "provider = 'openai'",
+            "model = 'm'",
+            "effective_from = 2026-01-01T00:00:00Z",
+            "input_per_million = '1'",
+            "output_per_million = '2'",
+        ] {
+            inputs.push(entry.replace(field, "") + "note = 'toml-sentinel'");
+            inputs.push(entry.replace(field, ""));
+        }
+        for input in inputs {
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+        let deserialize_error =
+            toml::from_str::<FileConfig>(&format!("{entry}extra = 'toml-sentinel'")).unwrap_err();
+        assert!(deserialize_error.message().contains("unknown field"));
     }
 }

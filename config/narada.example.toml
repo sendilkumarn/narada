@@ -30,6 +30,27 @@ max_attempts = 3
 breaker_failure_threshold = 5
 breaker_cooldown_seconds = 30
 
+# Usage events always go to the structured log. Set a path to also append
+# them as JSON lines to a rotating file; rotated files are path.1 to path.N.
+[metering]
+usage_log_max_bytes = 104857600
+usage_log_max_files = 5
+usage_queue_capacity = 10000
+# usage_log_path = "/var/lib/narada/usage.jsonl"
+
+# Prices are configured in TOML only, as decimal strings in USD per million
+# tokens. The entry with the longest matching model pattern applies, then the
+# latest effective_from at or before the attempt. Cache prices default to
+# input_per_million.
+# [[pricing]]
+# provider = "openai"            # openai | anthropic
+# model = "gpt-5-mini*"          # Exact, or a prefix ending in '*'.
+# effective_from = 2026-01-01T00:00:00Z
+# input_per_million = "0.25"     # Uncached input tokens.
+# output_per_million = "2.00"
+# # cache_read_per_million = "0.025"
+# # cache_write_per_million = "0.3125"
+
 # Model aliases are configured in TOML. Enable each provider used by an alias.
 # [[models]]
 # name = "fast"
