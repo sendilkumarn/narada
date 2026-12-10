@@ -18,6 +18,10 @@ pub(crate) enum GatewayError {
     UpstreamError,
     NoAvailableDeployment,
     ModelNotOnRoute,
+    #[allow(dead_code)] // Wired into authentication in a later commit.
+    RouteNotPermitted,
+    #[allow(dead_code)] // Wired into authentication in a later commit.
+    ModelNotPermitted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +149,18 @@ impl GatewayError {
                 "invalid_request_error",
                 "Model is not supported on this route",
             ),
+            Self::RouteNotPermitted => (
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this route",
+            ),
+            Self::ModelNotPermitted => (
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this model",
+            ),
         }
     }
 }
@@ -268,6 +284,22 @@ mod tests {
                 "model_not_supported",
                 "invalid_request_error",
                 "Model is not supported on this route",
+                None,
+            ),
+            (
+                GatewayError::RouteNotPermitted,
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this route",
+                None,
+            ),
+            (
+                GatewayError::ModelNotPermitted,
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this model",
                 None,
             ),
         ] {

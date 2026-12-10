@@ -44,5 +44,6 @@ pub fn run() -> Result<()> {
             drop(runtime);
             result
         }
+        cli::Command::Keys(command) => command.run(),
     }
 }

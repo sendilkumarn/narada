@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::PathBuf,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 const SETTINGS: [&str; 6] = [
@@ -30,6 +31,33 @@ fn cli(args: &[&str]) -> Output {
     cli_with_env(args, &[])
 }
 
+/// Runs narada with `input` on standard input.
+fn cli_with_stdin(args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_narada"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run narada");
+    let mut stdin = child.stdin.take().unwrap();
+    // The command may exit before reading all oversized input.
+    let _ = stdin.write_all(input);
+    drop(stdin);
+    child.wait_with_output().expect("wait for narada")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn is_lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
@@ -45,7 +73,15 @@ fn config_file(name: &str, contents: &str) -> PathBuf {
 fn help_describes_commands_and_the_config_option() {
     let output = cli(&["--help"]);
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("serve"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("serve"), "{help}");
+    assert!(help.contains("keys"), "{help}");
+
+    let output = cli(&["keys", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("generate"), "{help}");
+    assert!(help.contains("hash"), "{help}");
 
     let output = cli(&["serve", "--help"]);
     assert!(output.status.success());
@@ -161,4 +197,63 @@ fn the_reference_config_file_is_accepted() {
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
     assert!(message.contains("server.port must be nonzero"), "{message}");
+}
+
+#[test]
+fn keys_generate_prints_a_key_and_its_hash() {
+    let output = cli(&["keys", "generate"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(output.stderr.is_empty());
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.split_terminator('\n').collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(text.ends_with('\n'));
+    let key = lines[0].strip_prefix("nk_").expect("nk_ prefix");
+    assert!(is_lowercase_hex(key, 64), "{text}");
+    assert!(is_lowercase_hex(lines[1], 64), "{text}");
+
+    let hashed = cli_with_stdin(&["keys", "hash"], format!("{}\n", lines[0]).as_bytes());
+    assert!(hashed.status.success(), "{}", stderr(&hashed));
+    assert_eq!(stdout(&hashed), format!("{}\n", lines[1]));
+
+    let again = cli(&["keys", "generate"]);
+    assert_ne!(stdout(&again), text);
+}
+
+#[test]
+fn keys_hash_prints_the_sha256_of_a_known_value() {
+    // The SHA-256 of "abcdefghijklmnopqrstuvwxyz"; one trailing newline is ignored.
+    for input in [
+        &b"abcdefghijklmnopqrstuvwxyz"[..],
+        &b"abcdefghijklmnopqrstuvwxyz\n"[..],
+        &b"abcdefghijklmnopqrstuvwxyz\r\n"[..],
+    ] {
+        let output = cli_with_stdin(&["keys", "hash"], input);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            stdout(&output),
+            "71c480df93d6ae2f1efad1447c66c9525e316218cf51fc8d9ed832f2daf18b73\n"
+        );
+    }
+}
+
+#[test]
+fn keys_hash_rejects_invalid_input_without_echoing_it() {
+    let too_long = format!("placeholder{}", "k".repeat(2048));
+    for input in [
+        "placeholder".as_bytes(),
+        "placeholder-k\u{e9}y-value".as_bytes(),
+        too_long.as_bytes(),
+    ] {
+        let output = cli_with_stdin(&["keys", "hash"], input);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = stderr(&output);
+        assert!(
+            message.contains("expected 16 to 256 visible ASCII characters"),
+            "{message}"
+        );
+        assert!(!message.contains("placeholder"), "{message}");
+        assert!(!message.contains("kkkk"), "{message}");
+    }
 }

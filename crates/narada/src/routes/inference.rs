@@ -571,6 +571,9 @@ mod tests {
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
+            GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
+                StatusCode::FORBIDDEN
+            }
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -623,6 +626,16 @@ mod tests {
                 "model_not_supported",
                 "invalid_request_error",
                 "Model is not supported on this route",
+            ),
+            RouteNotPermitted => (
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this route",
+            ),
+            ModelNotPermitted => (
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this model",
             ),
         };
         let expected = match provider {
