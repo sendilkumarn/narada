@@ -14,6 +14,11 @@ use serde::{
 };
 use thiserror::Error;
 
+use crate::{
+    limits::{Limits, Period},
+    metering::pricing::Picodollars,
+};
+
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
 
 /// A secret string whose debug representation redacts its contents.
@@ -41,6 +46,7 @@ pub(crate) struct Config {
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
     pub(crate) metering: MeteringConfig,
+    pub(crate) limits: LimitsConfig,
     models: Vec<ModelConfig>,
     organizations: Vec<OrganizationConfig>,
     pricing: Vec<PricingConfig>,
@@ -55,6 +61,7 @@ struct FileConfig {
     translation: TranslationConfig,
     routing: RoutingConfig,
     metering: MeteringConfig,
+    limits: LimitsConfig,
     models: Vec<FileModelConfig>,
     organizations: Vec<FileOrganizationConfig>,
     pricing: Vec<FilePricingConfig>,
@@ -289,6 +296,53 @@ impl MeteringConfig {
             if !valid {
                 return Err(ConfigError::InvalidSetting(message));
             }
+        }
+        Ok(())
+    }
+}
+
+const DEFAULT_OUTPUT_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+
+/// Global limit settings (`[limits]`).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct LimitsConfig {
+    default_output_tokens: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            default_output_tokens: 4096,
+        }
+    }
+}
+
+impl LimitsConfig {
+    /// The output token estimate for a request without a positive limit.
+    #[allow(dead_code)] // Wired into the inference routes in a later commit.
+    pub(crate) fn default_output_tokens(&self) -> u32 {
+        self.default_output_tokens
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.default_output_tokens,
+            &lookup,
+            "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !DEFAULT_OUTPUT_TOKENS_RANGE.contains(&self.default_output_tokens) {
+            return Err(ConfigError::InvalidSetting(
+                "limits.default_output_tokens must be between 1 and 1000000",
+            ));
         }
         Ok(())
     }
@@ -545,6 +599,107 @@ fn invalid_entry(path: String, expected: &'static str) -> ConfigError {
     ConfigError::InvalidEntry { path, expected }
 }
 
+const BUDGET_EXPECTED: &str =
+    "a decimal string greater than 0 and at most 1000000000 with at most 6 fractional digits";
+const PERIOD_EXPECTED: &str = "daily, monthly, or total";
+/// The largest budget, 1000000000 USD, in millionths of a dollar.
+const MAX_BUDGET_MICRODOLLARS: u64 = 1_000_000_000_000_000;
+const PICODOLLARS_PER_MICRODOLLAR: Picodollars = 1_000_000;
+
+/// A `limits` table of an organization, team, or key. Every field is optional.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLimitsConfig {
+    requests_per_minute: Option<i64>,
+    tokens_per_minute: Option<i64>,
+    max_concurrent_requests: Option<i64>,
+    budget_usd: Option<String>,
+    budget_period: Option<String>,
+    token_quota: Option<i64>,
+    token_quota_period: Option<String>,
+}
+
+impl FileLimitsConfig {
+    /// Validates the table of the level at `path`.
+    fn validate(self, path: &str) -> Result<Limits, ConfigError> {
+        let invalid = |field, expected| invalid_entry(format!("{path}.limits.{field}"), expected);
+        let period = |field, value: Option<String>, amount_set: bool, alone_expected| match value {
+            None => Ok(Period::Monthly),
+            Some(_) if !amount_set => Err(invalid(field, alone_expected)),
+            Some(value) => parse_period(&value).ok_or_else(|| invalid(field, PERIOD_EXPECTED)),
+        };
+
+        let requests_per_minute = bounded_integer(self.requests_per_minute, 1_000_000)
+            .map_err(|()| invalid("requests_per_minute", "an integer from 1 to 1000000"))?;
+        let tokens_per_minute = bounded_integer(self.tokens_per_minute, 1_000_000_000)
+            .map_err(|()| invalid("tokens_per_minute", "an integer from 1 to 1000000000"))?;
+        let max_concurrent_requests = bounded_integer(self.max_concurrent_requests, 100_000)
+            .map_err(|()| invalid("max_concurrent_requests", "an integer from 1 to 100000"))?;
+        let budget = self
+            .budget_usd
+            .map(|value| {
+                parse_budget_picodollars(&value)
+                    .ok_or_else(|| invalid("budget_usd", BUDGET_EXPECTED))
+            })
+            .transpose()?;
+        let budget_period = period(
+            "budget_period",
+            self.budget_period,
+            budget.is_some(),
+            "budget_period only alongside budget_usd",
+        )?;
+        let token_quota = bounded_integer(self.token_quota, 1_000_000_000_000)
+            .map_err(|()| invalid("token_quota", "an integer from 1 to 1000000000000"))?;
+        let token_quota_period = period(
+            "token_quota_period",
+            self.token_quota_period,
+            token_quota.is_some(),
+            "token_quota_period only alongside token_quota",
+        )?;
+        Ok(Limits {
+            requests_per_minute,
+            tokens_per_minute,
+            max_concurrent_requests,
+            budget: budget.map(|budget| (budget, budget_period)),
+            token_quota: token_quota.map(|quota| (quota, token_quota_period)),
+        })
+    }
+}
+
+/// Checks that an optional TOML integer is from 1 to `max`, which fits in `T`.
+fn bounded_integer<T: TryFrom<i64>>(value: Option<i64>, max: i64) -> Result<Option<T>, ()> {
+    value
+        .map(|value| {
+            if (1..=max).contains(&value) {
+                T::try_from(value).map_err(|_| ())
+            } else {
+                Err(())
+            }
+        })
+        .transpose()
+}
+
+fn validate_limits(path: &str, limits: Option<FileLimitsConfig>) -> Result<Limits, ConfigError> {
+    limits.map_or(Ok(Limits::default()), |limits| limits.validate(path))
+}
+
+fn parse_period(value: &str) -> Option<Period> {
+    match value {
+        "daily" => Some(Period::Daily),
+        "monthly" => Some(Period::Monthly),
+        "total" => Some(Period::Total),
+        _ => None,
+    }
+}
+
+/// Parses a USD budget, `D+(.D{1,6})?` greater than 0 and up to 1000000000,
+/// into picodollars.
+fn parse_budget_picodollars(value: &str) -> Option<Picodollars> {
+    parse_decimal_millionths(value, MAX_BUDGET_MICRODOLLARS)
+        .filter(|&microdollars| microdollars > 0)
+        .map(|microdollars| Picodollars::from(microdollars) * PICODOLLARS_PER_MICRODOLLAR)
+}
+
 /// Key identifiers and hashes, which must be unique across the configuration.
 #[derive(Default)]
 struct SeenKeys {
@@ -558,6 +713,7 @@ struct FileOrganizationConfig {
     id: String,
     routes: Option<Vec<String>>,
     models: Option<Vec<String>>,
+    limits: Option<FileLimitsConfig>,
     #[serde(default)]
     teams: Vec<FileTeamConfig>,
 }
@@ -568,6 +724,7 @@ struct FileTeamConfig {
     id: String,
     routes: Option<Vec<String>>,
     models: Option<Vec<String>>,
+    limits: Option<FileLimitsConfig>,
     #[serde(default)]
     keys: Vec<FileKeyConfig>,
 }
@@ -582,6 +739,7 @@ struct FileKeyConfig {
     disabled: bool,
     routes: Option<Vec<String>>,
     models: Option<Vec<String>>,
+    limits: Option<FileLimitsConfig>,
 }
 
 fn validate_organizations(
@@ -621,6 +779,7 @@ impl FileOrganizationConfig {
             ));
         }
         let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        let limits = validate_limits(path, self.limits)?;
         if self.teams.len() > MAX_TENANCY_ENTRIES {
             return Err(invalid_entry(format!("{path}.teams"), "at most 1000 teams"));
         }
@@ -636,6 +795,7 @@ impl FileOrganizationConfig {
         Ok(OrganizationConfig {
             id: self.id,
             allowlists,
+            limits,
             teams,
         })
     }
@@ -658,6 +818,7 @@ impl FileTeamConfig {
             ));
         }
         let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        let limits = validate_limits(path, self.limits)?;
         if self.keys.len() > MAX_TENANCY_ENTRIES {
             return Err(invalid_entry(format!("{path}.keys"), "at most 1000 keys"));
         }
@@ -670,6 +831,7 @@ impl FileTeamConfig {
         Ok(TeamConfig {
             id: self.id,
             allowlists,
+            limits,
             keys,
         })
     }
@@ -712,12 +874,14 @@ impl FileKeyConfig {
             })
             .transpose()?;
         let allowlists = Allowlists::validate(path, self.routes, self.models)?;
+        let limits = validate_limits(path, self.limits)?;
         Ok(KeyConfig {
             id: self.id,
             sha256: self.sha256,
             expires_at,
             disabled: self.disabled,
             allowlists,
+            limits,
         })
     }
 }
@@ -893,6 +1057,12 @@ impl FilePricingConfig {
 /// Parses USD per million tokens, `D+(.D{1,6})?` up to 1000000, into
 /// picodollars per token.
 fn parse_price_picodollars(value: &str) -> Option<u64> {
+    parse_decimal_millionths(value, MAX_PRICE_PICODOLLARS)
+}
+
+/// Parses a Milestone 7 decimal string, `D+(.D{1,6})?`, into millionths of
+/// its unit, accepting results up to `max`.
+fn parse_decimal_millionths(value: &str, max: u64) -> Option<u64> {
     let (integer, fraction) = match value.split_once('.') {
         Some((integer, fraction)) => (integer, Some(fraction)),
         None => (value, None),
@@ -906,20 +1076,21 @@ fn parse_price_picodollars(value: &str) -> Option<u64> {
     if fraction.len() > 6 {
         return None;
     }
-    let mut picodollars: u64 = 0;
+    let mut millionths: u64 = 0;
     let padding = std::iter::repeat_n(b'0', 6 - fraction.len());
     for digit in integer.bytes().chain(fraction.bytes()).chain(padding) {
-        picodollars = picodollars
+        millionths = millionths
             .checked_mul(10)?
             .checked_add(u64::from(digit - b'0'))?;
     }
-    (picodollars <= MAX_PRICE_PICODOLLARS).then_some(picodollars)
+    (millionths <= max).then_some(millionths)
 }
 
 #[derive(Debug)]
 pub(crate) struct OrganizationConfig {
     id: String,
     allowlists: Allowlists,
+    limits: Limits,
     teams: Vec<TeamConfig>,
 }
 
@@ -939,12 +1110,19 @@ impl OrganizationConfig {
     pub(crate) fn teams(&self) -> &[TeamConfig] {
         &self.teams
     }
+
+    /// The level's limits; empty when the table is absent.
+    #[allow(dead_code)] // Wired into the inference routes in a later commit.
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
 }
 
 #[derive(Debug)]
 pub(crate) struct TeamConfig {
     id: String,
     allowlists: Allowlists,
+    limits: Limits,
     keys: Vec<KeyConfig>,
 }
 
@@ -964,6 +1142,12 @@ impl TeamConfig {
     pub(crate) fn keys(&self) -> &[KeyConfig] {
         &self.keys
     }
+
+    /// The level's limits; empty when the table is absent.
+    #[allow(dead_code)] // Wired into the inference routes in a later commit.
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
 }
 
 pub(crate) struct KeyConfig {
@@ -972,6 +1156,7 @@ pub(crate) struct KeyConfig {
     expires_at: Option<SystemTime>,
     disabled: bool,
     allowlists: Allowlists,
+    limits: Limits,
 }
 
 impl KeyConfig {
@@ -999,6 +1184,12 @@ impl KeyConfig {
     pub(crate) fn models(&self) -> Option<&[String]> {
         self.allowlists.models.as_deref()
     }
+
+    /// The level's limits; empty when the table is absent.
+    #[allow(dead_code)] // Wired into the inference routes in a later commit.
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
 }
 
 impl fmt::Debug for KeyConfig {
@@ -1011,6 +1202,7 @@ impl fmt::Debug for KeyConfig {
             .field("expires_at", &self.expires_at)
             .field("disabled", &self.disabled)
             .field("allowlists", &self.allowlists)
+            .field("limits", &self.limits)
             .finish()
     }
 }
@@ -1517,6 +1709,7 @@ impl Config {
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
         config.metering.apply_env_overrides(&lookup)?;
+        config.limits.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
@@ -1524,6 +1717,7 @@ impl Config {
         config.translation.validate()?;
         config.routing.validate()?;
         config.metering.validate()?;
+        config.limits.validate()?;
         Ok(config)
     }
 
@@ -1564,6 +1758,7 @@ impl Config {
             translation: file.translation,
             routing: file.routing,
             metering: file.metering,
+            limits: file.limits,
             models,
             organizations,
             pricing,
@@ -1776,6 +1971,10 @@ mod tests {
         );
         assert_eq!(routing_values(&example), routing_values(&defaults));
         assert_eq!(metering_values(&example), metering_values(&defaults));
+        assert_eq!(
+            example.limits.default_output_tokens(),
+            defaults.limits.default_output_tokens()
+        );
         assert!(example.models().is_empty());
         assert!(example.pricing().is_empty());
     }
@@ -1833,6 +2032,7 @@ mod tests {
             "NARADA_METERING_USAGE_LOG_MAX_BYTES",
             "NARADA_METERING_USAGE_LOG_MAX_FILES",
             "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+            "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
         ];
         let example_names = ["NARADA_METERING_USAGE_LOG_PATH"];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
@@ -1886,6 +2086,10 @@ mod tests {
             assert!(example.gateway.api_keys.is_empty());
             assert_eq!(routing_values(&example), routing_values(&defaults));
             assert_eq!(metering_values(&example), metering_values(&defaults));
+            assert_eq!(
+                example.limits.default_output_tokens(),
+                defaults.limits.default_output_tokens()
+            );
             assert!(example.models().is_empty());
         }
     }
@@ -3198,6 +3402,32 @@ mod tests {
         assert_eq!(unix_seconds(old.expires_at()), (1_803_859_200, 0));
         assert!(!old.disabled());
         assert_eq!(old.routes(), Some([RouteName::ChatCompletions].as_slice()));
+        assert_eq!(
+            organization.limits(),
+            Limits {
+                requests_per_minute: Some(600),
+                tokens_per_minute: Some(200_000),
+                max_concurrent_requests: Some(20),
+                budget: Some((500_000_000_000_000, Period::Monthly)),
+                token_quota: Some((50_000_000, Period::Monthly)),
+            }
+        );
+        assert_eq!(
+            team.limits(),
+            Limits {
+                budget: Some((100_000_000_000_000, Period::Daily)),
+                ..Limits::default()
+            }
+        );
+        assert_eq!(
+            new.limits(),
+            Limits {
+                requests_per_minute: Some(60),
+                max_concurrent_requests: Some(4),
+                ..Limits::default()
+            }
+        );
+        assert!(old.limits().is_empty());
         assert_eq!(config.openai_enablement(), ProviderEnablement::Enabled);
         // The alias block stays commented.
         assert!(config.models().is_empty());
@@ -4181,5 +4411,408 @@ mod tests {
         let deserialize_error =
             toml::from_str::<FileConfig>(&format!("{entry}extra = 'toml-sentinel'")).unwrap_err();
         assert!(deserialize_error.message().contains("unknown field"));
+    }
+
+    #[test]
+    fn limits_default_output_tokens_loads_overrides_and_validates() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(defaults.limits.default_output_tokens(), 4096);
+        assert_eq!(Config::default().limits.default_output_tokens(), 4096);
+
+        let input = "[limits]\ndefault_output_tokens = 2048";
+        let from_file = load_file("limits-settings", input, no_env).unwrap();
+        assert_eq!(from_file.limits.default_output_tokens(), 2048);
+
+        for bound in ["1", "1000000"] {
+            let from_file = load_file(
+                "limits-bounds",
+                &format!("[limits]\ndefault_output_tokens = {bound}"),
+                no_env,
+            )
+            .unwrap();
+            let overridden = load_file(
+                "limits-override",
+                input,
+                env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", bound)]),
+            )
+            .unwrap();
+            for config in [from_file, overridden] {
+                assert_eq!(
+                    config.limits.default_output_tokens(),
+                    bound.parse::<u32>().unwrap()
+                );
+            }
+        }
+
+        for out_of_range in ["0", "1000001"] {
+            let input = format!("[limits]\ndefault_output_tokens = {out_of_range}");
+            let errors = [
+                load_file("limits-invalid-bounds", &input, no_env).unwrap_err(),
+                Config::load_with_env(
+                    None,
+                    env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", out_of_range)]),
+                )
+                .unwrap_err(),
+            ];
+            for error in errors {
+                assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                assert_eq!(
+                    error.to_string(),
+                    "invalid configuration: limits.default_output_tokens must be between 1 and 1000000"
+                );
+                if out_of_range != "0" {
+                    assert_omits_value(&error, out_of_range);
+                }
+            }
+        }
+
+        for malformed in ["", "-1", "1.5", " 4096", "limits-placeholder", "4294967296"] {
+            let error = Config::load_with_env(
+                None,
+                env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", malformed)]),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid value for NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS; expected an integer from 1 to 1000000"
+            );
+            if !malformed.is_empty() {
+                assert_omits_value(&error, malformed);
+            }
+        }
+
+        for input in [
+            "[limits]\nextra = 'toml-sentinel'",
+            "[limits]\ndefault_output_tokens = 'toml-sentinel'",
+            "[limits]\ndefault_output_tokens = -12345678",
+            "limits = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    /// Each tenancy level's path, its limits table header, and the TOML
+    /// before the header.
+    fn limits_levels() -> [(&'static str, String, String); 3] {
+        let tables = [
+            "[organizations.limits]",
+            "[organizations.teams.limits]",
+            "[organizations.teams.keys.limits]",
+        ];
+        let [organization, team, key] = tenancy_levels();
+        [organization, team, key]
+            .into_iter()
+            .zip(tables)
+            .map(|((path, prefix, _), table)| (path, prefix, format!("{table}\n")))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The limits of the deepest level in `config` that `path` names.
+    fn level_limits(config: &Config, path: &str) -> Limits {
+        let organization = &config.organizations()[0];
+        match path {
+            "organizations[0]" => organization.limits(),
+            "organizations[0].teams[0]" => organization.teams()[0].limits(),
+            _ => organization.teams()[0].keys()[0].limits(),
+        }
+    }
+
+    #[test]
+    fn limits_tables_are_optional_at_every_level() {
+        for (path, prefix, _) in limits_levels() {
+            let config = Config::parse_file(Path::new("test.toml"), &prefix).unwrap();
+            assert!(level_limits(&config, path).is_empty(), "{path}");
+        }
+        for (path, prefix, table) in limits_levels() {
+            let config =
+                Config::parse_file(Path::new("test.toml"), &format!("{prefix}{table}")).unwrap();
+            assert_eq!(level_limits(&config, path), Limits::default(), "{path}");
+        }
+    }
+
+    #[test]
+    fn limits_accept_inclusive_bounds_and_default_periods_at_every_level() {
+        for (path, prefix, table) in limits_levels() {
+            let input = format!(
+                "{prefix}{table}requests_per_minute = 1\ntokens_per_minute = 1\n\
+                 max_concurrent_requests = 1\nbudget_usd = '0.000001'\ntoken_quota = 1\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            assert_eq!(
+                level_limits(&config, path),
+                Limits {
+                    requests_per_minute: Some(1),
+                    tokens_per_minute: Some(1),
+                    max_concurrent_requests: Some(1),
+                    budget: Some((1_000_000, Period::Monthly)),
+                    token_quota: Some((1, Period::Monthly)),
+                },
+                "{path}"
+            );
+
+            let input = format!(
+                "{prefix}{table}requests_per_minute = 1000000\ntokens_per_minute = 1000000000\n\
+                 max_concurrent_requests = 100000\nbudget_usd = '1000000000'\n\
+                 budget_period = 'total'\ntoken_quota = 1000000000000\n\
+                 token_quota_period = 'daily'\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            assert_eq!(
+                level_limits(&config, path),
+                Limits {
+                    requests_per_minute: Some(1_000_000),
+                    tokens_per_minute: Some(1_000_000_000),
+                    max_concurrent_requests: Some(100_000),
+                    budget: Some((1_000_000_000_000_000_000_000, Period::Total)),
+                    token_quota: Some((1_000_000_000_000, Period::Daily)),
+                },
+                "{path}"
+            );
+        }
+
+        for (value, period) in [
+            ("daily", Period::Daily),
+            ("monthly", Period::Monthly),
+            ("total", Period::Total),
+        ] {
+            let input = format!(
+                "[[organizations]]\nid = 'org'\n[organizations.limits]\nbudget_usd = '1'\n\
+                 budget_period = '{value}'\ntoken_quota = 5\ntoken_quota_period = '{value}'\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            let limits = config.organizations()[0].limits();
+            assert_eq!(limits.budget, Some((1_000_000_000_000, period)));
+            assert_eq!(limits.token_quota, Some((5, period)));
+        }
+    }
+
+    #[test]
+    fn limits_reject_out_of_range_integers_with_the_path_and_without_values() {
+        for (path, prefix, table) in limits_levels() {
+            for (field, expected, above) in [
+                (
+                    "requests_per_minute",
+                    "an integer from 1 to 1000000",
+                    "1000001",
+                ),
+                (
+                    "tokens_per_minute",
+                    "an integer from 1 to 1000000000",
+                    "1000000001",
+                ),
+                (
+                    "max_concurrent_requests",
+                    "an integer from 1 to 100000",
+                    "100001",
+                ),
+                (
+                    "token_quota",
+                    "an integer from 1 to 1000000000000",
+                    "1000000000001",
+                ),
+            ] {
+                for value in ["0", "-7777", above, "9223372036854775807"] {
+                    let input = format!("{prefix}{table}{field} = {value}\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{field}"),
+                        expected,
+                        if value == "0" { "=" } else { value },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn budgets_parse_into_picodollars() {
+        for (value, expected) in [
+            ("0.000001", 1_000_000),
+            ("0.01", 10_000_000_000),
+            ("1", 1_000_000_000_000),
+            ("500.00", 500_000_000_000_000),
+            ("123.456789", 123_456_789_000_000),
+            ("999999999.999999", 999_999_999_999_999_000_000),
+            ("1000000000", 1_000_000_000_000_000_000_000),
+            ("1000000000.000000", 1_000_000_000_000_000_000_000),
+            ("0001000000000", 1_000_000_000_000_000_000_000),
+        ] {
+            assert_eq!(parse_budget_picodollars(value), Some(expected), "{value}");
+        }
+        for value in [
+            "0",
+            "0.0",
+            "0.000000",
+            "000",
+            "1000000000.000001",
+            "1000000001",
+            "18446744073709551616",
+            "0.0000001",
+            "",
+            ".5",
+            "1.",
+            "-1",
+            "+1",
+            "1e3",
+            " 1",
+            "1_000",
+            "NaN",
+        ] {
+            assert_eq!(parse_budget_picodollars(value), None, "{value:?}");
+        }
+        // Prices keep their own bounds.
+        assert_eq!(parse_price_picodollars("0"), Some(0));
+        assert_eq!(parse_price_picodollars("1000001"), None);
+    }
+
+    #[test]
+    fn limits_reject_invalid_budgets_and_periods_with_the_path_and_without_values() {
+        for (path, prefix, table) in limits_levels() {
+            for value in [
+                "0",
+                "0.000000",
+                "7777.",
+                ".7777",
+                "-7777",
+                "+7777",
+                "7777e1",
+                " 7777",
+                "7777.1234567",
+                "1000000000.000001",
+                "7777777777",
+                "budget-sentinel",
+            ] {
+                let input = format!("{prefix}{table}budget_usd = '{value}'\n");
+                let sentinel = match value {
+                    "0" | "0.000000" => "'",
+                    "budget-sentinel" => value,
+                    "1000000000.000001" => "000001",
+                    _ => "7777",
+                };
+                assert_invalid_entry(
+                    &input,
+                    &format!("{path}.limits.budget_usd"),
+                    BUDGET_EXPECTED,
+                    sentinel,
+                );
+            }
+
+            for (period, amount) in [
+                ("budget_period", "budget_usd = '1'\n"),
+                ("token_quota_period", "token_quota = 1\n"),
+            ] {
+                for value in ["weekly", "Daily", "", "period-sentinel"] {
+                    let input = format!("{prefix}{table}{amount}{period} = '{value}'\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{period}"),
+                        PERIOD_EXPECTED,
+                        if value.is_empty() { "''" } else { value },
+                    );
+                }
+            }
+
+            // A period requires its amount, even when the period is valid.
+            for (period, expected, other) in [
+                (
+                    "budget_period",
+                    "budget_period only alongside budget_usd",
+                    "token_quota = 1\n",
+                ),
+                (
+                    "token_quota_period",
+                    "token_quota_period only alongside token_quota",
+                    "budget_usd = '1'\n",
+                ),
+            ] {
+                for value in ["total", "period-sentinel"] {
+                    let input = format!("{prefix}{table}{other}{period} = '{value}'\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{period}"),
+                        expected,
+                        value,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_reject_unknown_fields_and_wrong_types_without_values() {
+        for (_, prefix, table) in limits_levels() {
+            let unknown = format!("{prefix}{table}extra = 'toml-sentinel'\n");
+            let deserialize_error = toml::from_str::<FileConfig>(&unknown).unwrap_err();
+            assert!(deserialize_error.message().contains("unknown field"));
+            let mut inputs = vec![
+                unknown,
+                format!("{prefix}{table}requests_per_hour = 12345678\n"),
+                format!("{prefix}{table}budget_usd = 12345678\n"),
+                format!("{prefix}{table}budget_usd = 1234.5678\n"),
+                format!("{prefix}{table}budget_period = 12345678\n"),
+                format!("{prefix}{table}token_quota_period = ['toml-sentinel']\n"),
+                format!("{prefix}limits = 'toml-sentinel'\n"),
+                format!("{prefix}[[{}]]\n", &table[1..table.len() - 2]),
+            ];
+            for field in [
+                "requests_per_minute",
+                "tokens_per_minute",
+                "max_concurrent_requests",
+                "token_quota",
+            ] {
+                inputs.push(format!("{prefix}{table}{field} = 'toml-sentinel'\n"));
+                inputs.push(format!("{prefix}{table}{field} = 1234.5678\n"));
+                inputs.push(format!("{prefix}{table}{field} = 99999999999999999999\n"));
+            }
+            for input in inputs {
+                let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+                assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+                assert_omits_value(&error, "toml-sentinel");
+                assert_omits_value(&error, "12345678");
+                assert_omits_value(&error, "1234.5678");
+                assert_omits_value(&error, "99999999999999999999");
+            }
+        }
+    }
+
+    #[test]
+    fn limits_errors_name_the_indexed_level() {
+        let input = "[[organizations]]\nid = 'a'\n[[organizations]]\nid = 'b'\n\
+                     [[organizations.teams]]\nid = 't0'\n[[organizations.teams]]\nid = 't1'\n\
+                     [organizations.teams.limits]\nbudget_usd = '0'\n";
+        assert_invalid_entry(
+            input,
+            "organizations[1].teams[1].limits.budget_usd",
+            BUDGET_EXPECTED,
+            "'0'",
+        );
+        let input = format!(
+            "{}{}[organizations.teams.keys.limits]\nmax_concurrent_requests = 100001\n",
+            tenancy(&key_toml("k0", 1)),
+            key_toml("k1", 2)
+        );
+        assert_invalid_entry(
+            &input,
+            "organizations[0].teams[0].keys[1].limits.max_concurrent_requests",
+            "an integer from 1 to 100000",
+            "100001",
+        );
+    }
+
+    #[test]
+    fn config_debug_includes_key_limits_without_hashes() {
+        let input = format!(
+            "{}[organizations.teams.keys.limits]\nrequests_per_minute = 42\n",
+            tenancy(&key_toml("key-id", 0xfeed))
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("requests_per_minute: Some(42)"));
+        assert!(!debug.contains("feed"));
     }
 }
