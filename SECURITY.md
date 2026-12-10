@@ -42,7 +42,7 @@ or `Authorization: Bearer` (with exactly one credential header present). Static
 keys are unrestricted. Virtual keys belong to teams in organizations and carry
 route and model permissions. Virtual keys, teams, and organizations may carry
 rate, concurrency, budget, and token-quota limits (see below); static keys are
-never limited. There is no persistent key or limit storage. Static gateway keys and the
+never limited. Persistent storage is optional (see below). Static gateway keys and the
 configured provider keys (`NARADA_OPENAI_API_KEY` and
 `NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
 omitted from logs, errors, and debug output.
@@ -55,9 +55,9 @@ must use keys from `narada keys generate` or another source with equivalent
 entropy, never human-chosen passwords, because a weak key can be recovered from
 its hash by guessing. Unknown, expired, and disabled virtual keys receive the
 same `401` response, so a client cannot learn whether a key once existed.
-Rotation and revocation need a restart, because Narada has no hot reload: add
-the new key, restart, move clients, then expire, disable, or remove the old key
-and restart. Key material, key hashes, and model values on denied requests are
+Without storage, rotation and revocation need a restart: add the new key,
+restart, move clients, then expire, disable, or remove the old key and restart.
+With storage, the management API changes keys without a restart. Key material, key hashes, and model values on denied requests are
 never logged. Key identifiers (`key_id`), organization and team identifiers,
 and the reason for a permission denial are logged, so do not place secrets in
 them.
@@ -105,13 +105,47 @@ rate-limited `"Usage events dropped"` warning, and a write error also drops the
 event. Usage is only as accurate as providers report it, and truncated or
 unparsable responses are recorded with unknown usage and cost.
 
+## Storage and the management API
+
+With `storage.sqlite_path`, Narada keeps its catalog in a SQLite file. The file
+holds organization, team, and key identifiers, key SHA-256 hashes, limits,
+aliases, pricing, usage metadata (identifiers, models, token counts, and
+costs), and audit rows. It holds no key material, provider credentials,
+prompts, or completions. Narada creates it with mode `0600` on Unix but does
+not change the mode of an existing file, so check it, its SQLite sidecar files
+(`-wal` and `-shm`), and its directory. Treat backups from `narada db backup`
+the same way: they have mode `0600`, so restrict the directory that holds them
+and store them as carefully as other operational data. Do not edit the database
+while Narada runs; Narada does not support it, and changes made behind its back
+are neither validated nor audited.
+
+The admin listener binds to `127.0.0.1:9090` by default and runs only when
+admin keys are configured. Do not expose it publicly. It serves plain HTTP, so
+if it must be reachable remotely, put a TLS-terminating reverse proxy in front
+of it and restrict who can connect. Admin keys are stored only as SHA-256
+hashes and are separate from gateway keys: gateway keys are never accepted on
+the admin listener, and admin keys never authenticate inference. Use keys from
+`narada keys generate`, and rotate an admin key by editing the configuration
+and restarting. An admin key can change every tenant's keys, limits, and
+aliases, so protect it like a root credential.
+
+Every management change and import appends an audit row with the actor, action,
+target, and the names of changed fields. The audit log never records values,
+key material, or hashes, and Narada never deletes audit rows. Generated keys
+are returned once, with `cache-control: no-store`; make sure clients and
+proxies do not log response bodies. Admin errors never echo input values or
+reveal database details. Identifiers appear in audit rows and logs, so do not
+place secrets in them.
+
 ## Limits and budgets
 
 Rate limits, concurrency limits, budgets, and token quotas are guard rails, not
 billing. Their state (token buckets, in-flight counts, spend, and outstanding
-reservations) is held in memory per process. It resets on restart and is not
-shared across replicas, so a restart restores full allowances and each replica
-enforces its own copy of every limit. Divide limits across replicas, and use
+reservations) is held in memory per process and is not shared across replicas,
+so each replica enforces its own copy of every limit. A restart restores full
+buckets and concurrency allowances. Without storage it also resets spend; with
+storage, budget and quota spend are rebuilt from stored usage, which undercounts
+events dropped from a full queue or lost in a crash. Divide limits across replicas, and use
 provider-side limits and invoices as the authoritative controls.
 
 Admission relies on conservative estimates made before the provider replies:

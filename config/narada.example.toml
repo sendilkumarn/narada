@@ -42,7 +42,27 @@ usage_log_max_files = 5
 usage_queue_capacity = 10000
 # usage_log_path = "/var/lib/narada/usage.jsonl"
 
-# Prices are configured in TOML only, as decimal strings in USD per million
+# Optional SQLite storage. When set, the database is the source of truth for
+# organizations, models, and pricing: remove those sections from this file and
+# seed the database once with `narada db import`. Unset keeps TOML-only behavior.
+# [storage]
+# sqlite_path = "/var/lib/narada/narada.db"
+# usage_retention_days = 90      # 1-36500; unset keeps all usage.
+# usage_queue_capacity = 10000
+
+# The admin listener serves the management API and runs only when at least one
+# admin key is set; admin keys require [storage] at serve time. Store each key's
+# SHA-256 from `narada keys generate`, never the key. Keep it on localhost, or
+# put TLS in front of it. The hash below is a placeholder.
+# [admin]
+# host = "127.0.0.1"
+# port = 9090
+#
+# [[admin.keys]]
+# id = "ops"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+
+# Prices are configured in TOML only (or in the database with storage), as decimal strings in USD per million
 # tokens. The entry with the longest matching model pattern applies, then the
 # latest effective_from at or before the attempt. Cache prices default to
 # input_per_million.
@@ -75,11 +95,12 @@ usage_queue_capacity = 10000
 # Organizations, teams, and keys may each set `routes` and `models`
 # allowlists; a request must satisfy every level that sets one.
 # Each level may also set a `limits` table; every field is optional, and a
-# request must fit every level's limits. Limits are kept in memory per process
-# and reset on restart. Budget and quota periods are UTC calendar days or
+# request must fit every level's limits. Rate buckets and concurrency are kept
+# in memory and reset on restart; with storage, budget and quota spend persist. Budget and quota periods are UTC calendar days or
 # months, or `total`, which never resets.
-# Rotate by adding a new key, restarting, moving clients, and then expiring,
-# disabling, or removing the old key. The hashes below are placeholders.
+# Rotate by adding a new key, restarting (or, with storage, using the
+# management API), moving clients, and then expiring, disabling, or removing
+# the old key. The hashes below are placeholders.
 # [[organizations]]
 # id = "acme"
 # routes = ["chat_completions", "messages"]

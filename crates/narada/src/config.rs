@@ -1597,8 +1597,16 @@ mod tests {
             "NARADA_METERING_USAGE_LOG_MAX_FILES",
             "NARADA_METERING_USAGE_QUEUE_CAPACITY",
             "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+            "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+            "NARADA_ADMIN_HOST",
+            "NARADA_ADMIN_PORT",
         ];
-        let example_names = ["NARADA_METERING_USAGE_LOG_PATH"];
+        let example_names = [
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "NARADA_STORAGE_SQLITE_PATH",
+            "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+            "NARADA_ADMIN_KEYS",
+        ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
         let mut expected = [
             secret_names.as_slice(),
@@ -1620,6 +1628,10 @@ mod tests {
             with_examples.metering.usage_log_path(),
             Some(Path::new("/var/lib/narada/usage.jsonl"))
         );
+        assert!(with_examples.storage().is_enabled());
+        assert_eq!(with_examples.storage().usage_retention_days(), Some(90));
+        assert_eq!(with_examples.admin().keys().len(), 1);
+        assert!(with_examples.check_serve().is_ok());
         let default_overrides: Vec<_> = commented
             .into_iter()
             .filter(|(name, _)| default_names.contains(name))

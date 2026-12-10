@@ -47,16 +47,17 @@ of version 0.1.0.
 - Cost calculation and usage events
 - Request and attempt identifiers
 
-## Milestone 8 — Policies and budgets (implemented, in review)
+## Milestone 8 — Policies and budgets (implemented)
 
 - Rate limiting and concurrency limits
 - Budget reservations and reconciliation
 - Usage quotas
 
-## Milestone 9 — Control plane
+## Milestone 9 — Control plane (implemented, in review)
 
 - SQLite standalone storage and a management API
-- Persistent provider configuration and API key management
+- Persistent organizations, teams, virtual keys, model aliases, and pricing with key management
+- Persisted usage and budgets that survive restarts
 - Audit logs
 
 ## Milestone 10 — Operations and production hardening
