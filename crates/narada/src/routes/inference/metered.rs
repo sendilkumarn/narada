@@ -7,11 +7,11 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    BoxError,
+    body::{Body, Bytes, HttpBody},
     http::{Response as HttpResponse, header},
     response::Response,
 };
-use hyper::body::Incoming;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -108,12 +108,16 @@ impl Attempt {
 
     /// Wraps the upstream body so that its usage is reported once, when the
     /// body finishes, fails, or is dropped.
-    pub(super) fn observe(
+    pub(super) fn observe<B>(
         self,
         attempt_id: Uuid,
         started: SystemTime,
-        upstream: HttpResponse<Incoming>,
-    ) -> Observed {
+        upstream: HttpResponse<B>,
+    ) -> Observed
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
         let streaming = upstream
             .headers()
             .get(header::CONTENT_TYPE)

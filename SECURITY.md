@@ -307,6 +307,49 @@ remotely, put TLS in front of the admin listener, because the key is sent as a
 bearer token on every call. Do not open the dashboard on a shared or
 unmanaged browser.
 
+### WebAssembly plugins
+
+Plugins exist only in binaries built with the `wasm` feature, including the
+Docker image. A configured plugin is code that the operator chose to run on
+every request. Narada sandboxes what a plugin can do, but it trusts the plugin
+with the data the plugin sees.
+
+- **What a plugin sees:** request and response bodies, including prompts,
+  completions, and tool arguments. It also sees the route, the model and
+  alias, and the caller's organization, team, and key identifiers. It never
+  sees headers, gateway keys, provider credentials, or URLs.
+- **What a plugin controls:** a plugin can deny a request or a response with a
+  4xx status and a message of up to 512 bytes that the client receives. It can
+  also replace a request or response body. A replaced request goes through
+  key model permissions, alias resolution, limits, and translation validation
+  like a client's request, so a plugin cannot widen a key's access. A plugin
+  can steer a request to any model that the key may use. A replaced response
+  is what metering reads, so a plugin can change the recorded usage of
+  responses it replaces. When a plugin denies a response, Narada still meters
+  the upstream usage.
+- **Isolation:** plugins are core WebAssembly modules with no imports, so they
+  have no WASI, network, filesystem, clock, randomness, or host functions.
+  Narada rejects a module with any import at startup. Each call gets a fresh
+  instance, so no state survives between calls or tenants. Fuel, a
+  linear-memory cap, and an epoch deadline bound each call. A semaphore sized
+  to the CPU count bounds concurrent calls, which run on the blocking thread
+  pool and not on the async runtime. The isolation relies on wasmtime and
+  Cranelift. Narada enables only the runtime and compiler, without WASI, the
+  component model, garbage collection, or a compilation cache. Keep the
+  dependency current with its security releases.
+- **Availability:** a plugin adds latency to every request it applies to,
+  up to `timeout_millis` and the wait for an execution slot. A slow plugin can
+  queue requests behind the CPU-sized semaphore. With `failure = "deny"`, a
+  broken plugin fails requests closed with `502 plugin_failed`. With
+  `"allow"`, it fails open, and the policy it enforces is skipped.
+- **Supply chain:** review plugin source as you would any code that handles
+  prompts. Build plugins reproducibly, and pin each module with `sha256` so
+  that a modified file stops startup. Protect the module files and the
+  configuration from writes by other users.
+- **Logs:** Narada logs plugin failures with the plugin name and failure kind,
+  and denials with the plugin name and status. Narada never logs bodies, plugin
+  input or output, or deny codes and messages.
+
 ### Out of scope
 
 Narada does not protect against, or provide:

@@ -3,7 +3,8 @@ FROM rust:1.100.1-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo build --release --locked --package narada --bin narada
+# The image includes WebAssembly plugin support (docs/plugins.md).
+RUN cargo build --release --locked --package narada --bin narada --features wasm
 
 FROM debian:bookworm-slim
 

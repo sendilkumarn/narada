@@ -1,6 +1,11 @@
 mod custom;
 
 pub(crate) use custom::CustomProviderConfig;
+mod plugins;
+
+#[cfg(any(test, feature = "wasm"))]
+pub(crate) use plugins::FailurePolicy;
+pub(crate) use plugins::PluginConfig;
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -70,6 +75,8 @@ pub(crate) struct Config {
     catalog: Catalog,
     /// `[[webhooks]]`, each with its secret from the environment.
     pub(crate) webhooks: Vec<WebhookConfig>,
+    /// WebAssembly plugins, in the order they run.
+    pub(crate) plugins: Vec<PluginConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -89,6 +96,7 @@ struct FileConfig {
     organizations: Vec<OrganizationSpec>,
     pricing: Vec<PricingSpec>,
     webhooks: Vec<FileWebhook>,
+    plugins: Vec<plugins::PluginSpec>,
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
@@ -1634,6 +1642,7 @@ impl Config {
         // Deployments and prices may name the custom providers.
         custom::validate(&mut file.providers.custom)?;
         let webhooks = webhooks::config::from_file(file.webhooks)?;
+        let plugins = plugins::validate(file.plugins)?;
         let catalog = Catalog::from_spec_with(
             CatalogSpec {
                 organizations: file.organizations,
@@ -1656,6 +1665,7 @@ impl Config {
             telemetry: file.telemetry,
             catalog,
             webhooks,
+            plugins,
             ..Self::default()
         })
     }

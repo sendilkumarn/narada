@@ -11,6 +11,7 @@ mod error;
 mod limits;
 mod metering;
 mod observability;
+mod plugins;
 mod providers;
 mod routes;
 mod routing;
