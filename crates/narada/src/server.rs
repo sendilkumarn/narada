@@ -7,38 +7,29 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::{Router, serve::Listener};
 use tokio::{net::TcpListener, sync::oneshot, time::Instant};
 
 use crate::{
-    access::{
-        keys::{self, KeyStore, VirtualKey},
-        policy::{ModelPattern, Policy, Rules},
-    },
+    access::keys::KeyStore,
     auth::GatewayKeys,
-    config::{Config, DeploymentProvider, ProviderEnablement, RouteName, Secret},
-    limits::{Scope, admission::Limiter},
+    catalog::build,
+    config::{Config, ProviderEnablement, Secret},
+    limits::admission::Limiter,
     metering::{
-        pricing::{Price, PriceEntry, PriceTable},
+        pricing::PriceTable,
         sink::{FileSettings, UsageSink, UsageWriter},
     },
-    providers::{
-        Adapter,
-        anthropic::Anthropic,
-        capabilities::{Operation, Provider},
-        openai::OpenAi,
-    },
+    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, Meter, Readiness},
-    routing::{
-        breaker::BreakerSettings,
-        plan::{AliasTable, DeploymentSpec},
-    },
+    routing::{breaker::BreakerSettings, plan::AliasTable},
     shutdown,
     transport::{Transport, TransportSettings},
 };
 
 pub(crate) async fn run(config: &Config) -> Result<()> {
+    config.check_serve()?;
     let (meter, usage_writer) = configure_metering(config)?;
     let inference = configure_inference(config, meter)?;
     let config = &config.server;
@@ -74,26 +65,7 @@ pub(crate) async fn run(config: &Config) -> Result<()> {
 /// Builds the price table and the usage sink. Opens the usage file, if
 /// configured, and starts its writer.
 fn configure_metering(config: &Config) -> Result<(Arc<Meter>, Option<UsageWriter>)> {
-    let prices = PriceTable::new(
-        config
-            .pricing()
-            .iter()
-            .map(|entry| PriceEntry {
-                provider: match entry.provider() {
-                    DeploymentProvider::OpenAi => Provider::OpenAi,
-                    DeploymentProvider::Anthropic => Provider::Anthropic,
-                },
-                pattern: entry.model().to_owned(),
-                effective_from: entry.effective_from(),
-                price: Price {
-                    input: entry.input(),
-                    output: entry.output(),
-                    cache_read: entry.cache_read(),
-                    cache_write: entry.cache_write(),
-                },
-            })
-            .collect(),
-    );
+    let prices = PriceTable::new(build::price_entries(config.catalog()));
     let metering = &config.metering;
     let (sink, writer) = match metering.usage_log_path() {
         Some(path) => {
@@ -110,7 +82,7 @@ fn configure_metering(config: &Config) -> Result<(Arc<Meter>, Option<UsageWriter
         None => (UsageSink::log_only(), None),
     };
     tracing::info!(
-        pricing_entries = config.pricing().len(),
+        pricing_entries = config.catalog().pricing().len(),
         usage_file = writer.is_some(),
         "Metering configured"
     );
@@ -189,26 +161,7 @@ fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Infe
 
 /// Builds the per-process limit state of every organization, team, and key.
 fn configure_limits(config: &Config) -> Arc<Limiter> {
-    let mut scopes = Vec::new();
-    for organization in config.organizations() {
-        let organization_id: Arc<str> = Arc::from(organization.id());
-        scopes.push((
-            Scope::Organization(Arc::clone(&organization_id)),
-            organization.limits(),
-        ));
-        for team in organization.teams() {
-            scopes.push((
-                Scope::Team {
-                    organization: Arc::clone(&organization_id),
-                    team: Arc::from(team.id()),
-                },
-                team.limits(),
-            ));
-            for key in team.keys() {
-                scopes.push((Scope::Key(Arc::from(key.id())), key.limits()));
-            }
-        }
-    }
+    let scopes = build::limit_scopes(config.catalog());
     let levels = scopes
         .iter()
         .filter(|(_, limits)| !limits.is_empty())
@@ -222,51 +175,12 @@ fn configure_limits(config: &Config) -> Arc<Limiter> {
 /// Builds the virtual key store. Each key's policy holds its organization,
 /// team, and key allowlists, in that order.
 fn configure_virtual_keys(config: &Config) -> Result<KeyStore> {
-    let organizations = config.organizations();
-    let mut teams = 0;
-    let mut keys = Vec::new();
-    for organization in organizations {
-        let organization_rules =
-            rules(organization.routes(), organization.models()).with_context(|| {
-                format!("invalid allowlist of organization {:?}", organization.id())
-            })?;
-        teams += organization.teams().len();
-        for team in organization.teams() {
-            let team_rules = rules(team.routes(), team.models()).with_context(|| {
-                format!(
-                    "invalid allowlist of team {:?} in organization {:?}",
-                    team.id(),
-                    organization.id()
-                )
-            })?;
-            for key in team.keys() {
-                let key_rules = rules(key.routes(), key.models())
-                    .with_context(|| format!("invalid allowlist of virtual key {:?}", key.id()))?;
-                // Never include the hash in an error; it is derived from key material.
-                let digest = keys::parse_hex(key.sha256())
-                    .with_context(|| format!("invalid sha256 of virtual key {:?}", key.id()))?;
-                keys.push(VirtualKey {
-                    id: key.id().to_owned(),
-                    organization: organization.id().to_owned(),
-                    team: team.id().to_owned(),
-                    digest,
-                    expires_at: key.expires_at(),
-                    disabled: key.disabled(),
-                    policy: Policy::new(vec![
-                        organization_rules.clone(),
-                        team_rules.clone(),
-                        key_rules,
-                    ]),
-                });
-            }
-        }
-    }
-
-    let store = KeyStore::new(keys);
+    let catalog = config.catalog();
+    let store = build::key_store(catalog)?;
     if !store.is_empty() {
         tracing::info!(
-            organizations = organizations.len(),
-            teams,
+            organizations = catalog.organizations().len(),
+            teams = catalog.team_count(),
             keys = store.len(),
             inactive_keys = store.inactive_at(SystemTime::now()),
             "Virtual keys configured"
@@ -275,54 +189,10 @@ fn configure_virtual_keys(config: &Config) -> Result<KeyStore> {
     Ok(store)
 }
 
-/// Converts one level's validated allowlists. Errors never hold a value.
-fn rules(routes: Option<&[RouteName]>, models: Option<&[String]>) -> Result<Rules> {
-    let routes = routes.map(|routes| {
-        routes
-            .iter()
-            .map(|route| match route {
-                RouteName::ChatCompletions => Operation::ChatCompletions,
-                RouteName::Messages => Operation::Messages,
-            })
-            .collect()
-    });
-    let models = models
-        .map(|models| {
-            models
-                .iter()
-                .map(|model| ModelPattern::parse(model))
-                .collect::<Option<Vec<_>>>()
-                .context("invalid model pattern")
-        })
-        .transpose()?;
-    Ok(Rules { routes, models })
-}
-
 fn configure_aliases(config: &Config) -> Result<AliasTable> {
-    let mut aliases = Vec::new();
-    for model in config.models() {
-        let mut deployments = Vec::new();
-        for deployment in model.deployments() {
-            let (provider, enablement) = match deployment.provider() {
-                DeploymentProvider::OpenAi => (Provider::OpenAi, config.openai_enablement()),
-                DeploymentProvider::Anthropic => {
-                    (Provider::Anthropic, config.anthropic_enablement())
-                }
-            };
-            if let ProviderEnablement::Disabled { missing_settings } = enablement {
-                bail!("model alias {:?} requires {missing_settings}", model.name());
-            }
-            deployments.push(DeploymentSpec {
-                provider,
-                model: deployment.model().to_owned(),
-                priority: deployment.priority(),
-                weight: deployment.weight(),
-            });
-        }
-        aliases.push((model.name().to_owned(), deployments));
-    }
+    build::check_alias_providers(config.catalog(), |provider| config.enablement(provider))?;
     Ok(AliasTable::new(
-        aliases,
+        build::alias_specs(config.catalog()),
         BreakerSettings {
             failure_threshold: config.routing.breaker_failure_threshold(),
             cooldown: config.routing.breaker_cooldown(),

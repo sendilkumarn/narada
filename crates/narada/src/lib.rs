@@ -4,7 +4,6 @@ mod access;
 #[allow(dead_code)]
 mod admin;
 mod auth;
-#[allow(dead_code)]
 mod catalog;
 mod cli;
 mod config;
