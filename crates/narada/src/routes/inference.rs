@@ -697,6 +697,10 @@ mod tests {
             GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
                 StatusCode::FORBIDDEN
             }
+            GatewayError::RateLimited { .. }
+            | GatewayError::ConcurrencyLimited
+            | GatewayError::BudgetExceeded { .. }
+            | GatewayError::QuotaExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -760,6 +764,14 @@ mod tests {
                 "permission_error",
                 "API key is not permitted to use this model",
             ),
+            RateLimited { .. } => ("rate_limited", "rate_limit_error", "Rate limit exceeded"),
+            ConcurrencyLimited => (
+                "concurrency_limited",
+                "rate_limit_error",
+                "Too many concurrent requests",
+            ),
+            BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
+            QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
         };
         let expected = match provider {
             Provider::OpenAi => json!({"error": {"code": code, "message": message}}),
