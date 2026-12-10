@@ -45,7 +45,7 @@ use crate::{
     },
     providers::{
         Adapter,
-        capabilities::{Operation, Provider},
+        capabilities::{Dialect, Operation, Provider},
     },
     translate::{
         self, anthropic,
@@ -216,11 +216,10 @@ impl Inference {
                 Operation::ChatCompletions => (CredentialHeaders::Bearer, ErrorDialect::Narada),
                 Operation::Messages => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
             };
+            // Custom providers serve only aliases.
             let native = inference.providers.iter().find(|(adapter, _)| {
-                adapter
-                    .provider()
-                    .capabilities()
-                    .supports_operation(operation)
+                let provider = adapter.provider();
+                provider.is_built_in() && provider.capabilities().supports_operation(operation)
             });
             let buffered_state = BufferedInference {
                 inference: Arc::clone(&inference),
@@ -536,9 +535,9 @@ fn native_provider(operation: Operation) -> Provider {
 
 /// The rewritten body when Narada must request stream usage from `provider`.
 fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
-    match provider {
-        Provider::OpenAi => request_stream_usage(body),
-        Provider::Anthropic => None,
+    match provider.dialect() {
+        Dialect::OpenAi => request_stream_usage(body),
+        Dialect::Anthropic => None,
     }
 }
 
@@ -788,6 +787,7 @@ impl HttpBody for TrackedUpload {
 mod tests {
     mod access;
     mod compat;
+    mod custom;
     mod limits;
     mod metering;
     mod routed;
@@ -888,11 +888,11 @@ mod tests {
         providers
             .iter()
             .map(|(provider, address)| {
-                let adapter = match provider {
-                    Provider::OpenAi => Adapter::OpenAi(
+                let adapter = match provider.dialect() {
+                    Dialect::OpenAi => Adapter::OpenAi(
                         OpenAi::new(&format!("http://{address}/v1"), PROVIDER_KEY).unwrap(),
                     ),
-                    Provider::Anthropic => Adapter::Anthropic(
+                    Dialect::Anthropic => Adapter::Anthropic(
                         Anthropic::new(&format!("http://{address}"), ANTHROPIC_KEY).unwrap(),
                     ),
                 };
@@ -918,9 +918,9 @@ mod tests {
     }
 
     fn path(provider: Provider) -> &'static str {
-        match provider {
-            Provider::OpenAi => Operation::ChatCompletions.path(),
-            Provider::Anthropic => Operation::Messages.path(),
+        match provider.dialect() {
+            Dialect::OpenAi => Operation::ChatCompletions.path(),
+            Dialect::Anthropic => Operation::Messages.path(),
         }
     }
 
@@ -1057,9 +1057,9 @@ mod tests {
             BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
             QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
         };
-        let expected = match provider {
-            Provider::OpenAi => json!({"error": {"code": code, "message": message}}),
-            Provider::Anthropic => {
+        let expected = match provider.dialect() {
+            Dialect::OpenAi => json!({"error": {"code": code, "message": message}}),
+            Dialect::Anthropic => {
                 json!({"type": "error", "error": {"type": kind, "message": message}})
             }
         };
@@ -1083,8 +1083,10 @@ mod tests {
 
     async fn passthrough(provider: Provider, upstream_status: StatusCode, bearer: bool) -> String {
         const UPLOAD: &[u8] = b"{ \"model\": \"request-body-sentinel\" }\n";
-        let (payload, upstream_id_header, request_headers, response_headers) = match provider {
-            Provider::OpenAi => (
+        let (payload, upstream_id_header, request_headers, response_headers) = match provider
+            .dialect()
+        {
+            Dialect::OpenAi => (
                 r#"{"error":{"message":"response-body-sentinel","type":"rate_limit_error"}}"#,
                 "x-request-id",
                 &[
@@ -1101,7 +1103,7 @@ mod tests {
                     ("openai-version", "2020-10-01"),
                 ][..],
             ),
-            Provider::Anthropic => (
+            Dialect::Anthropic => (
                 r#"{"type":"error","error":{"type":"overloaded_error","message":"response-body-sentinel"}}"#,
                 "request-id",
                 &[
@@ -1202,15 +1204,15 @@ mod tests {
             assert_eq!(headers[name], value);
         }
         assert_eq!(headers[header::HOST], address.to_string());
-        match provider {
-            Provider::OpenAi => {
+        match provider.dialect() {
+            Dialect::OpenAi => {
                 assert_eq!(
                     headers[header::AUTHORIZATION],
                     format!("Bearer {PROVIDER_KEY}")
                 );
                 assert!(!headers.contains_key("x-api-key"));
             }
-            Provider::Anthropic => {
+            Dialect::Anthropic => {
                 assert!(headers.get_all("x-api-key").iter().eq([ANTHROPIC_KEY]));
                 assert!(!headers.contains_key(header::AUTHORIZATION));
             }

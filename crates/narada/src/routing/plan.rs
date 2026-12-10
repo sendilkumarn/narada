@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::providers::capabilities::{Operation, Provider};
+use crate::providers::capabilities::{Dialect, Operation, Provider};
 
 use super::breaker::{Breaker, BreakerSettings, BreakerState, Permit};
 
@@ -42,7 +42,7 @@ impl Deployment {
     fn serves(&self, operation: Operation) -> bool {
         match operation {
             Operation::ChatCompletions => true,
-            Operation::Messages => self.provider == Provider::Anthropic,
+            Operation::Messages => self.provider.dialect() == Dialect::Anthropic,
         }
     }
 }

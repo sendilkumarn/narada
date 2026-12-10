@@ -97,6 +97,15 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.anthropic.response_header_timeout_seconds` | `NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
+| `providers.custom.<name>.dialect` | — (TOML only) | required | `openai` or `anthropic` (see [Custom providers](#custom-providers)) |
+| `providers.custom.<name>.base_url` | — (TOML only) | required | Absolute `https` URL, or `http` for a loopback host, with a host and without user info, query, or fragment (trailing `/` removed) |
+| `providers.custom.<name>.auth` | — (TOML only) | required | `bearer`, `x-api-key`, or `none` |
+| `providers.custom.<name>.headers` | — (TOML only) | none | Up to 16 static, non-secret headers (see [Custom providers](#custom-providers)) |
+| — (environment-only) | `NARADA_PROVIDER_<NAME>_API_KEY` | unset | 1–1024 visible ASCII characters; must be unset with `auth = "none"` |
+| `providers.custom.<name>.connect_timeout_seconds` | — (TOML only) | `10` | Integer 1–300 seconds |
+| `providers.custom.<name>.response_header_timeout_seconds` | — (TOML only) | `600` | Integer 1–3600 seconds |
+| `providers.custom.<name>.pool_idle_timeout_seconds` | — (TOML only) | `90` | Integer 1–3600 seconds |
+| `providers.custom.<name>.pool_max_idle_per_host` | — (TOML only) | `32` | Integer 0–1024 |
 | `translation.default_max_tokens` | `NARADA_TRANSLATION_DEFAULT_MAX_TOKENS` | `4096` | Integer 1–1000000 |
 | `routing.max_attempts` | `NARADA_ROUTING_MAX_ATTEMPTS` | `3` | Integer 1–10 |
 | `routing.breaker_failure_threshold` | `NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD` | `5` | Integer 1–100 |
@@ -122,9 +131,10 @@ The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
 (`{base_url}/v1/messages`).
 
-Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
-`NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
-TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
+Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`,
+`NARADA_ANTHROPIC_API_KEY`, and each custom provider's
+`NARADA_PROVIDER_<NAME>_API_KEY`) are read only from the environment; placing
+them in TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
 (collectors often take a token there): Narada redacts it from `Debug` output
 and logs, and you should set it through the environment rather than a file. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
@@ -439,6 +449,78 @@ standard Narada envelope.
 | Anthropic error response (`{"type":"error","error":{"type","message"}}`) | upstream status | the Anthropic error type | the Anthropic error type | `null` |
 | Anthropic non-2xx response that is not that JSON shape | 502 | `upstream_error` | `api_error` | `null` |
 
+## Custom providers
+
+Many inference services speak the OpenAI Chat Completions or Anthropic
+Messages protocol. Declare one as a custom provider and name it in model alias
+deployments, like `openai` and `anthropic`:
+
+```toml
+[providers.custom.groq]
+dialect = "openai"                  # "openai" or "anthropic"
+base_url = "https://api.groq.com/openai/v1"
+auth = "bearer"                     # "bearer", "x-api-key", or "none"
+headers = { "x-team" = "gateway" }  # optional static, non-secret headers
+connect_timeout_seconds = 10
+response_header_timeout_seconds = 600
+pool_idle_timeout_seconds = 90
+pool_max_idle_per_host = 32
+
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "groq"
+model = "llama-3.3-70b-versatile"
+```
+
+```sh
+export NARADA_PROVIDER_GROQ_API_KEY=...  # environment only
+```
+
+- **Name**: 1–32 characters from `a–z`, `0–9`, and `_`, starting with a
+  letter, and not `openai` or `anthropic`. At most 64 custom providers.
+- **Dialect** selects the protocol: `openai` sends `POST {base_url}/chat/completions`
+  (the base URL includes the version path, as for OpenAI); `anthropic` sends
+  `POST {base_url}/v1/messages` (the base URL excludes `/v1`).
+- **Auth**: `bearer` sends `authorization: Bearer <key>`, `x-api-key` sends
+  `x-api-key: <key>`, and `none` sends no credential. The key comes only from
+  `NARADA_PROVIDER_<NAME>_API_KEY` (the name uppercased, for example
+  `NARADA_PROVIDER_GROQ_API_KEY`); with `auth = "none"` that variable must be
+  unset, or startup fails.
+- **Base URL**: `https`, or `http` only for a loopback host (`localhost`,
+  `127.0.0.0/8`, `[::1]`).
+- **Headers**: at most 16. Names are valid HTTP header names other than
+  hop-by-hop headers, `authorization`, `x-api-key`, `host`, `content-length`,
+  and `x-narada-*`, each at most once (case-insensitively). Values are 1–256
+  visible ASCII characters, with spaces only between them. Static headers
+  replace a forwarded client header or a generated protocol header of the
+  same name. They are treated as non-secret configuration but are never
+  logged.
+- A custom provider is **enabled** when its key is set (or `auth = "none"`)
+  and gateway access is configured as for the built-in providers. Startup
+  fails when an alias names a disabled custom provider, naming the missing
+  setting. Requests reach custom providers only through model aliases;
+  direct (non-alias) requests still use the built-in providers.
+
+Requests on the route of the provider's dialect pass through natively with
+the same fidelity as the built-in provider of that dialect (request and
+response header allowlists, upstream request IDs, original statuses and
+bodies), using the custom base URL, auth, and headers. On the other route,
+`/v1/chat/completions` requests are translated to an `anthropic` dialect
+provider as in [Translation](#translation); `/v1/messages` deployments of an
+`openai` dialect provider are not eligible. Capabilities are those of the
+dialect. Usage extraction, pricing (`provider` in `[[pricing]]` entries may
+name a custom provider), metering, limits, circuit breakers, metrics (the
+`provider` label), and tracing (`narada.provider`) use the custom name.
+
+Custom providers are configuration only: they are never stored in the
+database. Model aliases and price entries, in TOML or in the database, that
+name a provider the configuration does not define fail validation with the
+entry's path (`stored ` prefixed for the database). `GET /admin/v1/status`
+lists them under `custom_providers` with their dialect and whether they are
+enabled.
+
 ## Routing
 
 Operators can define model aliases in TOML (`[[models]]`) that route requests
@@ -467,13 +549,15 @@ Alias validation rules:
 - `name`: 1–128 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, and `-`,
   unique across aliases. `/` is not allowed, so aliases never collide with the
   `anthropic/` prefix.
-- `deployments`: 1–16 entries per alias. `provider` is `openai` or `anthropic`.
+- `deployments`: 1–16 entries per alias. `provider` is `openai`, `anthropic`,
+  or a configured [custom provider](#custom-providers).
   `model` is 1–256 visible ASCII characters. `priority` is an integer `0`–`100`
   (default `0`). `weight` is an integer `1`–`1000` (default `1`). Unknown
   fields are rejected.
 - Startup requires every deployment's provider to be enabled. Otherwise startup
   fails with an error naming the alias and the missing setting
-  (`NARADA_OPENAI_API_KEY` or `NARADA_ANTHROPIC_API_KEY`), without values.
+  (for example `NARADA_OPENAI_API_KEY`, `NARADA_ANTHROPIC_API_KEY`, or
+  `NARADA_PROVIDER_<NAME>_API_KEY`), without values.
 
 ### Model resolution and eligibility
 
@@ -488,7 +572,7 @@ this order:
 
 Eligible deployments for a routed request depend on the route:
 
-| Route | `openai` deployment | `anthropic` deployment |
+| Route | `openai` dialect deployment | `anthropic` dialect deployment |
 | --- | --- | --- |
 | `/v1/chat/completions` | native passthrough | translation |
 | `/v1/messages` | not eligible | native passthrough |
@@ -733,7 +817,7 @@ Prices are configured in TOML only, as `[[pricing]]` entries (0–10000):
 
 ```toml
 [[pricing]]
-provider = "openai"            # openai | anthropic
+provider = "openai"            # openai | anthropic | a custom provider
 model = "gpt-5-mini*"          # exact, or a prefix ending in '*'
 effective_from = 2026-01-01T00:00:00Z
 input_per_million = "0.25"     # USD per 1M uncached input tokens
@@ -1091,7 +1175,7 @@ with `400`.
 | `GET`, `POST /pricing`; `DELETE /pricing/{id}` | Price entries; replace one by adding a newer `effective_from` |
 | `GET /usage` | Aggregated usage |
 | `GET /audit` | Audit events, newest first |
-| `GET /status` | Version, uptime, storage state, enabled providers, and catalog counts (works without storage) |
+| `GET /status` | Version, uptime, storage state, enabled providers, custom providers with their dialect, and catalog counts (works without storage) |
 
 `POST` returns `201` and `DELETE` returns `204`. `PUT /models/{name}` returns
 `201` when it creates the alias and `200` when it replaces it; the body's
@@ -1280,8 +1364,9 @@ HTTP duration histogram observes the full response, so a stream's duration is
 the stream's length.
 
 `GET /admin/v1/status` returns a small JSON summary (`version`,
-`uptime_seconds`, `storage`, `providers`, and `catalog` counts) and also works
-without storage.
+`uptime_seconds`, `storage`, `providers` (the enabled providers, built-ins
+first), `custom_providers` (each `{"name", "dialect", "enabled"}`), and
+`catalog` counts) and also works without storage.
 
 ### Tracing
 

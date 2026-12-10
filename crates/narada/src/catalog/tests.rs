@@ -18,7 +18,7 @@ use super::{
 use crate::{
     config::{ConfigError, ProviderEnablement},
     limits::{Limits, Period, Scope},
-    providers::capabilities::Provider,
+    providers::{capabilities::Provider, registry::Registry},
 };
 
 fn hash(index: usize) -> String {
@@ -682,7 +682,11 @@ fn model_aliases_are_validated_relative_to_the_body() {
     .unwrap();
     assert_eq!(model.deployments()[0].weight(), 1);
     // Replacing an alias of the same name is not a conflict.
-    entity::model(body(json!({"name": "fast", "deployments": [deployment]}))).unwrap();
+    entity::model(
+        body(json!({"name": "fast", "deployments": [deployment]})),
+        &Registry::default(),
+    )
+    .unwrap();
     let error = entity::new_model(
         &catalog,
         body(json!({"name": "fast", "deployments": [deployment]})),
@@ -746,13 +750,13 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
         "input_per_million": "0.5",
         "output_per_million": "4",
     });
-    let created = entity::pricing(&catalog, body(entry.clone())).unwrap();
+    let created = entity::pricing(&catalog, body(entry.clone()), &Registry::default()).unwrap();
     assert_eq!(created.cache_write(), 500_000);
 
     // The same instant written with another offset is a duplicate.
     let mut duplicate = entry.clone();
     duplicate["effective_from"] = json!("2026-01-01T01:00:00+01:00");
-    let error = entity::pricing(&catalog, body(duplicate)).unwrap_err();
+    let error = entity::pricing(&catalog, body(duplicate), &Registry::default()).unwrap_err();
     assert_conflict(
         &error,
         "a pricing entry with this provider, model, and effective_from already exists",
@@ -787,7 +791,7 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
     ] {
         let mut invalid = entry.clone();
         invalid[field] = value;
-        let error = entity::pricing(&catalog, body(invalid)).unwrap_err();
+        let error = entity::pricing(&catalog, body(invalid), &Registry::default()).unwrap_err();
         assert_invalid(&error, path, expected, "7777");
     }
 
@@ -805,7 +809,7 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
         "",
     )
     .unwrap();
-    let error = entity::pricing(&full, body(entry)).unwrap_err();
+    let error = entity::pricing(&full, body(entry), &Registry::default()).unwrap_err();
     assert_conflict(
         &error,
         "the catalog already holds 10000 pricing entries",
@@ -943,13 +947,13 @@ fn snapshot_builders_cover_every_entity() {
     let enabled = |_| ProviderEnablement::Enabled;
     build::check_alias_providers(&catalog, enabled).unwrap();
     let error = build::check_alias_providers(&catalog, |provider| match provider {
-        DeploymentProvider::OpenAi => ProviderEnablement::Disabled {
+        Provider::OpenAi => ProviderEnablement::Disabled {
             missing_settings: "NARADA_OPENAI_API_KEY",
         },
-        DeploymentProvider::Anthropic => ProviderEnablement::Enabled,
+        _ => ProviderEnablement::Enabled,
     })
     .unwrap_err();
-    assert_eq!(error.provider, DeploymentProvider::OpenAi);
+    assert_eq!(error.provider, Provider::OpenAi);
     assert_eq!(
         error.to_string(),
         "model alias \"fast\" requires NARADA_OPENAI_API_KEY"

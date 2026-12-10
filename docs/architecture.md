@@ -33,7 +33,8 @@ the unpublished `narada-bench` crate (see below), plus metrics and opt-in
 trace export. The implemented modules preserve clear boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
-  `providers.openai`, `providers.anthropic`, `translation`
+  `providers.openai`, `providers.anthropic`, `providers.custom.<name>`
+  (Milestone 12, in `config::custom`), `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
   `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
   aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, route and model
@@ -63,11 +64,19 @@ trace export. The implemented modules preserve clear boundaries:
   error classification. Each enabled provider gets its own `Transport` instance
   with that provider's settings. No provider knowledge.
 - `providers`: Shared header-forwarding helpers (`providers::headers`), static
-  per-provider capability declarations (`providers::capabilities`), one adapter
-  module per provider (`providers::openai`, `providers::anthropic`), and an
-  `Adapter` enum dispatching to them. Adapters build upstream requests (URL,
-  provider credential, allowlisted headers, and translated Anthropic requests)
-  and filter upstream response headers. No socket handling.
+  per-dialect capability declarations (`providers::capabilities`), one
+  protocol module per dialect (`providers::openai`, `providers::anthropic`),
+  and an `Adapter` enum dispatching to them. A `Provider` is a name and a
+  dialect: the built-in `openai` and `anthropic`, or a custom provider
+  (Milestone 12) that reuses its dialect's module with its own base URL, auth
+  style (`bearer`, `x-api-key`, or none), and static headers (an `Endpoint`).
+  `providers::registry` maps configured names to providers; catalog
+  validation, the stored catalog loader, and the management service resolve
+  deployment and price providers through it, so unknown names fail
+  validation. Custom providers are configuration only and never stored.
+  Adapters build upstream requests (URL, provider credential, allowlisted and
+  static headers, and translated Anthropic requests) and filter upstream
+  response headers. No socket handling.
 - `translate`: Protocol translation through a provider-neutral internal
   representation (`translate::ir`), stateless codecs with no I/O
   (`translate::openai` and `translate::anthropic`), a bounded incremental SSE

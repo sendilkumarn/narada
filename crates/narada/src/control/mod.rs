@@ -29,7 +29,6 @@ use self::{
 };
 use crate::{
     access::keys::{Digest, digest},
-    catalog::DeploymentProvider,
     catalog::{
         Catalog, EntityError,
         build::check_model_providers,
@@ -38,6 +37,7 @@ use crate::{
     },
     config::{AdminKey, ProviderEnablement},
     observability::metrics::Metrics,
+    providers::{capabilities::Provider, registry::Registry},
     storage::{Storage, StorageError, audit::AuditRecord, catalog::Change, millis},
 };
 
@@ -165,8 +165,10 @@ pub(crate) struct Control {
     storage: Storage,
     live: Live,
     admin_keys: AdminKeys,
-    openai: ProviderEnablement,
-    anthropic: ProviderEnablement,
+    /// The configured providers, which deployments and prices may name.
+    providers: Registry,
+    /// The enablement of each configured provider.
+    enablement: Arc<[(Provider, ProviderEnablement)]>,
     /// Serializes changes.
     changes: Mutex<()>,
     view: RwLock<Arc<View>>,
@@ -180,9 +182,14 @@ impl Control {
         live: Live,
         stored: Stored,
         admin_keys: AdminKeys,
-        enablement: impl Fn(DeploymentProvider) -> ProviderEnablement,
+        providers: Registry,
+        enablement: impl Fn(Provider) -> ProviderEnablement,
         metrics: Arc<Metrics>,
     ) -> Self {
+        let enablement = providers
+            .iter()
+            .map(|provider| (provider, enablement(provider)))
+            .collect();
         let view = View {
             snapshot: live.load(),
             stamps: stored.stamps,
@@ -192,8 +199,8 @@ impl Control {
             storage,
             live,
             admin_keys,
-            openai: enablement(DeploymentProvider::OpenAi),
-            anthropic: enablement(DeploymentProvider::Anthropic),
+            providers,
+            enablement,
             changes: Mutex::new(()),
             view: RwLock::new(Arc::new(view)),
             metrics,
@@ -524,12 +531,19 @@ impl Control {
         actor: Arc<str>,
         spec: ModelSpec,
     ) -> Result<Committed, ControlError> {
-        let (openai, anthropic) = (self.openai, self.anthropic);
+        let (providers, enablement) = (self.providers.clone(), Arc::clone(&self.enablement));
         self.commit(actor, move |view| {
-            let model = entity::model(spec)?;
-            check_model_providers(&model, |provider| match provider {
-                DeploymentProvider::OpenAi => openai,
-                DeploymentProvider::Anthropic => anthropic,
+            let model = entity::model(spec, &providers)?;
+            check_model_providers(&model, |provider| {
+                enablement
+                    .iter()
+                    .find(|(known, _)| *known == provider)
+                    .map_or(
+                        ProviderEnablement::Disabled {
+                            missing_settings: "",
+                        },
+                        |(_, enabled)| *enabled,
+                    )
             })
             .map_err(|_| conflict("a deployment's provider is not enabled"))?;
             let name = model.name().to_owned();
@@ -592,10 +606,11 @@ impl Control {
         if spec.cache_write_per_million.is_some() {
             fields.push("cache_write_per_million");
         }
+        let providers = self.providers.clone();
         self.commit(actor, move |view| {
-            let entry = entity::pricing(view.catalog(), spec)?;
+            let entry = entity::pricing(view.catalog(), spec, &providers)?;
             let changes = vec![Change::InsertPricing {
-                provider: entry.provider().as_str().to_owned(),
+                provider: entry.provider().name().to_owned(),
                 model: entry.model().to_owned(),
                 effective_from: millis(entry.effective_from()),
                 spec: json(rows::pricing_spec(&entry))?,

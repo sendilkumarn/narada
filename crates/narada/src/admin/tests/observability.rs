@@ -31,6 +31,7 @@ fn storage_less(metrics_public: bool) -> (Router, Arc<Metrics>) {
         metrics: Arc::clone(&metrics),
         metrics_public,
         providers: vec![Provider::OpenAi],
+        custom_providers: Vec::new(),
     });
     (router, metrics)
 }
@@ -158,6 +159,7 @@ async fn status_reports_the_toml_catalog_without_storage() {
             "uptime_seconds": uptime,
             "storage": false,
             "providers": ["openai"],
+            "custom_providers": [],
             "catalog": {"organizations": 1, "teams": 1, "keys": 1, "models": 1, "pricing": 1},
         })
     );

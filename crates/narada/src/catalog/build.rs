@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use super::types::{Catalog, DeploymentProvider, Model, RouteName};
+use super::types::{Catalog, Model, RouteName};
 use crate::{
     access::{
         keys::{KeyStore, VirtualKey},
@@ -14,7 +14,7 @@ use crate::{
     config::ProviderEnablement,
     limits::{Limits, Scope},
     metering::pricing::{Price, PriceEntry},
-    providers::capabilities::Operation,
+    providers::capabilities::{Operation, Provider},
     routing::plan::DeploymentSpec,
 };
 
@@ -32,7 +32,7 @@ pub(crate) struct AllowlistError {
 #[error("model alias {alias:?} requires {missing_settings}")]
 pub(crate) struct DisabledProvider {
     pub(crate) alias: String,
-    pub(crate) provider: DeploymentProvider,
+    pub(crate) provider: Provider,
     pub(crate) missing_settings: &'static str,
 }
 
@@ -111,7 +111,7 @@ pub(crate) fn alias_specs(catalog: &Catalog) -> Vec<(String, Vec<DeploymentSpec>
                 .deployments()
                 .iter()
                 .map(|deployment| DeploymentSpec {
-                    provider: deployment.provider().provider(),
+                    provider: deployment.provider(),
                     model: deployment.model().to_owned(),
                     priority: deployment.priority(),
                     weight: deployment.weight(),
@@ -128,7 +128,7 @@ pub(crate) fn alias_specs(catalog: &Catalog) -> Vec<(String, Vec<DeploymentSpec>
 /// Returns the first alias, in catalog order, with a disabled provider.
 pub(crate) fn check_alias_providers(
     catalog: &Catalog,
-    enablement: impl Fn(DeploymentProvider) -> ProviderEnablement,
+    enablement: impl Fn(Provider) -> ProviderEnablement,
 ) -> Result<(), DisabledProvider> {
     catalog
         .models()
@@ -142,7 +142,7 @@ pub(crate) fn check_alias_providers(
 /// Returns the first deployment's provider that is disabled.
 pub(crate) fn check_model_providers(
     model: &Model,
-    enablement: impl Fn(DeploymentProvider) -> ProviderEnablement,
+    enablement: impl Fn(Provider) -> ProviderEnablement,
 ) -> Result<(), DisabledProvider> {
     for deployment in model.deployments() {
         if let ProviderEnablement::Disabled { missing_settings } = enablement(deployment.provider())
@@ -188,7 +188,7 @@ pub(crate) fn price_entries(catalog: &Catalog) -> Vec<PriceEntry> {
         .pricing()
         .iter()
         .map(|entry| PriceEntry {
-            provider: entry.provider().provider(),
+            provider: entry.provider(),
             pattern: entry.model().to_owned(),
             effective_from: entry.effective_from(),
             price: Price {

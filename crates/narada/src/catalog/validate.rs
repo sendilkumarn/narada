@@ -10,8 +10,7 @@ use super::{
         TeamSpec, Timestamp,
     },
     types::{
-        Allowlists, Catalog, Deployment, DeploymentProvider, Key, Model, Organization,
-        PricingEntry, RouteName, Team,
+        Allowlists, Catalog, Deployment, Key, Model, Organization, PricingEntry, RouteName, Team,
     },
 };
 use crate::{
@@ -19,6 +18,7 @@ use crate::{
     config::ConfigError,
     limits::{Limits, Period},
     metering::pricing::Picodollars,
+    providers::{capabilities::Provider, registry::Registry},
 };
 
 /// The most organizations in a catalog, teams in an organization, and keys
@@ -311,10 +311,23 @@ pub(super) fn model_name(path: &str, name: &str) -> Result<(), Invalid> {
     }
 }
 
-/// Validates the deployments of the alias at `path`.
+/// The provider named `name` in `providers`.
+fn provider(providers: &Registry, name: &str) -> Result<Provider, &'static str> {
+    providers
+        .get(name)
+        .ok_or(if providers.custom().next().is_none() {
+            "openai or anthropic"
+        } else {
+            "openai, anthropic, or a configured custom provider"
+        })
+}
+
+/// Validates the deployments of the alias at `path`. Each names a provider
+/// of `providers`.
 pub(super) fn deployments(
     path: &str,
     deployments: Vec<DeploymentSpec>,
+    providers: &Registry,
 ) -> Result<Vec<Deployment>, Invalid> {
     let deployments_path = join(path, "deployments");
     if !(1..=16).contains(&deployments.len()) {
@@ -326,8 +339,8 @@ pub(super) fn deployments(
         .map(|(index, deployment)| {
             let invalid =
                 |field, expected| invalid(format!("{deployments_path}[{index}].{field}"), expected);
-            let provider = DeploymentProvider::parse(&deployment.provider)
-                .ok_or_else(|| invalid("provider", "openai or anthropic"))?;
+            let provider = provider(providers, &deployment.provider)
+                .map_err(|expected| invalid("provider", expected))?;
             if !(1..=256).contains(&deployment.model.len())
                 || !deployment.model.as_bytes().iter().all(u8::is_ascii_graphic)
             {
@@ -352,9 +365,9 @@ pub(super) fn deployments(
 }
 
 /// Validates one alias at `path`, without uniqueness.
-pub(super) fn model(path: &str, spec: ModelSpec) -> Result<Model, Invalid> {
+pub(super) fn model(path: &str, spec: ModelSpec, providers: &Registry) -> Result<Model, Invalid> {
     model_name(path, &spec.name)?;
-    let deployments = deployments(path, spec.deployments)?;
+    let deployments = deployments(path, spec.deployments, providers)?;
     Ok(Model {
         name: spec.name,
         deployments,
@@ -362,10 +375,14 @@ pub(super) fn model(path: &str, spec: ModelSpec) -> Result<Model, Invalid> {
 }
 
 /// Validates one price entry at `path`, without uniqueness.
-pub(super) fn pricing_entry(path: &str, spec: PricingSpec) -> Result<PricingEntry, Invalid> {
+pub(super) fn pricing_entry(
+    path: &str,
+    spec: PricingSpec,
+    providers: &Registry,
+) -> Result<PricingEntry, Invalid> {
     let invalid = |field, expected| invalid(join(path, field), expected);
-    let provider = DeploymentProvider::parse(&spec.provider)
-        .ok_or_else(|| invalid("provider", "openai or anthropic"))?;
+    let provider =
+        provider(providers, &spec.provider).map_err(|expected| invalid("provider", expected))?;
     if !valid_model_pattern(&spec.model) {
         return Err(invalid("model", MODEL_PATTERN_EXPECTED));
     }
@@ -397,7 +414,7 @@ pub(super) fn pricing_entry(path: &str, spec: PricingSpec) -> Result<PricingEntr
 }
 
 /// The identity of a price entry, unique in a catalog.
-pub(super) fn pricing_key(entry: &PricingEntry) -> (DeploymentProvider, &str, SystemTime) {
+pub(super) fn pricing_key(entry: &PricingEntry) -> (Provider, &str, SystemTime) {
     (entry.provider, &entry.model, entry.effective_from)
 }
 
@@ -429,7 +446,12 @@ struct SeenKeys {
 }
 
 /// Validates a whole catalog document with paths that start with `prefix`.
-pub(super) fn catalog(spec: CatalogSpec, prefix: &str) -> Result<Catalog, Invalid> {
+/// Deployments and price entries name providers of `providers`.
+pub(super) fn catalog(
+    spec: CatalogSpec,
+    prefix: &str,
+    providers: &Registry,
+) -> Result<Catalog, Invalid> {
     let mut names = HashSet::with_capacity(spec.models.len());
     let models = spec
         .models
@@ -441,11 +463,11 @@ pub(super) fn catalog(spec: CatalogSpec, prefix: &str) -> Result<Catalog, Invali
             if !names.insert(spec.name.clone()) {
                 return Err(invalid(join(&path, "name"), "a unique model alias name"));
             }
-            model(&path, spec)
+            model(&path, spec, providers)
         })
         .collect::<Result<_, _>>()?;
     let organizations = organizations(spec.organizations, prefix)?;
-    let pricing = pricing(spec.pricing, prefix)?;
+    let pricing = pricing(spec.pricing, prefix, providers)?;
     Ok(Catalog {
         organizations,
         models,
@@ -556,7 +578,11 @@ fn document_key(path: &str, spec: KeySpec, seen_keys: &mut SeenKeys) -> Result<K
     key_fields(path, spec, digest)
 }
 
-fn pricing(pricing: Vec<PricingSpec>, prefix: &str) -> Result<Vec<PricingEntry>, Invalid> {
+fn pricing(
+    pricing: Vec<PricingSpec>,
+    prefix: &str,
+    providers: &Registry,
+) -> Result<Vec<PricingEntry>, Invalid> {
     if pricing.len() > MAX_PRICING_ENTRIES {
         return Err(invalid(
             format!("{prefix}pricing"),
@@ -567,7 +593,7 @@ fn pricing(pricing: Vec<PricingSpec>, prefix: &str) -> Result<Vec<PricingEntry>,
     let mut seen = HashSet::with_capacity(pricing.len());
     for (index, spec) in pricing.into_iter().enumerate() {
         let path = format!("{prefix}pricing[{index}]");
-        let entry = pricing_entry(&path, spec)?;
+        let entry = pricing_entry(&path, spec, providers)?;
         if !seen.insert((entry.provider, entry.model.clone(), entry.effective_from)) {
             return Err(invalid(
                 path,

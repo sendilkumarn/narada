@@ -27,6 +27,22 @@ response_header_timeout_seconds = 600
 pool_idle_timeout_seconds = 90
 pool_max_idle_per_host = 32
 
+# Custom providers speak the OpenAI or Anthropic protocol (dialect) at their
+# own base URL. Names are 1-32 characters from a-z, 0-9, and '_', starting
+# with a letter. The credential comes only from the environment,
+# NARADA_PROVIDER_<NAME>_API_KEY (here NARADA_PROVIDER_GROQ_API_KEY), and
+# must be unset with auth = "none". Static headers are non-secret. Name the
+# provider in model alias deployments and pricing entries.
+# [providers.custom.groq]
+# dialect = "openai"             # openai | anthropic
+# base_url = "https://api.groq.com/openai/v1" # https, or http for loopback hosts.
+# auth = "bearer"                # bearer | x-api-key | none
+# headers = { "x-team" = "gateway" }
+# connect_timeout_seconds = 10
+# response_header_timeout_seconds = 600
+# pool_idle_timeout_seconds = 90
+# pool_max_idle_per_host = 32
+
 [translation]
 default_max_tokens = 4096
 
@@ -83,7 +99,7 @@ usage_queue_capacity = 10000
 # latest effective_from at or before the attempt. Cache prices default to
 # input_per_million.
 # [[pricing]]
-# provider = "openai"            # openai | anthropic
+# provider = "openai"            # openai | anthropic | a custom provider
 # model = "gpt-5-mini*"          # Exact, or a prefix ending in '*'.
 # effective_from = 2026-01-01T00:00:00Z
 # input_per_million = "0.25"     # Uncached input tokens.

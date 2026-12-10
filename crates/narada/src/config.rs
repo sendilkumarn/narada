@@ -1,5 +1,9 @@
+mod custom;
+
+pub(crate) use custom::CustomProviderConfig;
+
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env::{self, VarError},
     fmt, fs, io, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -17,10 +21,11 @@ use thiserror::Error;
 use crate::{
     access::keys::{self, Digest},
     catalog::{
-        Catalog, DeploymentProvider,
+        Catalog,
         spec::{CatalogSpec, ModelSpec, OrganizationSpec, PricingSpec},
         validate::{TENANT_ID_EXPECTED, valid_tenancy_id},
     },
+    providers::{capabilities::Provider, registry::Registry},
 };
 
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
@@ -882,6 +887,8 @@ pub(crate) struct ProvidersConfig {
     pub(crate) openai: ProviderConfig,
     #[serde(deserialize_with = "ProviderConfig::deserialize_anthropic")]
     pub(crate) anthropic: ProviderConfig,
+    /// Custom providers by name, in name order (Milestone 12).
+    pub(crate) custom: BTreeMap<String, custom::CustomProviderConfig>,
 }
 
 impl Default for ProvidersConfig {
@@ -889,21 +896,23 @@ impl Default for ProvidersConfig {
         Self {
             openai: ProviderConfig::default(),
             anthropic: ProviderConfig {
-                provider: Provider::Anthropic,
+                provider: BuiltIn::Anthropic,
                 ..ProviderConfig::default()
             },
+            custom: BTreeMap::new(),
         }
     }
 }
 
+/// A built-in provider's settings table.
 #[derive(Clone, Copy, Debug, Default)]
-enum Provider {
+enum BuiltIn {
     #[default]
     OpenAi,
     Anthropic,
 }
 
-impl Provider {
+impl BuiltIn {
     fn default_base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
@@ -982,7 +991,7 @@ const ANTHROPIC_SETTINGS: ProviderSettings =
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProviderConfig {
     #[serde(skip)]
-    provider: Provider,
+    provider: BuiltIn,
     base_url: Option<String>,
     #[serde(skip)]
     api_key: Option<Secret>,
@@ -995,7 +1004,7 @@ pub(crate) struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            provider: Provider::OpenAi,
+            provider: BuiltIn::OpenAi,
             base_url: None,
             api_key: None,
             connect_timeout_seconds: 10,
@@ -1011,7 +1020,7 @@ impl ProviderConfig {
         deserializer: D,
     ) -> Result<Self, D::Error> {
         Ok(Self {
-            provider: Provider::Anthropic,
+            provider: BuiltIn::Anthropic,
             ..Self::deserialize(deserializer)?
         })
     }
@@ -1345,11 +1354,38 @@ impl Config {
             .enablement(&self.gateway, self.gateway_access_without_static_keys())
     }
 
-    pub(crate) fn enablement(&self, provider: DeploymentProvider) -> ProviderEnablement {
+    /// The enablement of a configured provider. A provider the
+    /// configuration does not define is disabled.
+    pub(crate) fn enablement(&self, provider: Provider) -> ProviderEnablement {
         match provider {
-            DeploymentProvider::OpenAi => self.openai_enablement(),
-            DeploymentProvider::Anthropic => self.anthropic_enablement(),
+            Provider::OpenAi => self.openai_enablement(),
+            Provider::Anthropic => self.anthropic_enablement(),
+            _ => match self.providers.custom.get(provider.name()) {
+                Some(custom) => custom.enablement(
+                    provider.name(),
+                    !self.gateway.api_keys.is_empty() || self.gateway_access_without_static_keys(),
+                ),
+                None => ProviderEnablement::Disabled {
+                    missing_settings: "providers.custom",
+                },
+            },
         }
+    }
+
+    /// The built-in and custom providers this configuration defines.
+    pub(crate) fn provider_registry(&self) -> Registry {
+        custom::registry(&self.providers.custom)
+    }
+
+    /// The custom providers with their settings, in name order.
+    pub(crate) fn custom_providers(
+        &self,
+    ) -> impl Iterator<Item = (Provider, &custom::CustomProviderConfig)> {
+        let registry = self.provider_registry();
+        self.providers
+            .custom
+            .iter()
+            .filter_map(move |(name, settings)| Some((registry.get(name)?, settings)))
     }
 
     /// Checks the rules that apply only to `serve`, so that `narada db
@@ -1501,6 +1537,7 @@ impl Config {
         )?;
         config.providers.openai.apply_env_overrides(&lookup)?;
         config.providers.anthropic.apply_env_overrides(&lookup)?;
+        custom::load_credentials(&mut config.providers.custom, &lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
         config.metering.apply_env_overrides(&lookup)?;
@@ -1552,7 +1589,7 @@ impl Config {
     }
 
     fn parse_file(path: &Path, input: &str) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(input).map_err(|error| {
+        let mut file: FileConfig = toml::from_str(input).map_err(|error| {
             // TOML diagnostics can include source lines and invalid values.
             let prefix = error
                 .span()
@@ -1573,13 +1610,16 @@ impl Config {
         })?;
 
         let admin = file.admin.validate()?;
-        let catalog = Catalog::from_spec(
+        // Deployments and prices may name the custom providers.
+        custom::validate(&mut file.providers.custom)?;
+        let catalog = Catalog::from_spec_with(
             CatalogSpec {
                 organizations: file.organizations,
                 models: file.models,
                 pricing: file.pricing,
             },
             "",
+            &custom::registry(&file.providers.custom),
         )?;
         Ok(Self {
             server: file.server,
@@ -1885,6 +1925,7 @@ mod tests {
             "NARADA_GATEWAY_API_KEYS",
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
+            "NARADA_PROVIDER_GROQ_API_KEY",
             "NARADA_TELEMETRY_OTLP_HEADERS",
         ];
         let default_names = [
@@ -2251,14 +2292,35 @@ mod tests {
         let [first, second] = alias.deployments() else {
             panic!("expected two deployments");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), "claude-haiku-5-5");
         assert_eq!(first.priority(), 0);
         assert_eq!(first.weight(), 3);
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "gpt-5-mini");
         assert_eq!(second.priority(), 1);
         assert_eq!(second.weight(), 1);
+    }
+
+    #[test]
+    fn custom_provider_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [providers.custom.groq]");
+        let config = load_file(
+            "custom-provider-example",
+            &input,
+            env_from(&[
+                ("NARADA_GATEWAY_API_KEYS", "replace-me-with-a-16-char-key"),
+                ("NARADA_PROVIDER_GROQ_API_KEY", "replace-me"),
+            ]),
+        )
+        .unwrap();
+        let [(groq, settings)] = config.custom_providers().collect::<Vec<_>>()[..] else {
+            panic!("expected one custom provider");
+        };
+        assert_eq!(groq.name(), "groq");
+        assert_eq!(settings.base_url(), "https://api.groq.com/openai/v1");
+        assert_eq!(settings.headers().len(), 1);
+        assert_eq!(config.enablement(groq), ProviderEnablement::Enabled);
     }
 
     /// Returns the example file with the commented block that starts at
@@ -4033,7 +4095,7 @@ mod tests {
         let [entry] = config.catalog().pricing() else {
             panic!("expected one pricing entry");
         };
-        assert_eq!(entry.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(entry.provider(), Provider::OpenAi);
         assert_eq!(entry.model(), "gpt-5-mini*");
         assert_eq!(
             unix_seconds(Some(entry.effective_from())),
@@ -4073,7 +4135,7 @@ mod tests {
         let [first, second, third] = config.catalog().pricing() else {
             panic!("expected three pricing entries");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), longest_model);
         assert_eq!(first.effective_from(), SystemTime::UNIX_EPOCH);
         assert_eq!(
@@ -4085,7 +4147,7 @@ mod tests {
             ),
             (1_000_000, 2_000_000, 0, 1_000_000_000_000)
         );
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "*");
         assert_eq!(
             unix_seconds(Some(second.effective_from())),
@@ -5295,7 +5357,7 @@ mod tests {
         let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
         let config = load_file("storage-enablement", storage, env_from(&[openai])).unwrap();
         assert_eq!(config.openai_enablement(), Enabled);
-        assert_eq!(config.enablement(DeploymentProvider::OpenAi), Enabled);
+        assert_eq!(config.enablement(Provider::OpenAi), Enabled);
         // Provider credentials are still required, and named alone.
         assert_eq!(
             config.anthropic_enablement(),
@@ -5304,7 +5366,7 @@ mod tests {
             }
         );
         assert_eq!(
-            config.enablement(DeploymentProvider::Anthropic),
+            config.enablement(Provider::Anthropic),
             config.anthropic_enablement()
         );
 

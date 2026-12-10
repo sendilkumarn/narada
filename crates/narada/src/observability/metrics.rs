@@ -62,7 +62,6 @@ const METHODS: [&str; 10] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "OTHER",
 ];
 const STATUS_CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
-const PROVIDERS: [Provider; 2] = [Provider::OpenAi, Provider::Anthropic];
 const MODES: [&str; 2] = ["native", "translated"];
 const RESULTS: [&str; 6] = ["2xx", "3xx", "4xx", "5xx", "transport_error", "timeout"];
 const TOKEN_KINDS: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
@@ -151,13 +150,6 @@ impl AttemptResult {
     /// The `result` label value.
     pub(crate) fn as_str(self) -> &'static str {
         RESULTS[self.index()]
-    }
-}
-
-fn provider_index(provider: Provider) -> usize {
-    match provider {
-        Provider::OpenAi => 0,
-        Provider::Anthropic => 1,
     }
 }
 
@@ -289,11 +281,14 @@ pub(crate) struct Metrics {
     start_time: Duration,
     routes: [Routes; 2],
     in_flight: [AtomicI64; 2],
-    upstream_attempts: [[[AtomicU64; RESULTS.len()]; MODES.len()]; PROVIDERS.len()],
-    upstream_headers: [Histogram; PROVIDERS.len()],
-    tokens: [[AtomicU64; TOKEN_KINDS.len()]; PROVIDERS.len()],
+    /// The configured providers, built-ins first; they index the
+    /// per-provider series.
+    providers: Vec<Provider>,
+    upstream_attempts: Vec<[[AtomicU64; RESULTS.len()]; MODES.len()]>,
+    upstream_headers: Vec<Histogram>,
+    tokens: Vec<[AtomicU64; TOKEN_KINDS.len()]>,
     /// Exact costs, in picodollars.
-    cost: [Mutex<Picodollars>; PROVIDERS.len()],
+    cost: Vec<Mutex<Picodollars>>,
     limit_rejections: [[AtomicU64; LIMITS.len()]; LEVELS.len()],
     auth_failures: [AtomicU64; 2],
     permission_denials: [AtomicU64; DENIALS.len()],
@@ -308,7 +303,16 @@ impl std::fmt::Debug for Metrics {
 }
 
 impl Default for Metrics {
+    /// A registry for the built-in providers.
     fn default() -> Self {
+        Self::new(Provider::BUILT_IN)
+    }
+}
+
+impl Metrics {
+    /// A registry with series for each of `providers`, in order.
+    pub(crate) fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
+        let providers: Vec<Provider> = providers.into_iter().collect();
         Self {
             started: Instant::now(),
             start_time: SystemTime::now()
@@ -316,17 +320,26 @@ impl Default for Metrics {
                 .unwrap_or_default(),
             routes: Default::default(),
             in_flight: Default::default(),
-            upstream_attempts: Default::default(),
-            upstream_headers: Default::default(),
-            tokens: Default::default(),
-            cost: Default::default(),
+            upstream_attempts: series_of(providers.len()),
+            upstream_headers: series_of(providers.len()),
+            tokens: series_of(providers.len()),
+            cost: series_of(providers.len()),
             limit_rejections: Default::default(),
             auth_failures: Default::default(),
             permission_denials: Default::default(),
             usage_drops: Default::default(),
             catalog_swaps: AtomicU64::new(0),
+            providers,
         }
     }
+
+    fn provider_index(&self, provider: Provider) -> Option<usize> {
+        self.providers.iter().position(|known| *known == provider)
+    }
+}
+
+fn series_of<T: Default>(len: usize) -> Vec<T> {
+    std::iter::repeat_with(T::default).take(len).collect()
 }
 
 /// Tracks one HTTP request from its start until its response body ends or
@@ -397,7 +410,9 @@ impl Metrics {
         result: AttemptResult,
         headers: Option<Duration>,
     ) {
-        let provider = provider_index(provider);
+        let Some(provider) = self.provider_index(provider) else {
+            return;
+        };
         self.upstream_attempts[provider][mode_index(mode)][result.index()]
             .fetch_add(1, Ordering::Relaxed);
         if let Some(headers) = headers {
@@ -412,7 +427,9 @@ impl Metrics {
         usage: Option<&Usage>,
         cost: Option<Picodollars>,
     ) {
-        let provider = provider_index(provider);
+        let Some(provider) = self.provider_index(provider) else {
+            return;
+        };
         if let Some(usage) = usage {
             for (counter, tokens) in self.tokens[provider].iter().zip([
                 usage.input_tokens,
@@ -555,7 +572,7 @@ impl Metrics {
             "counter",
             "Upstream attempts, by provider, mode, and result.",
         );
-        for (provider, by_mode) in PROVIDERS.iter().zip(&self.upstream_attempts) {
+        for (provider, by_mode) in self.providers.iter().zip(&self.upstream_attempts) {
             for (mode, by_result) in MODES.iter().zip(by_mode) {
                 for (result, counter) in RESULTS.iter().zip(by_result) {
                     sample(
@@ -578,7 +595,7 @@ impl Metrics {
             "histogram",
             "Time from sending an upstream request to its response headers, in seconds.",
         );
-        for (provider, histogram) in PROVIDERS.iter().zip(&self.upstream_headers) {
+        for (provider, histogram) in self.providers.iter().zip(&self.upstream_headers) {
             histogram.render(
                 &mut out,
                 "narada_upstream_response_header_seconds",
@@ -592,7 +609,7 @@ impl Metrics {
             "counter",
             "Metered tokens, by provider and kind.",
         );
-        for (provider, by_kind) in PROVIDERS.iter().zip(&self.tokens) {
+        for (provider, by_kind) in self.providers.iter().zip(&self.tokens) {
             for (kind, counter) in TOKEN_KINDS.iter().zip(by_kind) {
                 sample(
                     &mut out,
@@ -609,7 +626,7 @@ impl Metrics {
             "counter",
             "Metered cost in US dollars, by provider.",
         );
-        for (provider, cost) in PROVIDERS.iter().zip(&self.cost) {
+        for (provider, cost) in self.providers.iter().zip(&self.cost) {
             let cost = *lock(cost);
             let _ = writeln!(
                 out,
@@ -672,7 +689,7 @@ impl Metrics {
             "gauge",
             "Open deployment circuit breakers, by provider.",
         );
-        for provider in PROVIDERS {
+        for &provider in &self.providers {
             sample(
                 &mut out,
                 "narada_circuit_breakers_open",
@@ -1069,8 +1086,8 @@ mod tests {
         metrics.usage_event_dropped(UsageSinkKind::Database);
         metrics.catalog_swapped();
         let text = metrics.render(|provider| match provider {
-            Provider::OpenAi => 0,
             Provider::Anthropic => 3,
+            _ => 0,
         });
         for (series, expected) in [
             (

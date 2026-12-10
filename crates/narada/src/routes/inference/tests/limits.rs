@@ -255,13 +255,13 @@ async fn open_stream(upstream: &TcpListener) -> TcpStream {
 
 /// A request body in `provider`'s dialect for its native test model.
 fn payload(provider: Provider, stream: bool) -> Value {
-    match provider {
-        Provider::OpenAi => json!({
+    match provider.dialect() {
+        Dialect::OpenAi => json!({
             "model": OPENAI_MODEL,
             "messages": [{"role": "user", "content": PROMPT}],
             "stream": stream,
         }),
-        Provider::Anthropic => json!({
+        Dialect::Anthropic => json!({
             "model": ANTHROPIC_MODEL,
             "max_tokens": DEFAULT_OUTPUT,
             "messages": [{"role": "user", "content": PROMPT}],
@@ -279,9 +279,9 @@ fn estimated(body: &Value) -> u64 {
 /// the OpenAI route and `x-api-key` on the Anthropic route.
 fn keyed(provider: Provider, key: &str, body: &Value) -> Request {
     let builder = Request::post(path(provider)).header(header::CONTENT_TYPE, "application/json");
-    let builder = match provider {
-        Provider::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
-        Provider::Anthropic => builder.header("x-api-key", key),
+    let builder = match provider.dialect() {
+        Dialect::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
+        Dialect::Anthropic => builder.header("x-api-key", key),
     };
     builder.body(Body::from(body.to_string())).unwrap()
 }
@@ -292,12 +292,12 @@ fn native(provider: Provider, key: &str) -> Request {
 
 /// A JSON response of `provider` reporting `input` and `output` tokens.
 fn usage(provider: Provider, input: u64, output: u64) -> String {
-    match provider {
-        Provider::OpenAi => json!({
+    match provider.dialect() {
+        Dialect::OpenAi => json!({
             "model": OPENAI_MODEL,
             "usage": {"prompt_tokens": input, "completion_tokens": output},
         }),
-        Provider::Anthropic => json!({
+        Dialect::Anthropic => json!({
             "type": "message",
             "model": ANTHROPIC_MODEL,
             "usage": {"input_tokens": input, "output_tokens": output},
@@ -308,9 +308,9 @@ fn usage(provider: Provider, input: u64, output: u64) -> String {
 
 /// A JSON response of `provider` without usage.
 fn no_usage(provider: Provider) -> String {
-    match provider {
-        Provider::OpenAi => json!({"model": OPENAI_MODEL}),
-        Provider::Anthropic => json!({"type": "message", "model": ANTHROPIC_MODEL}),
+    match provider.dialect() {
+        Dialect::OpenAi => json!({"model": OPENAI_MODEL}),
+        Dialect::Anthropic => json!({"type": "message", "model": ANTHROPIC_MODEL}),
     }
     .to_string()
 }

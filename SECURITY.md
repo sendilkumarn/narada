@@ -43,9 +43,10 @@ keys are unrestricted. Virtual keys belong to teams in organizations and carry
 route and model permissions. Virtual keys, teams, and organizations may carry
 rate, concurrency, budget, and token-quota limits (see below); static keys are
 never limited. Persistent storage is optional (see below). Static gateway keys and the
-configured provider keys (`NARADA_OPENAI_API_KEY` and
-`NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
-omitted from logs, errors, and debug output.
+configured provider keys (`NARADA_OPENAI_API_KEY`,
+`NARADA_ANTHROPIC_API_KEY`, and each custom provider's
+`NARADA_PROVIDER_<NAME>_API_KEY`) are held in memory from environment variables
+and omitted from logs, errors, and debug output.
 
 Virtual keys are stored in configuration only as SHA-256 hashes, and Narada
 never holds their key material. The hash is unsalted, which is acceptable
@@ -83,6 +84,16 @@ Plain `http://` values for `providers.openai.base_url` and
 `providers.anthropic.base_url` are accepted for local providers and testing,
 but send the provider API key unencrypted. Use `https://` for any non-local
 upstream.
+
+Custom providers (`[providers.custom.<name>]`) accept `https://` base URLs,
+or `http://` only for loopback hosts. Their keys come only from the
+environment and are never stored in the database. Their static `headers` are
+meant for non-secret values: they live in the configuration file and appear in
+every request to that provider, so do not put credentials there. Narada never
+logs header values, URLs, or keys of custom providers; startup logs name only
+the provider, its dialect, and whether it is enabled. A custom provider
+receives the same request content as a built-in provider, so declare only
+endpoints you trust with prompts and completions.
 
 ## Usage events and the usage file
 

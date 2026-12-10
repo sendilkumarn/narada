@@ -14,7 +14,7 @@ use crate::{
     access::keys::{self, Digest},
     config::ConfigError,
     limits::{Limits, Period},
-    providers::capabilities::Provider,
+    providers::{capabilities::Provider, registry::Registry},
 };
 
 /// The validated catalog: organizations with their teams and keys, model
@@ -29,12 +29,28 @@ pub(crate) struct Catalog {
 impl Catalog {
     /// Validates a whole document, including uniqueness across entities.
     /// Error paths start with `prefix`: empty for the TOML file, `"stored "`
-    /// for database rows.
+    /// for database rows. Only the built-in providers are known.
     ///
     /// # Errors
     /// Returns [`ConfigError::InvalidEntry`] naming the first invalid entry.
+    #[cfg(test)]
     pub(crate) fn from_spec(spec: CatalogSpec, prefix: &str) -> Result<Self, ConfigError> {
-        super::validate::catalog(spec, prefix).map_err(ConfigError::from)
+        Self::from_spec_with(spec, prefix, &Registry::default())
+    }
+
+    /// Validates a whole document whose deployments and price entries name
+    /// providers of `providers`; [`Self::from_spec`] knows only the
+    /// built-ins.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidEntry`] naming the first invalid entry,
+    /// including a provider that `providers` does not define.
+    pub(crate) fn from_spec_with(
+        spec: CatalogSpec,
+        prefix: &str,
+        providers: &Registry,
+    ) -> Result<Self, ConfigError> {
+        super::validate::catalog(spec, prefix, providers).map_err(ConfigError::from)
     }
 
     /// The stored form of the catalog.
@@ -133,37 +149,6 @@ impl RouteName {
         match self {
             Self::ChatCompletions => "chat_completions",
             Self::Messages => "messages",
-        }
-    }
-}
-
-/// The provider of a deployment or price entry.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum DeploymentProvider {
-    OpenAi,
-    Anthropic,
-}
-
-impl DeploymentProvider {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "openai" => Some(Self::OpenAi),
-            "anthropic" => Some(Self::Anthropic),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-        }
-    }
-
-    pub(crate) fn provider(self) -> Provider {
-        match self {
-            Self::OpenAi => Provider::OpenAi,
-            Self::Anthropic => Provider::Anthropic,
         }
     }
 }
@@ -418,7 +403,7 @@ impl Model {
                 .deployments
                 .iter()
                 .map(|deployment| DeploymentSpec {
-                    provider: deployment.provider.as_str().to_owned(),
+                    provider: deployment.provider.name().to_owned(),
                     model: deployment.model.clone(),
                     priority: i64::from(deployment.priority),
                     weight: i64::from(deployment.weight),
@@ -430,14 +415,14 @@ impl Model {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Deployment {
-    pub(super) provider: DeploymentProvider,
+    pub(super) provider: Provider,
     pub(super) model: String,
     pub(super) priority: u8,
     pub(super) weight: u16,
 }
 
 impl Deployment {
-    pub(crate) fn provider(&self) -> DeploymentProvider {
+    pub(crate) fn provider(&self) -> Provider {
         self.provider
     }
 
@@ -458,7 +443,7 @@ impl Deployment {
 /// (USD per million tokens × 10⁶).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PricingEntry {
-    pub(super) provider: DeploymentProvider,
+    pub(super) provider: Provider,
     pub(super) model: String,
     pub(super) effective_from: SystemTime,
     pub(super) input: u64,
@@ -468,7 +453,7 @@ pub(crate) struct PricingEntry {
 }
 
 impl PricingEntry {
-    pub(crate) fn provider(&self) -> DeploymentProvider {
+    pub(crate) fn provider(&self) -> Provider {
         self.provider
     }
 
@@ -505,7 +490,7 @@ impl PricingEntry {
     pub(crate) fn to_spec(&self) -> PricingSpec {
         let price = |picodollars: u64| format_millionths(u128::from(picodollars));
         PricingSpec {
-            provider: self.provider.as_str().to_owned(),
+            provider: self.provider.name().to_owned(),
             model: self.model.clone(),
             effective_from: Timestamp::from_system_time(self.effective_from),
             input_per_million: price(self.input),

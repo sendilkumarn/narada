@@ -12,6 +12,7 @@ use super::{
         limits, pricing_key, sha256, tenant_id,
     },
 };
+use crate::providers::registry::Registry;
 
 /// Why an entity was refused. Messages never hold a value.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -144,8 +145,8 @@ pub(crate) fn key(catalog: &Catalog, team: &Team, spec: KeySpec) -> Result<Key, 
 ///
 /// # Errors
 /// Returns [`EntityError::Invalid`] for an invalid field.
-pub(crate) fn model(spec: ModelSpec) -> Result<Model, EntityError> {
-    Ok(validate::model("", spec)?)
+pub(crate) fn model(spec: ModelSpec, providers: &Registry) -> Result<Model, EntityError> {
+    Ok(validate::model("", spec, providers)?)
 }
 
 /// Validates an alias that must not exist yet.
@@ -155,7 +156,7 @@ pub(crate) fn model(spec: ModelSpec) -> Result<Model, EntityError> {
 /// [`EntityError::Conflict`] for an alias name already in the catalog.
 #[cfg(test)]
 pub(crate) fn new_model(catalog: &Catalog, spec: ModelSpec) -> Result<Model, EntityError> {
-    let model = model(spec)?;
+    let model = model(spec, &Registry::default())?;
     if catalog.model(&model.name).is_some() {
         return conflict("a model alias with this name already exists");
     }
@@ -168,8 +169,12 @@ pub(crate) fn new_model(catalog: &Catalog, spec: ModelSpec) -> Result<Model, Ent
 /// Returns [`EntityError::Invalid`] for an invalid field and
 /// [`EntityError::Conflict`] for an entry with the same provider, model, and
 /// `effective_from`, or a full price list.
-pub(crate) fn pricing(catalog: &Catalog, spec: PricingSpec) -> Result<PricingEntry, EntityError> {
-    let entry = validate::pricing_entry("", spec)?;
+pub(crate) fn pricing(
+    catalog: &Catalog,
+    spec: PricingSpec,
+    providers: &Registry,
+) -> Result<PricingEntry, EntityError> {
+    let entry = validate::pricing_entry("", spec, providers)?;
     if catalog
         .pricing()
         .iter()

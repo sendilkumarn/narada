@@ -35,7 +35,9 @@ use crate::{
     },
     metering::sink::UsageSink,
     observability::metrics::Metrics,
-    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
+    providers::{
+        Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi, registry::Registry,
+    },
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
     storage::{Settings, Storage, testing::TempDir, usage::DatabaseWriter},
@@ -187,7 +189,8 @@ impl Harness {
     /// catalog, seeds spend from stored usage, and attaches the usage writer.
     async fn open(dir: TempDir, upstream: Upstream, anthropic: bool) -> Self {
         let storage = Storage::open(&Self::path(&dir), Settings::default()).unwrap();
-        let stored: Stored = rows::load(storage.load_catalog().unwrap()).unwrap();
+        let stored: Stored =
+            rows::load(storage.load_catalog().unwrap(), &Registry::default()).unwrap();
         let snapshot = Snapshot::build(stored.catalog.clone(), breaker()).unwrap();
         seed(
             &storage,
@@ -199,11 +202,9 @@ impl Harness {
         .unwrap();
         let live = Live::swappable(snapshot);
         let enablement = move |provider| match provider {
-            crate::catalog::DeploymentProvider::Anthropic if !anthropic => {
-                ProviderEnablement::Disabled {
-                    missing_settings: "NARADA_ANTHROPIC_API_KEY",
-                }
-            }
+            Provider::Anthropic if !anthropic => ProviderEnablement::Disabled {
+                missing_settings: "NARADA_ANTHROPIC_API_KEY",
+            },
             _ => ProviderEnablement::Enabled,
         };
         let metrics = Arc::new(Metrics::default());
@@ -212,6 +213,7 @@ impl Harness {
             live.clone(),
             stored,
             AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
+            Registry::default(),
             enablement,
             Arc::clone(&metrics),
         ));
@@ -251,6 +253,7 @@ impl Harness {
             } else {
                 vec![Provider::OpenAi]
             },
+            custom_providers: Vec::new(),
         });
         let inference = Inference::from_live(
             GatewayKeys::new([GATEWAY_KEY]),
