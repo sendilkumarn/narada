@@ -8,7 +8,7 @@ use std::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::metering::{Outcome, Usage};
+use crate::metering::{Outcome, Usage, pricing::Picodollars};
 
 const EVENT_TYPE: &str = "usage";
 const EVENT_VERSION: u32 = 1;
@@ -37,6 +37,8 @@ pub(crate) struct UsageEvent {
     pub(crate) outcome: Outcome,
     pub(crate) usage: Option<Usage>,
     pub(crate) cost_usd: Option<String>,
+    /// The exact cost behind `cost_usd`.
+    pub(crate) cost: Option<Picodollars>,
     pub(crate) pricing_version: Option<SystemTime>,
 }
 
@@ -250,6 +252,7 @@ mod tests {
                 cache_write_tokens: 4,
             }),
             cost_usd: Some("0.000215".to_owned()),
+            cost: Some(215_000_000),
             pricing_version: Some(at(NEW_YEAR, 0)),
         }
     }
@@ -274,6 +277,7 @@ mod tests {
             outcome: Outcome::Incomplete,
             usage: None,
             cost_usd: None,
+            cost: None,
             pricing_version: None,
         }
     }

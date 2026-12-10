@@ -39,10 +39,17 @@ pub(crate) struct FileSettings {
     pub(crate) queue_capacity: usize,
 }
 
+/// Another destination for usage events, such as the database (Milestone
+/// 9). `record` runs on request paths: it must never block or wait.
+pub(crate) trait UsageRecorder: Send + Sync {
+    fn record(&self, event: &UsageEvent);
+}
+
 /// Where usage events go. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct UsageSink {
     file: Option<FileQueue>,
+    recorder: Option<Arc<dyn UsageRecorder>>,
 }
 
 #[derive(Clone)]
@@ -61,7 +68,10 @@ pub(crate) struct UsageWriter {
 impl UsageSink {
     /// Logs events without a usage file.
     pub(crate) fn log_only() -> Self {
-        Self { file: None }
+        Self {
+            file: None,
+            recorder: None,
+        }
     }
 
     /// Opens the usage file (create and append, mode `0600` on Unix) and
@@ -80,8 +90,16 @@ impl UsageSink {
                 sender,
                 drops: Arc::clone(&drops),
             }),
+            recorder: None,
         };
         Ok((sink, UsageWriter { stop, task, drops }))
+    }
+
+    /// Also hands every event to `recorder`.
+    #[allow(dead_code, reason = "wired up by the Milestone 9 server")]
+    pub(crate) fn with_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     /// Logs the event and, with a usage file, queues its JSON line. Never
@@ -89,6 +107,9 @@ impl UsageSink {
     /// counted.
     pub(crate) fn emit(&self, event: &UsageEvent) {
         event.log();
+        if let Some(recorder) = &self.recorder {
+            recorder.record(event);
+        }
         let Some(file) = &self.file else {
             return;
         };
@@ -400,6 +421,7 @@ mod tests {
             outcome: Outcome::Completed,
             usage: Some(Usage::default()),
             cost_usd: None,
+            cost: None,
             pricing_version: None,
         }
     }
@@ -444,6 +466,7 @@ mod tests {
                 sender,
                 drops: Arc::default(),
             }),
+            recorder: None,
         };
         (sink, receiver)
     }

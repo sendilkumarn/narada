@@ -311,6 +311,7 @@ impl Draft {
             outcome,
             usage: extracted.usage,
             cost_usd: priced.map(|priced| format_usd(priced.cost)),
+            cost: priced.map(|priced| priced.cost),
             pricing_version: priced.map(|priced| priced.effective_from),
         };
         attempt.meter.sink.emit(&event);

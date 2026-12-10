@@ -1,9 +1,15 @@
 //! Narada's executable and management HTTP endpoints.
 
 mod access;
+#[allow(dead_code)]
+mod admin;
 mod auth;
+#[allow(dead_code)]
+mod catalog;
 mod cli;
 mod config;
+#[allow(dead_code)]
+mod control;
 mod error;
 mod limits;
 mod metering;
@@ -12,6 +18,8 @@ mod routes;
 mod routing;
 mod server;
 mod shutdown;
+#[allow(dead_code)]
+mod storage;
 mod telemetry;
 mod translate;
 mod transport;
