@@ -182,6 +182,11 @@ pub(crate) struct ModelSpec {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) deployments: Vec<DeploymentSpec>,
+    /// `priority` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rules: Vec<RuleSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -193,6 +198,40 @@ pub(crate) struct DeploymentSpec {
     pub(crate) priority: i64,
     #[serde(default = "default_deployment_weight")]
     pub(crate) weight: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tags: Vec<String>,
+}
+
+/// A routing rule of a model alias.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RuleSpec {
+    #[serde(default)]
+    pub(crate) when: WhenSpec,
+    #[serde(default)]
+    pub(crate) require_tags: Vec<String>,
+}
+
+/// The conditions of a routing rule; every present one must match.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WhenSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) organization: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) team: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) key_id: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) header: Option<HeaderConditionSpec>,
+}
+
+/// A request header condition: `name` starts with `x-narada-route-`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HeaderConditionSpec {
+    pub(crate) name: String,
+    pub(crate) values: Vec<String>,
 }
 
 fn default_deployment_weight() -> i64 {

@@ -1,6 +1,8 @@
-//! Alias table, eligibility, weighted ordering, and attempt sequencing (sections 4 and 5).
+//! Alias table, eligibility, strategy ordering, and attempt sequencing
+//! (Milestone 5, sections 4 and 5; Milestone 12, sections 4 and 5).
 
 use std::{
+    cmp::Ordering as CmpOrdering,
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -10,9 +12,17 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::providers::capabilities::{Dialect, Operation, Provider};
+use crate::{
+    metering::pricing::Picodollars,
+    providers::capabilities::{Dialect, Operation, Provider},
+};
 
-use super::breaker::{Breaker, BreakerSettings, BreakerState, Permit};
+use super::{
+    breaker::{Breaker, BreakerSettings, BreakerState, Permit},
+    rules::{Requester, Rule, first_match},
+    stats::DeploymentStats,
+    strategy::Strategy,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DeploymentSpec {
@@ -20,13 +30,46 @@ pub(crate) struct DeploymentSpec {
     pub(crate) model: String,
     pub(crate) priority: u8,
     pub(crate) weight: u16,
+    pub(crate) tags: Vec<String>,
 }
 
-/// Built at startup and on each configuration swap, with breakers shared per
-/// (provider, model).
+/// An alias's deployments, strategy, and rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AliasSpec {
+    pub(crate) deployments: Vec<DeploymentSpec>,
+    pub(crate) strategy: Strategy,
+    pub(crate) rules: Vec<Rule>,
+}
+
+impl From<Vec<DeploymentSpec>> for AliasSpec {
+    /// A `priority` alias without rules.
+    fn from(deployments: Vec<DeploymentSpec>) -> Self {
+        Self {
+            deployments,
+            strategy: Strategy::Priority,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// Built at startup and on each configuration swap, with breakers and
+/// statistics shared per (provider, model).
 pub(crate) struct AliasTable {
-    aliases: HashMap<String, Vec<Deployment>>,
+    aliases: HashMap<String, Alias>,
     breaker: BreakerSettings,
+}
+
+struct Alias {
+    deployments: Vec<Deployment>,
+    strategy: Strategy,
+    rules: Vec<Rule>,
+}
+
+/// The state shared by every deployment of one (provider, model).
+#[derive(Clone)]
+struct Shared {
+    breaker: Breaker,
+    stats: Arc<DeploymentStats>,
 }
 
 #[derive(Clone)]
@@ -35,7 +78,9 @@ pub(crate) struct Deployment {
     pub(crate) model: Arc<str>,
     priority: u8,
     weight: u16,
+    tags: Arc<[String]>,
     pub(crate) breaker: Breaker,
+    pub(crate) stats: Arc<DeploymentStats>,
 }
 
 impl Deployment {
@@ -47,65 +92,105 @@ impl Deployment {
     }
 }
 
+/// A routing rule matched, but no deployment of the alias carries its tags.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("no deployment matches the routing rules")]
+pub(crate) struct NoDeployment;
+
+impl Alias {
+    /// The deployments the applied rule admits, all when none applies.
+    fn admitted(&self, rule: Option<usize>) -> impl Iterator<Item = &Deployment> {
+        let rule = rule.and_then(|index| self.rules.get(index));
+        self.deployments
+            .iter()
+            .filter(move |deployment| rule.is_none_or(|rule| rule.admits(&deployment.tags)))
+    }
+}
+
 impl AliasTable {
-    pub(crate) fn new(
-        aliases: Vec<(String, Vec<DeploymentSpec>)>,
+    pub(crate) fn new<S: Into<AliasSpec>>(
+        aliases: Vec<(String, S)>,
         breaker: BreakerSettings,
     ) -> Self {
         Self::build(aliases, breaker, HashMap::new())
     }
 
     /// Builds the table for a new configuration with the same breaker
-    /// settings. A (provider, model) keeps its breaker state when some alias
-    /// keeps a deployment of it; otherwise its breaker starts closed. Plans
-    /// and permits from this table keep working, and outcomes recorded on a
-    /// kept breaker count in the new table.
-    pub(crate) fn reconfigure(&self, aliases: Vec<(String, Vec<DeploymentSpec>)>) -> Self {
+    /// settings. A (provider, model) keeps its breaker state and statistics
+    /// when some alias keeps a deployment of it; otherwise its breaker
+    /// starts closed and its statistics empty. Plans and permits from this
+    /// table keep working, and outcomes and samples recorded on kept state
+    /// count in the new table.
+    pub(crate) fn reconfigure<S: Into<AliasSpec>>(&self, aliases: Vec<(String, S)>) -> Self {
+        let aliases: Vec<(String, AliasSpec)> = aliases
+            .into_iter()
+            .map(|(name, spec)| (name, spec.into()))
+            .collect();
         let mut kept = HashMap::new();
-        for (alias, specs) in &aliases {
+        for (alias, spec) in &aliases {
             let Some(previous) = self.aliases.get(alias) else {
                 continue;
             };
-            for spec in specs {
-                if let Some(deployment) = previous.iter().find(|deployment| {
+            for spec in &spec.deployments {
+                if let Some(deployment) = previous.deployments.iter().find(|deployment| {
                     deployment.provider == spec.provider && *deployment.model == *spec.model
                 }) {
                     kept.entry((deployment.provider, deployment.model.clone()))
-                        .or_insert_with(|| deployment.breaker.clone());
+                        .or_insert_with(|| Shared {
+                            breaker: deployment.breaker.clone(),
+                            stats: Arc::clone(&deployment.stats),
+                        });
                 }
             }
         }
         Self::build(aliases, self.breaker, kept)
     }
 
-    /// Builds the table, starting from `breakers` and adding a closed breaker
-    /// for every other (provider, model).
-    fn build(
-        aliases: Vec<(String, Vec<DeploymentSpec>)>,
+    /// Builds the table, starting from `shared` and adding a closed breaker
+    /// and empty statistics for every other (provider, model).
+    fn build<S: Into<AliasSpec>>(
+        aliases: Vec<(String, S)>,
         breaker: BreakerSettings,
-        mut breakers: HashMap<(Provider, Arc<str>), Breaker>,
+        mut shared: HashMap<(Provider, Arc<str>), Shared>,
     ) -> Self {
         let aliases = aliases
             .into_iter()
-            .map(|(alias, specs)| {
-                let deployments = specs
+            .map(|(alias, spec)| {
+                let AliasSpec {
+                    deployments,
+                    strategy,
+                    rules,
+                } = spec.into();
+                let deployments = deployments
                     .into_iter()
                     .map(|spec| {
                         let model: Arc<str> = spec.model.into();
-                        let breaker = breakers
+                        let state = shared
                             .entry((spec.provider, model.clone()))
-                            .or_insert_with(|| Breaker::new(breaker))
+                            .or_insert_with(|| Shared {
+                                breaker: Breaker::new(breaker),
+                                stats: Arc::default(),
+                            })
                             .clone();
                         Deployment {
                             provider: spec.provider,
                             model,
                             priority: spec.priority,
                             weight: spec.weight,
-                            breaker,
+                            tags: spec.tags.into(),
+                            breaker: state.breaker,
+                            stats: state.stats,
                         }
                     })
                     .collect();
-                (alias, deployments)
+                (
+                    alias,
+                    Alias {
+                        deployments,
+                        strategy,
+                        rules,
+                    },
+                )
             })
             .collect();
         Self { aliases, breaker }
@@ -115,13 +200,17 @@ impl AliasTable {
         self.aliases.is_empty()
     }
 
+    fn deployments(&self) -> impl Iterator<Item = &Deployment> {
+        self.aliases
+            .values()
+            .flat_map(|alias| alias.deployments.iter())
+    }
+
     /// The open breakers of `provider`'s deployments, counting each
     /// (provider, model) once since aliases share its breaker.
     pub(crate) fn open_breakers(&self, provider: Provider) -> usize {
         let mut models: Vec<&str> = self
-            .aliases
-            .values()
-            .flatten()
+            .deployments()
             .filter(|deployment| {
                 deployment.provider == provider && deployment.breaker.state() == BreakerState::Open
             })
@@ -136,29 +225,57 @@ impl AliasTable {
         self.aliases.contains_key(alias)
     }
 
+    /// The strategy of `alias`.
+    pub(crate) fn strategy(&self, alias: &str) -> Option<Strategy> {
+        self.aliases.get(alias).map(|alias| alias.strategy)
+    }
+
     /// Returns whether any alias has a deployment eligible for the operation.
     pub(crate) fn serves(&self, operation: Operation) -> bool {
-        self.aliases
-            .values()
-            .flatten()
+        self.deployments()
             .any(|deployment| deployment.serves(operation))
     }
 
-    /// The provider and model of each deployment of `alias` eligible for the
-    /// operation, whatever its breaker state.
+    /// The zero-based index of the first rule of `alias` that matches
+    /// `requester`, if any.
+    ///
+    /// # Errors
+    /// [`NoDeployment`] when a rule matches but no deployment of the alias
+    /// carries all of its tags.
+    pub(crate) fn select(
+        &self,
+        alias: &str,
+        requester: &Requester<'_>,
+    ) -> Result<Option<usize>, NoDeployment> {
+        let Some(entry) = self.aliases.get(alias) else {
+            return Ok(None);
+        };
+        let rule = first_match(&entry.rules, requester);
+        if rule.is_some() && entry.admitted(rule).next().is_none() {
+            return Err(NoDeployment);
+        }
+        Ok(rule)
+    }
+
+    /// The provider and model of each deployment of `alias` that the rule
+    /// admits and that is eligible for the operation, whatever its breaker
+    /// state.
     pub(crate) fn eligible_models(
         &self,
         alias: &str,
+        rule: Option<usize>,
         operation: Operation,
     ) -> impl Iterator<Item = (Provider, &str)> {
         self.aliases
             .get(alias)
             .into_iter()
-            .flatten()
+            .flat_map(move |alias| alias.admitted(rule))
             .filter(move |deployment| deployment.serves(operation))
             .map(|deployment| (deployment.provider, &*deployment.model))
     }
 
+    /// Plans a `priority` order without a rule.
+    #[cfg(test)]
     pub(crate) fn plan(
         &self,
         alias: &str,
@@ -166,11 +283,25 @@ impl AliasTable {
         rng: &mut impl Rng,
         max_attempts: u32,
     ) -> Result<Plan, PlanError> {
-        let mut eligible = self
-            .aliases
-            .get(alias)
-            .ok_or(PlanError::UnknownAlias)?
-            .iter()
+        self.plan_for(alias, None, operation, rng, max_attempts, |_, _| None)
+    }
+
+    /// Plans the attempts of one request to `alias` under the applied
+    /// `rule`, in the order of the alias strategy. `cost` estimates the
+    /// request's cost on a (provider, model), `None` when unpriced; only the
+    /// `cost` strategy calls it.
+    pub(crate) fn plan_for(
+        &self,
+        alias: &str,
+        rule: Option<usize>,
+        operation: Operation,
+        rng: &mut impl Rng,
+        max_attempts: u32,
+        cost: impl Fn(Provider, &str) -> Option<Picodollars>,
+    ) -> Result<Plan, PlanError> {
+        let entry = self.aliases.get(alias).ok_or(PlanError::UnknownAlias)?;
+        let mut eligible = entry
+            .admitted(rule)
             .filter(|deployment| deployment.serves(operation))
             .peekable();
         if eligible.peek().is_none() {
@@ -184,11 +315,7 @@ impl AliasTable {
         if deployments.is_empty() {
             return Err(PlanError::NoneAvailable);
         }
-
-        deployments.sort_by_key(|deployment| deployment.priority);
-        for group in deployments.chunk_by_mut(|a, b| a.priority == b.priority) {
-            order_by_weight(group, rng);
-        }
+        order(entry.strategy, &mut deployments, rng, cost);
 
         Ok(Plan {
             deployments,
@@ -198,6 +325,88 @@ impl AliasTable {
             attempts_by_deployment: HashMap::new(),
         })
     }
+}
+
+/// Orders `deployments`, given in configuration order, by `strategy`.
+/// Statistics are read once, so concurrent updates cannot break the sort.
+fn order(
+    strategy: Strategy,
+    deployments: &mut Vec<Deployment>,
+    rng: &mut impl Rng,
+    cost: impl Fn(Provider, &str) -> Option<Picodollars>,
+) {
+    match strategy {
+        Strategy::Priority => {
+            deployments.sort_by_key(|deployment| deployment.priority);
+            for group in deployments.chunk_by_mut(|a, b| a.priority == b.priority) {
+                order_by_weight(group, rng);
+            }
+        }
+        Strategy::LeastLatency => {
+            sort_by_snapshot(
+                deployments,
+                |deployment| (deployment.stats.latency_ms(), deployment.priority),
+                |(a, a_priority), (b, b_priority)| match (a, b) {
+                    // Unsampled deployments keep their configuration order.
+                    (None, None) => CmpOrdering::Equal,
+                    (None, Some(_)) => CmpOrdering::Less,
+                    (Some(_), None) => CmpOrdering::Greater,
+                    (Some(a), Some(b)) => a.total_cmp(b).then(a_priority.cmp(b_priority)),
+                },
+            );
+        }
+        Strategy::LeastInFlight => {
+            let mut keyed: Vec<_> = deployments
+                .drain(..)
+                .map(|deployment| {
+                    (
+                        (deployment.stats.in_flight(), deployment.priority),
+                        deployment,
+                    )
+                })
+                .collect();
+            keyed.sort_by_key(|(key, _)| *key);
+            for group in keyed.chunk_by(|(a, _), (b, _)| a == b) {
+                let start = deployments.len();
+                deployments.extend(group.iter().map(|(_, deployment)| deployment.clone()));
+                order_by_weight(&mut deployments[start..], rng);
+            }
+        }
+        Strategy::Cost => {
+            sort_by_snapshot(
+                deployments,
+                |deployment| {
+                    (
+                        cost(deployment.provider, &deployment.model),
+                        deployment.priority,
+                    )
+                },
+                |(a, a_priority), (b, b_priority)| {
+                    let by_cost = match (a, b) {
+                        (Some(a), Some(b)) => a.cmp(b),
+                        (Some(_), None) => CmpOrdering::Less,
+                        (None, Some(_)) => CmpOrdering::Greater,
+                        (None, None) => CmpOrdering::Equal,
+                    };
+                    by_cost.then(a_priority.cmp(b_priority))
+                },
+            );
+        }
+    }
+}
+
+/// Stable-sorts `deployments` by a key computed once per deployment.
+fn sort_by_snapshot<K>(
+    deployments: &mut Vec<Deployment>,
+    key: impl Fn(&Deployment) -> K,
+    compare: impl Fn(&K, &K) -> CmpOrdering,
+) {
+    let mut keyed: Vec<_> = deployments
+        .drain(..)
+        .map(|deployment| (key(&deployment), deployment))
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| compare(a, b));
+    deployments.extend(keyed.into_iter().map(|(_, deployment)| deployment));
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -356,6 +565,7 @@ mod tests {
             model: model.to_owned(),
             priority,
             weight,
+            tags: Vec::new(),
         }
     }
 
@@ -407,7 +617,7 @@ mod tests {
 
     #[test]
     fn alias_lookup_and_operation_eligibility() {
-        assert!(AliasTable::new(Vec::new(), settings()).is_empty());
+        assert!(AliasTable::new(Vec::<(String, AliasSpec)>::new(), settings()).is_empty());
         let openai = table(vec![spec(Provider::OpenAi, "openai-model", 0, 1)]);
         assert!(!openai.is_empty());
         assert!(openai.contains(ALIAS));
@@ -583,6 +793,7 @@ mod tests {
 
     fn states(table: &AliasTable, alias: &str) -> Vec<(String, BreakerState)> {
         table.aliases[alias]
+            .deployments
             .iter()
             .map(|deployment| (deployment.model.to_string(), deployment.breaker.state()))
             .collect()
@@ -666,7 +877,12 @@ mod tests {
             .unwrap();
         assert_eq!(probe.deployment.model.as_ref(), "kept");
         assert_eq!(states(&new, ALIAS)[0].1, BreakerState::HalfOpen);
-        assert!(new.aliases[ALIAS][0].breaker.try_acquire().is_none());
+        assert!(
+            new.aliases[ALIAS].deployments[0]
+                .breaker
+                .try_acquire()
+                .is_none()
+        );
         assert_eq!(
             probe.permit.record(Outcome::Final),
             Some(Transition::Closed)
@@ -698,5 +914,368 @@ mod tests {
         )]);
         assert_eq!(states(&new, "added")[0].1, BreakerState::Closed);
         assert_eq!(states(&old, ALIAS)[0].1, BreakerState::Open);
+    }
+
+    fn tagged(provider: Provider, model: &str, priority: u8, tags: &[&str]) -> DeploymentSpec {
+        DeploymentSpec {
+            tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+            ..spec(provider, model, priority, 1)
+        }
+    }
+
+    fn with_strategy(strategy: Strategy, deployments: Vec<DeploymentSpec>) -> AliasTable {
+        AliasTable::new(
+            vec![(
+                ALIAS.to_owned(),
+                AliasSpec {
+                    deployments,
+                    strategy,
+                    rules: Vec::new(),
+                },
+            )],
+            settings(),
+        )
+    }
+
+    fn deployment<'a>(table: &'a AliasTable, model: &str) -> &'a Deployment {
+        table.aliases[ALIAS]
+            .deployments
+            .iter()
+            .find(|deployment| &*deployment.model == model)
+            .unwrap()
+    }
+
+    fn sample(table: &AliasTable, model: &str, millis: u64) {
+        deployment(table, model)
+            .stats
+            .record_latency(Duration::from_millis(millis));
+    }
+
+    /// The order of every attempt of a plan with enough attempts for each
+    /// deployment once.
+    fn order_of(
+        table: &AliasTable,
+        rule: Option<usize>,
+        rng: &mut impl Rng,
+        cost: impl Fn(Provider, &str) -> Option<Picodollars>,
+    ) -> Vec<String> {
+        let mut plan = table.plan_for(ALIAS, rule, CHAT, rng, 16, cost).unwrap();
+        let count = plan.deployments.len();
+        (0..count)
+            .map(|_| plan.next_attempt().unwrap().deployment.model.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn least_latency_puts_unsampled_first_then_ascending_average_then_priority() {
+        let table = with_strategy(
+            Strategy::LeastLatency,
+            vec![
+                spec(Provider::OpenAi, "slow", 0, 1),
+                spec(Provider::OpenAi, "unsampled-low-priority", 9, 1),
+                spec(Provider::OpenAi, "fast-second-tier", 1, 1),
+                spec(Provider::OpenAi, "unsampled", 0, 1),
+                spec(Provider::OpenAi, "fast-first-tier", 0, 1),
+            ],
+        );
+        sample(&table, "slow", 900);
+        sample(&table, "fast-second-tier", 100);
+        sample(&table, "fast-first-tier", 100);
+        // No random draws: the order is deterministic.
+        assert_eq!(
+            order_of(&table, None, &mut Scripted::new([]), |_, _| None),
+            [
+                "unsampled-low-priority",
+                "unsampled",
+                "fast-first-tier",
+                "fast-second-tier",
+                "slow",
+            ]
+        );
+        // The moving average follows new samples.
+        for _ in 0..20 {
+            sample(&table, "slow", 10);
+        }
+        let mut plan = table
+            .plan_for(ALIAS, None, CHAT, &mut Scripted::new([]), 16, |_, _| None)
+            .unwrap();
+        plan.next_attempt();
+        plan.next_attempt();
+        assert_eq!(
+            plan.next_attempt().unwrap().deployment.model.as_ref(),
+            "slow"
+        );
+    }
+
+    #[test]
+    fn least_in_flight_orders_by_attempts_then_priority_then_weight() {
+        let table = with_strategy(
+            Strategy::LeastInFlight,
+            vec![
+                spec(Provider::OpenAi, "busy", 0, 1),
+                spec(Provider::OpenAi, "idle-second-tier", 1, 1),
+                spec(Provider::OpenAi, "idle-a", 0, 1),
+                spec(Provider::OpenAi, "idle-b", 0, 3),
+            ],
+        );
+        let _busy = deployment(&table, "busy").stats.start();
+        // idle-a and idle-b tie: one draw from total weight 4 picks idle-b
+        // (ticket 1 falls in its weight).
+        assert_eq!(
+            order_of(&table, None, &mut Scripted::new([1]), |_, _| None),
+            ["idle-b", "idle-a", "idle-second-tier", "busy"]
+        );
+        assert_eq!(
+            order_of(&table, None, &mut Scripted::new([0]), |_, _| None),
+            ["idle-a", "idle-b", "idle-second-tier", "busy"]
+        );
+        // Weighted draws follow the configured ratio.
+        let mut rng = Seeded(0x9e37_79b9);
+        let mut first_b = 0;
+        for _ in 0..4_000 {
+            first_b += u32::from(order_of(&table, None, &mut rng, |_, _| None)[0] == "idle-b");
+        }
+        assert!((2_700..=3_300).contains(&first_b), "{first_b}");
+
+        // In-flight attempts end when their guard drops.
+        let guards: Vec<_> = ["idle-a", "idle-b", "idle-second-tier"]
+            .into_iter()
+            .flat_map(|model| {
+                let stats = &deployment(&table, model).stats;
+                [stats.start(), stats.start()]
+            })
+            .collect();
+        assert_eq!(
+            order_of(&table, None, &mut Seeded(7), |_, _| None)[0],
+            "busy"
+        );
+        drop(guards);
+        assert_eq!(deployment(&table, "idle-a").stats.in_flight(), 0);
+    }
+
+    #[test]
+    fn cost_orders_ascending_with_unpriced_last_and_ties_by_priority() {
+        let table = with_strategy(
+            Strategy::Cost,
+            vec![
+                spec(Provider::OpenAi, "unpriced-first-tier", 0, 1),
+                spec(Provider::OpenAi, "expensive", 0, 1),
+                spec(Provider::Anthropic, "cheap-second-tier", 1, 1),
+                spec(Provider::OpenAi, "cheap-first-tier", 0, 1),
+                spec(Provider::OpenAi, "unpriced", 0, 1),
+            ],
+        );
+        let cost = |provider: Provider, model: &str| match (provider, model) {
+            (Provider::OpenAi, "expensive") => Some(900),
+            (Provider::Anthropic, "cheap-second-tier") | (Provider::OpenAi, "cheap-first-tier") => {
+                Some(10)
+            }
+            _ => None,
+        };
+        assert_eq!(
+            order_of(&table, None, &mut Scripted::new([]), cost),
+            [
+                "cheap-first-tier",
+                "cheap-second-tier",
+                "expensive",
+                "unpriced-first-tier",
+                "unpriced",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn strategies_skip_open_breakers_and_retries_follow_the_order() {
+        let table = with_strategy(
+            Strategy::LeastLatency,
+            vec![
+                spec(Provider::OpenAi, "fastest", 0, 1),
+                spec(Provider::OpenAi, "middle", 0, 1),
+                spec(Provider::OpenAi, "slowest", 0, 1),
+            ],
+        );
+        sample(&table, "fastest", 1);
+        sample(&table, "middle", 50);
+        sample(&table, "slowest", 500);
+        // The fastest deployment fails and opens its breaker.
+        let mut plan = table
+            .plan_for(ALIAS, None, CHAT, &mut Scripted::new([]), 3, |_, _| None)
+            .unwrap();
+        let first = plan.next_attempt().unwrap();
+        assert_eq!(first.deployment.model.as_ref(), "fastest");
+        assert_eq!(
+            first.permit.record(Outcome::Retryable),
+            Some(Transition::Opened)
+        );
+        // The retry takes the next deployment in strategy order.
+        let retry = plan.next_attempt().unwrap();
+        assert_eq!(retry.deployment.model.as_ref(), "middle");
+        assert_eq!(retry.number, 2);
+        drop(retry);
+
+        assert_eq!(
+            order_of(&table, None, &mut Scripted::new([]), |_, _| None),
+            ["middle", "slowest"]
+        );
+    }
+
+    #[test]
+    fn statistics_carry_over_swaps_like_breakers() {
+        let old = with_strategy(
+            Strategy::LeastInFlight,
+            vec![
+                spec(Provider::OpenAi, "kept", 0, 1),
+                spec(Provider::OpenAi, "removed", 0, 1),
+            ],
+        );
+        sample(&old, "kept", 40);
+        let in_flight = deployment(&old, "kept").stats.start();
+        sample(&old, "removed", 7);
+
+        let new = old.reconfigure(vec![(
+            ALIAS.to_owned(),
+            AliasSpec {
+                deployments: vec![
+                    spec(Provider::OpenAi, "kept", 3, 2),
+                    spec(Provider::Anthropic, "removed", 0, 1),
+                ],
+                strategy: Strategy::LeastLatency,
+                rules: Vec::new(),
+            },
+        )]);
+        assert_eq!(new.strategy(ALIAS), Some(Strategy::LeastLatency));
+        let kept = &deployment(&new, "kept").stats;
+        assert_eq!(kept.latency_ms(), Some(40.0));
+        assert_eq!(kept.in_flight(), 1);
+        // Another provider is another deployment.
+        assert_eq!(deployment(&new, "removed").stats.latency_ms(), None);
+        // An attempt started before the swap ends in the new table.
+        drop(in_flight);
+        assert_eq!(kept.in_flight(), 0);
+    }
+
+    fn ruled() -> AliasTable {
+        let rule = |organization: &str, tags: &[&str]| Rule {
+            organizations: Some(vec![organization.to_owned()]),
+            teams: None,
+            key_ids: None,
+            header: None,
+            require_tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+        };
+        AliasTable::new(
+            vec![(
+                ALIAS.to_owned(),
+                AliasSpec {
+                    deployments: vec![
+                        tagged(Provider::OpenAi, "us", 0, &["us"]),
+                        tagged(Provider::Anthropic, "eu-anthropic", 1, &["eu", "gpu"]),
+                        tagged(Provider::OpenAi, "eu-openai", 2, &["eu"]),
+                    ],
+                    strategy: Strategy::Priority,
+                    rules: vec![
+                        rule("globex", &["eu", "gpu"]),
+                        rule("acme", &["eu"]),
+                        rule("initech", &["apac"]),
+                    ],
+                },
+            )],
+            settings(),
+        )
+    }
+
+    fn requester<'a>(headers: &'a axum::http::HeaderMap, organization: &'a str) -> Requester<'a> {
+        Requester {
+            organization: Some(organization),
+            team: Some("team"),
+            key_id: Some("key"),
+            headers,
+        }
+    }
+
+    #[test]
+    fn rules_restrict_plans_estimates_and_fail_without_tagged_deployments() {
+        let table = ruled();
+        let headers = axum::http::HeaderMap::new();
+        assert_eq!(
+            table.select(ALIAS, &requester(&headers, "acme")),
+            Ok(Some(1))
+        );
+        assert_eq!(
+            table.select(ALIAS, &requester(&headers, "globex")),
+            Ok(Some(0))
+        );
+        assert_eq!(table.select(ALIAS, &requester(&headers, "other")), Ok(None));
+        assert_eq!(
+            table.select(ALIAS, &requester(&headers, "initech")),
+            Err(NoDeployment)
+        );
+        assert_eq!(
+            table.select("missing", &requester(&headers, "initech")),
+            Ok(None)
+        );
+
+        let mut rng = Scripted::new([]);
+        assert_eq!(
+            order_of(&table, Some(1), &mut rng, |_, _| None),
+            ["eu-anthropic", "eu-openai"]
+        );
+        assert_eq!(
+            order_of(&table, None, &mut rng, |_, _| None),
+            ["us", "eu-anthropic", "eu-openai"]
+        );
+        let models = |rule, operation| -> Vec<String> {
+            table
+                .eligible_models(ALIAS, rule, operation)
+                .map(|(_, model)| model.to_owned())
+                .collect()
+        };
+        assert_eq!(models(Some(0), CHAT), ["eu-anthropic"]);
+        assert_eq!(models(Some(1), Operation::Messages), ["eu-anthropic"]);
+        assert_eq!(models(None, CHAT).len(), 3);
+
+        // The rule's deployments may not serve the route.
+        let plan = |rule| {
+            table
+                .plan_for(
+                    ALIAS,
+                    rule,
+                    Operation::Messages,
+                    &mut Scripted::new([]),
+                    1,
+                    |_, _| None,
+                )
+                .err()
+        };
+        assert_eq!(plan(Some(0)), None);
+        let us_only = AliasTable::new(
+            vec![(
+                ALIAS.to_owned(),
+                AliasSpec {
+                    deployments: vec![tagged(Provider::OpenAi, "us", 0, &["us"])],
+                    strategy: Strategy::Cost,
+                    rules: vec![Rule {
+                        organizations: Some(vec!["acme".to_owned()]),
+                        teams: None,
+                        key_ids: None,
+                        header: None,
+                        require_tags: vec!["us".to_owned()],
+                    }],
+                },
+            )],
+            settings(),
+        );
+        assert_eq!(
+            us_only
+                .plan_for(
+                    ALIAS,
+                    Some(0),
+                    Operation::Messages,
+                    &mut Scripted::new([]),
+                    1,
+                    |_, _| None
+                )
+                .err(),
+            Some(PlanError::NotEligible)
+        );
     }
 }

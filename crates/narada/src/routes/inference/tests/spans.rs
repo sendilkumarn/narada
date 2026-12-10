@@ -48,7 +48,7 @@ fn gateway(address: SocketAddr) -> Router {
             upstreams(&[(Provider::OpenAi, address)], DEADLINE),
             123,
             AliasTable::new(
-                Vec::new(),
+                Vec::<(String, crate::routing::plan::AliasSpec)>::new(),
                 BreakerSettings {
                     failure_threshold: 5,
                     cooldown: Duration::from_secs(30),

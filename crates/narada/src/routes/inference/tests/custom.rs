@@ -84,6 +84,7 @@ fn gateway(upstream: (Adapter, Transport), meter: Arc<Meter>) -> Router {
                 model: UPSTREAM_MODEL.to_owned(),
                 priority: 0,
                 weight: 1,
+                tags: Vec::new(),
             }],
         )],
         BreakerSettings {

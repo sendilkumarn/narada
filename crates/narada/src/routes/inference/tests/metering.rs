@@ -187,7 +187,7 @@ impl Upstreams {
             (Provider::OpenAi, self.openai.local_addr().unwrap()),
             (Provider::Anthropic, self.anthropic.local_addr().unwrap()),
         ];
-        let deployments = ["gpt-test-first", "gpt-test-second"]
+        let deployments: Vec<DeploymentSpec> = ["gpt-test-first", "gpt-test-second"]
             .into_iter()
             .enumerate()
             .map(|(priority, model)| DeploymentSpec {
@@ -195,6 +195,7 @@ impl Upstreams {
                 model: model.to_owned(),
                 priority: u8::try_from(priority).unwrap(),
                 weight: 1,
+                tags: Vec::new(),
             })
             .collect();
         let aliases = AliasTable::new(
@@ -563,7 +564,7 @@ async fn routed_fallback(
         virtual_key(),
         json!({
             "route": "chat_completions", "provider": "openai", "mode": "native",
-            "alias": ALIAS, "deployment_model": "gpt-test-first",
+            "alias": ALIAS, "deployment_model": "gpt-test-first", "rule": null,
             "model": null, "status": 503, "stream": false, "outcome": "incomplete",
             "usage": null, "cost_usd": null, "pricing_version": null,
         }),
@@ -571,6 +572,7 @@ async fn routed_fallback(
     let mut completed = openai_event(false);
     completed["alias"] = json!(ALIAS);
     completed["deployment_model"] = json!("gpt-test-second");
+    completed["rule"] = Value::Null;
     let second = assert_event(&events[1], &request_id, 2, virtual_key(), completed);
     assert_ne!(first, second);
     (request_id, vec![first, second])

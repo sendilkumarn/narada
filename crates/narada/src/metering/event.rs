@@ -30,6 +30,9 @@ pub(crate) struct UsageEvent {
     pub(crate) alias: Option<Arc<str>>,
     /// Present only on routed attempts.
     pub(crate) deployment_model: Option<Arc<str>>,
+    /// The zero-based index of the applied routing rule; serialized on
+    /// routed attempts only, as `null` when no rule applied.
+    pub(crate) rule: Option<u32>,
     /// The model the provider reported, never the client's model string.
     pub(crate) model: Option<String>,
     pub(crate) status: u16,
@@ -62,6 +65,8 @@ struct Line<'a> {
     alias: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deployment_model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<Option<u32>>,
     model: Option<&'a str>,
     status: u16,
     stream: bool,
@@ -108,6 +113,7 @@ impl UsageEvent {
             mode: self.mode,
             alias: self.alias.as_deref(),
             deployment_model: self.deployment_model.as_deref(),
+            rule: self.alias.as_ref().map(|_| self.rule),
             model: self.model.as_deref(),
             status: self.status,
             stream: self.stream,
@@ -143,6 +149,7 @@ impl UsageEvent {
             mode = self.mode,
             alias = self.alias.as_deref(),
             deployment_model = self.deployment_model.as_deref(),
+            rule = self.rule,
             model = self.model.as_deref(),
             status = self.status,
             stream = self.stream,
@@ -241,6 +248,7 @@ mod tests {
             mode: "translated",
             alias: Some(Arc::from("fast")),
             deployment_model: Some(Arc::from("claude-haiku-5-5")),
+            rule: Some(1),
             model: Some("claude-haiku-5-5".to_owned()),
             status: 200,
             stream: true,
@@ -271,6 +279,7 @@ mod tests {
             mode: "native",
             alias: None,
             deployment_model: None,
+            rule: None,
             model: None,
             status: 502,
             stream: false,
@@ -292,7 +301,8 @@ mod tests {
                 r#""attempt_id":"fedcba98-7654-4321-8fed-cba987654321","attempt":2,"#,
                 r#""key_id":"search-prod","organization":"acme","team":"search","#,
                 r#""route":"chat_completions","provider":"anthropic","mode":"translated","#,
-                r#""alias":"fast","deployment_model":"claude-haiku-5-5","model":"claude-haiku-5-5","#,
+                r#""alias":"fast","deployment_model":"claude-haiku-5-5","rule":1,"#,
+                r#""model":"claude-haiku-5-5","#,
                 r#""status":200,"stream":true,"outcome":"completed","#,
                 r#""usage":{"input_tokens":12,"output_tokens":40,"cache_read_tokens":3,"cache_write_tokens":4},"#,
                 r#""cost_usd":"0.000215","pricing_version":"2026-01-01T00:00:00Z"}"#,
@@ -442,6 +452,7 @@ mod tests {
                 "mode": "translated",
                 "alias": "fast",
                 "deployment_model": "claude-haiku-5-5",
+                "rule": 1,
                 "model": "claude-haiku-5-5",
                 "status": 200,
                 "stream": true,

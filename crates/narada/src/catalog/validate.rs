@@ -6,8 +6,8 @@ use std::{collections::HashSet, time::SystemTime};
 
 use super::{
     spec::{
-        CatalogSpec, DeploymentSpec, KeySpec, LimitsSpec, ModelSpec, OrganizationSpec, PricingSpec,
-        TeamSpec, Timestamp,
+        CatalogSpec, DeploymentSpec, HeaderConditionSpec, KeySpec, LimitsSpec, ModelSpec,
+        OrganizationSpec, PricingSpec, RuleSpec, TeamSpec, Timestamp,
     },
     types::{
         Allowlists, Catalog, Deployment, Key, Model, Organization, PricingEntry, RouteName, Team,
@@ -19,6 +19,10 @@ use crate::{
     limits::{Limits, Period},
     metering::pricing::Picodollars,
     providers::{capabilities::Provider, registry::Registry},
+    routing::{
+        rules::{HeaderCondition, ROUTE_HEADER_PREFIX, Rule},
+        strategy::Strategy,
+    },
 };
 
 /// The most organizations in a catalog, teams in an organization, and keys
@@ -39,6 +43,18 @@ pub(crate) const BUDGET_EXPECTED: &str =
 pub(crate) const PERIOD_EXPECTED: &str = "daily, monthly, or total";
 pub(crate) const PRICE_EXPECTED: &str =
     "a decimal string from 0 to 1000000 with at most 6 fractional digits";
+pub(crate) const TAG_EXPECTED: &str = "1 to 32 characters from a-z, 0-9, '-', or '_'";
+pub(crate) const ROUTE_HEADER_EXPECTED: &str =
+    "x-narada-route- followed by 1 to 48 characters from a-z, 0-9, or '-'";
+pub(crate) const HEADER_VALUE_EXPECTED: &str = "1 to 256 visible ASCII characters";
+/// The most tags on a deployment and required by a rule.
+const MAX_TAGS: usize = 16;
+/// The most rules of an alias.
+const MAX_RULES: usize = 32;
+/// The most ids in one rule condition.
+const MAX_RULE_IDS: usize = 1000;
+/// The most values of a rule's header condition.
+const MAX_HEADER_VALUES: usize = 32;
 /// The largest budget, 1000000000 USD, in millionths of a dollar.
 const MAX_BUDGET_MICRODOLLARS: u64 = 1_000_000_000_000_000;
 pub(crate) const PICODOLLARS_PER_MICRODOLLAR: Picodollars = 1_000_000;
@@ -354,11 +370,156 @@ pub(super) fn deployments(
                 .ok()
                 .filter(|value| (1..=1000).contains(value))
                 .ok_or_else(|| invalid("weight", "an integer from 1 to 1000"))?;
+            let tags = tags(
+                &format!("{deployments_path}[{index}].tags"),
+                deployment.tags,
+                0,
+                "at most 16 tags",
+            )?;
             Ok(Deployment {
                 provider,
                 model: deployment.model,
                 priority,
                 weight,
+                tags,
+            })
+        })
+        .collect()
+}
+
+/// Validates the tag list at `path`: at least `min` and at most 16 unique
+/// tags.
+fn tags(
+    path: &str,
+    tags: Vec<String>,
+    min: usize,
+    count_expected: &'static str,
+) -> Result<Vec<String>, Invalid> {
+    if !(min..=MAX_TAGS).contains(&tags.len()) {
+        return Err(invalid(path.to_owned(), count_expected));
+    }
+    let mut seen = HashSet::with_capacity(tags.len());
+    for (index, tag) in tags.iter().enumerate() {
+        if !valid_tenancy_id(tag, 32, false) {
+            return Err(invalid(format!("{path}[{index}]"), TAG_EXPECTED));
+        }
+        if !seen.insert(tag.as_str()) {
+            return Err(invalid(format!("{path}[{index}]"), "a unique tag"));
+        }
+    }
+    Ok(tags)
+}
+
+/// Validates an optional id list of a rule condition at `path`.
+fn rule_ids(
+    path: &str,
+    ids: Option<Vec<String>>,
+    max_len: usize,
+    allow_dot: bool,
+    expected: &'static str,
+) -> Result<Option<Vec<String>>, Invalid> {
+    let Some(ids) = ids else {
+        return Ok(None);
+    };
+    if !(1..=MAX_RULE_IDS).contains(&ids.len()) {
+        return Err(invalid(path.to_owned(), "1 to 1000 ids"));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        if !valid_tenancy_id(id, max_len, allow_dot) {
+            return Err(invalid(format!("{path}[{index}]"), expected));
+        }
+    }
+    Ok(Some(ids))
+}
+
+fn header_condition(path: &str, spec: HeaderConditionSpec) -> Result<HeaderCondition, Invalid> {
+    let suffix = spec
+        .name
+        .strip_prefix(ROUTE_HEADER_PREFIX)
+        .unwrap_or_default();
+    let name = (1..=48)
+        .contains(&suffix.len())
+        .then_some(())
+        .filter(|()| {
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+        .and_then(|()| axum::http::HeaderName::from_bytes(spec.name.as_bytes()).ok())
+        .ok_or_else(|| invalid(join(path, "name"), ROUTE_HEADER_EXPECTED))?;
+    let values_path = join(path, "values");
+    if !(1..=MAX_HEADER_VALUES).contains(&spec.values.len()) {
+        return Err(invalid(values_path, "1 to 32 values"));
+    }
+    for (index, value) in spec.values.iter().enumerate() {
+        if !(1..=256).contains(&value.len()) || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(invalid(
+                format!("{values_path}[{index}]"),
+                HEADER_VALUE_EXPECTED,
+            ));
+        }
+    }
+    Ok(HeaderCondition {
+        name,
+        values: spec.values,
+    })
+}
+
+/// Validates the rules of the alias at `path`.
+fn rules(path: &str, rules: Vec<RuleSpec>) -> Result<Vec<Rule>, Invalid> {
+    let rules_path = join(path, "rules");
+    if rules.len() > MAX_RULES {
+        return Err(invalid(rules_path, "at most 32 rules"));
+    }
+    rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let path = format!("{rules_path}[{index}]");
+            let when_path = join(&path, "when");
+            let when = rule.when;
+            if when.organization.is_none()
+                && when.team.is_none()
+                && when.key_id.is_none()
+                && when.header.is_none()
+            {
+                return Err(invalid(
+                    when_path,
+                    "at least one of organization, team, key_id, or header",
+                ));
+            }
+            Ok(Rule {
+                organizations: rule_ids(
+                    &join(&when_path, "organization"),
+                    when.organization,
+                    64,
+                    false,
+                    TENANT_ID_EXPECTED,
+                )?,
+                teams: rule_ids(
+                    &join(&when_path, "team"),
+                    when.team,
+                    64,
+                    false,
+                    TENANT_ID_EXPECTED,
+                )?,
+                key_ids: rule_ids(
+                    &join(&when_path, "key_id"),
+                    when.key_id,
+                    128,
+                    true,
+                    KEY_ID_EXPECTED,
+                )?,
+                header: when
+                    .header
+                    .map(|header| header_condition(&join(&when_path, "header"), header))
+                    .transpose()?,
+                require_tags: tags(
+                    &join(&path, "require_tags"),
+                    rule.require_tags,
+                    1,
+                    "1 to 16 tags",
+                )?,
             })
         })
         .collect()
@@ -368,9 +529,20 @@ pub(super) fn deployments(
 pub(super) fn model(path: &str, spec: ModelSpec, providers: &Registry) -> Result<Model, Invalid> {
     model_name(path, &spec.name)?;
     let deployments = deployments(path, spec.deployments, providers)?;
+    let strategy = spec
+        .strategy
+        .map(|value| {
+            Strategy::parse(&value)
+                .ok_or_else(|| invalid(join(path, "strategy"), Strategy::EXPECTED))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let rules = rules(path, spec.rules)?;
     Ok(Model {
         name: spec.name,
         deployments,
+        strategy,
+        rules,
     })
 }
 

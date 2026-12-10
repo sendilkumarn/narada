@@ -329,10 +329,15 @@ disabled = true
 
 [[models]]
 name = "fast"
+strategy = "least_in_flight"
 [[models.deployments]]
 provider = "openai"
 model = "gpt-test"
 weight = 3
+tags = ["eu"]
+[[models.rules]]
+when = { team = ["search"], header = { name = "x-narada-route-region", values = ["eu"] } }
+require_tags = ["eu"]
 
 [[pricing]]
 provider = "openai"

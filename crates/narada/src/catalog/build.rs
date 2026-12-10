@@ -15,7 +15,7 @@ use crate::{
     limits::{Limits, Scope},
     metering::pricing::{Price, PriceEntry},
     providers::capabilities::{Operation, Provider},
-    routing::plan::DeploymentSpec,
+    routing::plan::{AliasSpec, DeploymentSpec},
 };
 
 /// A validated allowlist that the policy cannot represent. Validation makes
@@ -102,7 +102,7 @@ fn rules(routes: Option<&[RouteName]>, models: Option<&[String]>) -> Option<Rule
 }
 
 /// The alias table's specs, in catalog order.
-pub(crate) fn alias_specs(catalog: &Catalog) -> Vec<(String, Vec<DeploymentSpec>)> {
+pub(crate) fn alias_specs(catalog: &Catalog) -> Vec<(String, AliasSpec)> {
     catalog
         .models()
         .iter()
@@ -115,9 +115,17 @@ pub(crate) fn alias_specs(catalog: &Catalog) -> Vec<(String, Vec<DeploymentSpec>
                     model: deployment.model().to_owned(),
                     priority: deployment.priority(),
                     weight: deployment.weight(),
+                    tags: deployment.tags().to_vec(),
                 })
                 .collect();
-            (model.name().to_owned(), deployments)
+            (
+                model.name().to_owned(),
+                AliasSpec {
+                    deployments,
+                    strategy: model.strategy(),
+                    rules: model.rules().to_vec(),
+                },
+            )
         })
         .collect()
 }
