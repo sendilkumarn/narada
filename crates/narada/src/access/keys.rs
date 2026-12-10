@@ -45,10 +45,8 @@ pub(crate) fn parse_hex(hex: &str) -> Option<Digest> {
         return None;
     }
     let mut output = [0; 32];
-    for (slot, pair) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-        let [high, low] = pair else {
-            return None;
-        };
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (slot, [high, low]) in output.iter_mut().zip(pairs) {
         *slot = (nibble(*high)? << 4) | nibble(*low)?;
     }
     Some(output)
