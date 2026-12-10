@@ -174,6 +174,11 @@ trace export. The implemented modules preserve clear boundaries:
   - `admin::status`: The status endpoint and the `/metrics` handler.
   - `admin::dashboard`: See below.
   A response layer adds `nosniff` and `no-store` to every admin response.
+- `webhooks` (Milestone 12): `[[webhooks]]` settings (`webhooks::config`) and,
+  per webhook, a bounded queue and one worker (`webhooks::delivery`) that
+  batches, signs, and delivers events with retries over its own `Transport`.
+  It implements the usage sink's `UsageRecorder` and the control service's
+  `AuditPublisher`; neither producer knows about webhooks or waits for them.
 - `server`: Listener binding and startup stay in `server`; the connection loop
   lives in `server::connection`, described below.
 - `observability`: Metrics and traces with no HTTP-route knowledge of their
@@ -285,6 +290,17 @@ with request and attempt identifiers and the principal, and price them with
 versioned TOML pricing so costs stay attributable to the applicable rules. The
 per-attempt completion hook reconciles reservations with metered usage.
 Coordinated limits across processes are planned.
+
+Webhooks (`webhooks/`, Milestone 12) stream usage and audit events to operator
+receivers. They are fed through narrow interfaces: the usage sink fans events
+out to `UsageRecorder`s (the database writer and the webhooks), and the
+control service hands each audit event to an `AuditPublisher` only after its
+change has committed. Producers only offer events to one bounded queue per
+webhook. One worker task per webhook batches events of one type by size or
+`flush_millis`, signs each attempt with HMAC-SHA256 (`ring`), and sends one
+batch at a time over the shared hyper/rustls transport, retrying with capped
+exponential backoff. Queues drain within the shutdown grace period, alongside
+the usage writers; drops are counted in metrics and logged with rate limiting.
 
 ### Connection layer
 

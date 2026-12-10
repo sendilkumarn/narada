@@ -75,6 +75,12 @@ const LIMITS: [&str; 4] = [
 ];
 const DENIALS: [Denial; 2] = [Denial::Route, Denial::Model];
 const SINKS: [UsageSinkKind; 2] = [UsageSinkKind::File, UsageSinkKind::Database];
+const WEBHOOK_RESULTS: [WebhookResult; 4] = [
+    WebhookResult::Success,
+    WebhookResult::Retried,
+    WebhookResult::Rejected,
+    WebhookResult::Failed,
+];
 
 /// The listener that served a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +133,49 @@ impl UsageSinkKind {
             Self::File => "file",
             Self::Database => "database",
         }
+    }
+}
+
+/// How a webhook delivery attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebhookResult {
+    /// The receiver answered `2xx`.
+    Success,
+    /// The attempt failed and the batch will be sent again.
+    Retried,
+    /// The receiver answered a permanent `4xx`; the batch was dropped.
+    Rejected,
+    /// Retries ran out (or shutdown's deadline came); the batch was dropped.
+    Failed,
+}
+
+impl WebhookResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Retried => "retried",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The counters of one configured webhook.
+#[derive(Default)]
+pub(crate) struct WebhookCounters {
+    deliveries: [AtomicU64; WEBHOOK_RESULTS.len()],
+    dropped: AtomicU64,
+}
+
+impl WebhookCounters {
+    pub(crate) fn delivery(&self, result: WebhookResult) {
+        self.deliveries[result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts events dropped from the queue or with a failed batch.
+    pub(crate) fn dropped(&self, events: usize) {
+        self.dropped
+            .fetch_add(u64::try_from(events).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 }
 
@@ -299,6 +348,8 @@ pub(crate) struct Metrics {
     permission_denials: [AtomicU64; DENIALS.len()],
     usage_drops: [AtomicU64; SINKS.len()],
     catalog_swaps: AtomicU64,
+    /// Configured webhooks by name, registered at startup.
+    webhooks: Mutex<BTreeMap<Arc<str>, Arc<WebhookCounters>>>,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -325,6 +376,7 @@ impl Default for Metrics {
             permission_denials: Default::default(),
             usage_drops: Default::default(),
             catalog_swaps: AtomicU64::new(0),
+            webhooks: Mutex::default(),
         }
     }
 }
@@ -448,6 +500,12 @@ impl Metrics {
 
     pub(crate) fn catalog_swapped(&self) {
         self.catalog_swaps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counters of the webhook `name` (a configured name), registering
+    /// it on first use.
+    pub(crate) fn webhook(&self, name: &str) -> Arc<WebhookCounters> {
+        Arc::clone(lock(&self.webhooks).entry(Arc::from(name)).or_default())
     }
 
     /// Renders every metric. `open_breakers` counts the open circuit
@@ -707,6 +765,43 @@ impl Metrics {
             "narada_catalog_swaps_total {}",
             load(&self.catalog_swaps)
         );
+
+        let webhooks: Vec<_> = lock(&self.webhooks)
+            .iter()
+            .map(|(name, counters)| (Arc::clone(name), Arc::clone(counters)))
+            .collect();
+        if !webhooks.is_empty() {
+            family(
+                &mut out,
+                "narada_webhook_deliveries_total",
+                "counter",
+                "Webhook delivery attempts, by webhook and result.",
+            );
+            for (name, counters) in &webhooks {
+                for result in WEBHOOK_RESULTS {
+                    sample(
+                        &mut out,
+                        "narada_webhook_deliveries_total",
+                        &[("webhook", name), ("result", result.as_str())],
+                        load(&counters.deliveries[result as usize]),
+                    );
+                }
+            }
+            family(
+                &mut out,
+                "narada_webhook_events_dropped_total",
+                "counter",
+                "Webhook events dropped from a full queue or with a failed batch, by webhook.",
+            );
+            for (name, counters) in &webhooks {
+                sample(
+                    &mut out,
+                    "narada_webhook_events_dropped_total",
+                    &[("webhook", name)],
+                    load(&counters.dropped),
+                );
+            }
+        }
         out
     }
 }
@@ -846,6 +941,44 @@ mod tests {
             .as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn webhook_families_appear_once_webhooks_are_registered() {
+        let metrics = Metrics::default();
+        let counters = metrics.webhook("billing");
+        assert!(Arc::ptr_eq(&counters, &metrics.webhook("billing")));
+        counters.delivery(WebhookResult::Success);
+        counters.delivery(WebhookResult::Retried);
+        counters.delivery(WebhookResult::Retried);
+        counters.dropped(3);
+        let text = render(&metrics);
+        for (series, expected) in [
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="success"}"#,
+                "1",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="retried"}"#,
+                "2",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="rejected"}"#,
+                "0",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="failed"}"#,
+                "0",
+            ),
+            (
+                r#"narada_webhook_events_dropped_total{webhook="billing"}"#,
+                "3",
+            ),
+        ] {
+            assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
+        }
+        assert_eq!(text.matches("# TYPE narada_webhook_").count(), 2);
+        assert!(!render(&Metrics::default()).contains("narada_webhook_"));
     }
 
     #[test]

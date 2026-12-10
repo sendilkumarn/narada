@@ -38,8 +38,20 @@ use crate::{
     },
     config::{AdminKey, ProviderEnablement},
     observability::metrics::Metrics,
-    storage::{Storage, StorageError, audit::AuditRecord, catalog::Change, millis},
+    storage::{
+        Storage, StorageError,
+        audit::{AuditEvent, AuditRecord},
+        catalog::Change,
+        millis,
+    },
 };
+
+/// Receives each audit event once its change has committed, such as the
+/// webhooks. `publish` runs while changes are serialized: it must never
+/// block or wait.
+pub(crate) trait AuditPublisher: Send + Sync {
+    fn publish(&self, event: &AuditEvent);
+}
 
 /// The message of a key whose hash is taken. It is the same whether the
 /// hash belongs to a virtual key or to an admin key, so that the response
@@ -171,6 +183,7 @@ pub(crate) struct Control {
     changes: Mutex<()>,
     view: RwLock<Arc<View>>,
     metrics: Arc<Metrics>,
+    audit: Option<Arc<dyn AuditPublisher>>,
 }
 
 impl Control {
@@ -197,7 +210,14 @@ impl Control {
             changes: Mutex::new(()),
             view: RwLock::new(Arc::new(view)),
             metrics,
+            audit: None,
         }
+    }
+
+    /// Also hands every committed change's audit event to `publisher`.
+    pub(crate) fn with_audit_publisher(mut self, publisher: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = Some(publisher);
+        self
     }
 
     pub(crate) fn storage(&self) -> &Storage {
@@ -692,6 +712,7 @@ impl Control {
             target_id: target_id.clone(),
             fields: fields.iter().map(|&field| field.to_owned()).collect(),
         };
+        let audit_fields = self.audit.is_some().then(|| record.fields.clone());
         let applied = self
             .storage
             .run(move |storage| storage.apply(changes, record))
@@ -746,13 +767,27 @@ impl Control {
         self.metrics.catalog_swapped();
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
 
-        let target_id = target_id.or_else(|| pricing_id.map(|id| id.to_string()));
+        let target_id = target_id
+            .or_else(|| pricing_id.map(|id| id.to_string()))
+            .unwrap_or_default();
         tracing::info!(
             actor,
             action,
-            target = format!("{target_type}/{}", target_id.unwrap_or_default()),
+            target = format!("{target_type}/{target_id}"),
             "Admin change"
         );
+        // Only a committed change reaches the publisher, with its stored id.
+        if let (Some(publisher), Some(fields)) = (&self.audit, audit_fields) {
+            publisher.publish(&AuditEvent {
+                id: applied.audit_id,
+                timestamp_ms,
+                actor: actor.to_owned(),
+                action: action.to_owned(),
+                target_type: target_type.to_owned(),
+                target_id,
+                fields,
+            });
+        }
         Ok(Committed {
             view: next,
             pricing_id,
@@ -772,4 +807,97 @@ fn level_fields(routes: bool, models: bool, limits: bool) -> Vec<&'static str> {
 /// A serialized spec. Serializing spec types cannot fail in practice.
 fn json(spec: Result<String, serde_json::Error>) -> Result<String, ControlError> {
     spec.map_err(|_| ControlError::Internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Mutex as StdMutex, time::Duration};
+
+    use super::*;
+    use crate::{routing::breaker::BreakerSettings, storage::testing::TempDir};
+
+    /// Records published events with the newest stored audit row at the
+    /// moment of publishing, which shows the change had committed.
+    struct Recorder {
+        storage: Storage,
+        published: StdMutex<Vec<(AuditEvent, Vec<AuditEvent>)>>,
+    }
+
+    impl AuditPublisher for Recorder {
+        fn publish(&self, event: &AuditEvent) {
+            let stored = self.storage.audit_page(1, None).unwrap();
+            self.published.lock().unwrap().push((event.clone(), stored));
+        }
+    }
+
+    fn organization(id: &str) -> OrganizationSpec {
+        serde_json::from_value(serde_json::json!({"id": id, "routes": ["messages"]})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn audit_events_are_published_only_after_a_commit() {
+        let dir = TempDir::new();
+        let storage = dir.open();
+        let stored = rows::load(storage.load_catalog().unwrap()).unwrap();
+        let snapshot = Snapshot::build(
+            stored.catalog.clone(),
+            BreakerSettings {
+                failure_threshold: 1,
+                cooldown: Duration::from_secs(1),
+            },
+        )
+        .unwrap();
+        let recorder = Arc::new(Recorder {
+            storage: storage.clone(),
+            published: StdMutex::default(),
+        });
+        let control = Arc::new(
+            Control::new(
+                storage.clone(),
+                Live::swappable(snapshot),
+                stored,
+                AdminKeys::from_tokens(&[]),
+                |_| ProviderEnablement::Enabled,
+                Arc::new(Metrics::default()),
+            )
+            .with_audit_publisher(Arc::clone(&recorder) as Arc<dyn AuditPublisher>),
+        );
+
+        control
+            .create_organization(Arc::from("ops"), organization("acme"))
+            .await
+            .unwrap();
+        // Failed changes commit nothing and publish nothing.
+        assert!(matches!(
+            control
+                .create_organization(Arc::from("ops"), organization("acme"))
+                .await,
+            Err(ControlError::Entity(_))
+        ));
+        assert!(matches!(
+            control
+                .delete_organization(Arc::from("ops"), "missing".to_owned())
+                .await,
+            Err(ControlError::NotFound)
+        ));
+        control
+            .delete_organization(Arc::from("ci"), "acme".to_owned())
+            .await
+            .unwrap();
+
+        let published = recorder.published.lock().unwrap();
+        assert_eq!(published.len(), 2);
+        for (event, stored) in published.iter() {
+            // The event is the stored row, which existed when it was published.
+            assert_eq!(stored.as_slice(), std::slice::from_ref(event));
+        }
+        let all = storage.audit_page(10, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(published[0].0, all[1]);
+        assert_eq!(published[1].0, all[0]);
+        assert_eq!(published[0].0.action, "organization.create");
+        assert_eq!(published[0].0.target_id, "acme");
+        assert_eq!(published[0].0.fields, ["routes"]);
+        assert_eq!(published[1].0.actor, "ci");
+    }
 }

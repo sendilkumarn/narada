@@ -39,6 +39,7 @@ use crate::{
     shutdown,
     storage::{self, Storage, retention::RetentionTask, usage::DatabaseWriter},
     transport::{Transport, TransportSettings},
+    webhooks::Webhooks,
 };
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -75,6 +76,11 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     log_catalog(&snapshot);
     let (sink, writers) =
         configure_metering(&config, storage.as_ref(), snapshot.catalog(), &metrics)?;
+    let webhooks = Webhooks::start(&config.webhooks, &metrics)?;
+    let sink = match webhooks.usage_recorder() {
+        Some(recorder) => sink.with_recorder(recorder),
+        None => sink,
+    };
     let retention = match (&storage, config.storage().usage_retention_days()) {
         (Some(storage), Some(days)) => {
             Some(storage.spawn_retention(Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)))
@@ -94,6 +100,10 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
                 |provider| config.enablement(provider),
                 Arc::clone(&metrics),
             );
+            let control = match webhooks.audit_publisher() {
+                Some(publisher) => control.with_audit_publisher(publisher),
+                None => control,
+            };
             (live, Some(Arc::new(control)))
         }
         _ => (Live::fixed(snapshot), None),
@@ -179,7 +189,11 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
             Err(_) => tracing::warn!("Admin shutdown deadline reached"),
         }
     }
-    writers.shutdown(retention, deadline).await;
+    // No more usage or audit events arrive once both servers have stopped.
+    tokio::join!(
+        writers.shutdown(retention, deadline),
+        webhooks.shutdown(deadline)
+    );
     if let Some(traces) = traces {
         traces.shutdown(deadline).await;
     }

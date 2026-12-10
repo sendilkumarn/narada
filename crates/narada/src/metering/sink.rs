@@ -52,7 +52,7 @@ pub(crate) trait UsageRecorder: Send + Sync {
 #[derive(Clone)]
 pub(crate) struct UsageSink {
     file: Option<FileQueue>,
-    recorder: Option<Arc<dyn UsageRecorder>>,
+    recorders: Vec<Arc<dyn UsageRecorder>>,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -74,7 +74,7 @@ impl UsageSink {
     pub(crate) fn log_only() -> Self {
         Self {
             file: None,
-            recorder: None,
+            recorders: Vec::new(),
             metrics: None,
         }
     }
@@ -95,15 +95,16 @@ impl UsageSink {
                 sender,
                 drops: Arc::clone(&drops),
             }),
-            recorder: None,
+            recorders: Vec::new(),
             metrics: None,
         };
         Ok((sink, UsageWriter { stop, task, drops }))
     }
 
-    /// Also hands every event to `recorder`.
+    /// Also hands every event to `recorder`, after any recorders added
+    /// before it.
     pub(crate) fn with_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
-        self.recorder = Some(recorder);
+        self.recorders.push(recorder);
         self
     }
 
@@ -118,7 +119,7 @@ impl UsageSink {
     /// counted.
     pub(crate) fn emit(&self, event: &UsageEvent) {
         event.log();
-        if let Some(recorder) = &self.recorder {
+        for recorder in &self.recorders {
             recorder.record(event);
         }
         let Some(file) = &self.file else {
@@ -162,9 +163,10 @@ impl UsageWriter {
     }
 }
 
-/// Counts dropped file events and rate-limits warnings about them.
+/// Counts dropped events and rate-limits warnings about them: at most one
+/// warning per minute, each reporting the drops since the last one.
 #[derive(Debug, Default)]
-struct Drops {
+pub(crate) struct Drops {
     /// Drops not yet reported.
     pending: u64,
     last_warning: Option<Instant>,
@@ -172,8 +174,14 @@ struct Drops {
 
 impl Drops {
     /// Records one drop and returns the count to report, if a warning is due.
-    fn record(&mut self, now: Instant) -> Option<u64> {
-        self.pending = self.pending.saturating_add(1);
+    pub(crate) fn record(&mut self, now: Instant) -> Option<u64> {
+        self.record_many(1, now)
+    }
+
+    /// Records `count` drops and returns the count to report, if a warning
+    /// is due.
+    pub(crate) fn record_many(&mut self, count: u64, now: Instant) -> Option<u64> {
+        self.pending = self.pending.saturating_add(count);
         let due = self
             .last_warning
             .is_none_or(|last| now.saturating_duration_since(last) >= DROP_WARNING_INTERVAL);
@@ -185,7 +193,7 @@ impl Drops {
     }
 
     /// Returns and clears the unreported drops, if any.
-    fn take_pending(&mut self) -> Option<u64> {
+    pub(crate) fn take_pending(&mut self) -> Option<u64> {
         let pending = std::mem::take(&mut self.pending);
         (pending > 0).then_some(pending)
     }
@@ -480,7 +488,7 @@ mod tests {
                 sender,
                 drops: Arc::default(),
             }),
-            recorder: None,
+            recorders: Vec::new(),
             metrics: None,
         };
         (sink, receiver)

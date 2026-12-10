@@ -162,6 +162,39 @@ Rejections log only the request ID, key ID, the level that rejected, and the
 limit code. Configured limit values and counters are not logged at `info`, and
 limit responses do not reveal them.
 
+## Webhooks
+
+Webhooks send usage events (identifiers, models, token counts, and costs) and
+audit events (actors, actions, targets, and field names) to the configured
+URLs. They never contain prompts, completions, or key material, but they reveal
+tenant activity and spend, so send them only to receivers you control. URLs
+must be `https`, except `http` to a loopback host for local receivers and
+testing. Narada never logs webhook URLs, secrets, or response bodies.
+
+Each delivery is signed with HMAC-SHA256 over `<timestamp>.<body>`, keyed with
+the webhook's secret, which is read only from
+`NARADA_WEBHOOK_<NAME>_SECRET` and is never accepted in the configuration
+file. Use a random secret of at least 32 characters (for example
+`openssl rand -hex 32`), give each webhook its own, and rotate it by changing
+the variable and restarting while the receiver briefly accepts both values.
+Receivers should:
+
+- verify the signature over the raw request body bytes before parsing, with a
+  constant-time comparison, and reject requests without a valid `v1=`
+  signature;
+- reject timestamps outside a replay window (5 minutes is a reasonable
+  default; keep clocks synchronized). The timestamp is set on every attempt,
+  so retries stay inside the window;
+- remember recently seen `narada-webhook-id` values for at least the replay
+  window and ignore repeats. Delivery is at least once, so a retry of an
+  accepted batch can arrive again, and a captured request can be replayed
+  within the window.
+
+Webhook queues are bounded and in memory. Events are dropped, counted, and
+logged when a queue is full, when a receiver rejects a batch, when retries run
+out, or at the shutdown deadline, and are lost on a crash. Do not treat
+webhook deliveries as a complete record; reconcile with the usage API.
+
 ## Threat model
 
 This section states what Narada's hardening is meant to withstand, and what it
