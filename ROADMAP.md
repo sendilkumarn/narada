@@ -41,13 +41,13 @@ of version 0.1.0.
 - Permissions and model access restrictions
 - Organizations, teams, and tenant isolation
 
-## Milestone 7 — Metering (implemented, in review)
+## Milestone 7 — Metering (implemented)
 
 - Token usage accounting and versioned model pricing
 - Cost calculation and usage events
 - Request and attempt identifiers
 
-## Milestone 8 — Policies and budgets
+## Milestone 8 — Policies and budgets (implemented, in review)
 
 - Rate limiting and concurrency limits
 - Budget reservations and reconciliation

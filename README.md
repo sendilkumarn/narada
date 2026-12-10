@@ -3,17 +3,19 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 7).** Narada provides native OpenAI
+> **Status: early development (Milestone 8).** Narada provides native OpenAI
 > Chat Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic
 > protocol translation, and model routing with aliases, weighted and priority
 > selection, retries, fallbacks, and circuit breakers over per-provider pooled
 > upstream transports. Gateway access uses virtual API keys that belong to
 > teams in organizations, with key expiry, rotation through overlapping keys,
 > and route and model permissions, alongside static gateway API keys. It is not
-> production-ready. Milestone 7 adds token usage extraction, versioned model
-> pricing, cost calculation, usage events in logs and an optional rotating
-> file, and attempt IDs; rate limits, concurrency limits, and budgets are still
-> planned. See the [roadmap](ROADMAP.md).
+> production-ready. Milestone 8 adds request and token rate limits, concurrency
+> limits, budgets with reservations and reconciliation, and token quotas per
+> organization, team, and key, on top of Milestone 7 metering (token usage,
+> versioned pricing, cost, and usage events). Limit state is in memory per
+> process; the control plane and persistence are still planned. See the
+> [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -26,8 +28,8 @@ authentication with static and virtual keys, route and model permissions,
 provider-specific error dialects, native OpenAI Chat
 Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
 translation, and model routing with aliases, retries, fallbacks, and circuit
-breakers, plus token and cost metering with usage events. Rate limits and
-budgets are planned. Use this
+breakers, plus token and cost metering with usage events, and in-memory rate limits,
+concurrency limits, budgets, and token quotas. Use this
 build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
@@ -92,6 +94,7 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `metering.usage_log_max_bytes` | `NARADA_METERING_USAGE_LOG_MAX_BYTES` | `104857600` | Integer 1048576–10737418240 |
 | `metering.usage_log_max_files` | `NARADA_METERING_USAGE_LOG_MAX_FILES` | `5` | Integer 1–100 (rotated files kept) |
 | `metering.usage_queue_capacity` | `NARADA_METERING_USAGE_QUEUE_CAPACITY` | `10000` | Integer 1–1000000 |
+| `limits.default_output_tokens` | `NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS` | `4096` | Integer 1–1000000 |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -101,8 +104,8 @@ Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
 `NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
 TOML fails as an unknown field. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
-[Virtual keys](#virtual-keys)). Model pricing is also TOML only (see
-[Metering](#metering)).
+[Virtual keys](#virtual-keys)). Model pricing and limits are also TOML only (see
+[Metering](#metering) and [Limits and budgets](#limits-and-budgets)).
 
 > [!WARNING]
 > Setting a provider's `base_url` (`providers.openai.base_url`,
@@ -692,8 +695,9 @@ Narada accounts for the tokens and cost of every upstream attempt, attributes
 them to the request's principal, and emits versioned usage events to the
 structured logs and, optionally, to a bounded rotating JSONL file. It uses
 only what providers report: there are no tokenizers or token estimates, and
-costs are in USD. Limits and budgets are not implemented yet; storage and
-queries are planned for a later milestone.
+costs are in USD. Limits and budgets build on these
+costs (see [Limits and budgets](#limits-and-budgets)); storage and queries are
+planned for a later milestone.
 
 ### Pricing
 
@@ -829,6 +833,136 @@ errors log a `warn` without paths and drop the event. On shutdown the writer
 drains the queue and flushes within the shutdown grace period. Until storage
 arrives in a later milestone, the file is the record of usage; collect it with
 your own log tooling.
+
+## Limits and budgets
+
+Narada enforces request rates, token rates, concurrency, spend budgets, and
+token quotas for virtual keys, their teams, and their organizations. A request
+must fit the limits of every level that sets them. Static gateway keys are
+never limited. State is in memory per process.
+
+### Configuration
+
+Each organization, team, and key may have a `limits` table (TOML only). Every
+field is optional:
+
+```toml
+[[organizations]]
+id = "acme"
+
+[organizations.limits]
+requests_per_minute = 600
+tokens_per_minute = 200000
+max_concurrent_requests = 20
+budget_usd = "500.00"
+budget_period = "monthly"      # daily | monthly | total (default monthly)
+token_quota = 50000000
+token_quota_period = "monthly" # daily | monthly | total (default monthly)
+
+[[organizations.teams]]
+id = "search"
+
+[organizations.teams.limits]
+budget_usd = "100.00"
+budget_period = "daily"
+
+[[organizations.teams.keys]]
+id = "search-prod"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+
+[organizations.teams.keys.limits]
+requests_per_minute = 60
+max_concurrent_requests = 4
+```
+
+| Field | Bounds |
+| --- | --- |
+| `requests_per_minute` | Integer 1–1000000 |
+| `tokens_per_minute` | Integer 1–1000000000 |
+| `max_concurrent_requests` | Integer 1–100000 |
+| `budget_usd` | Decimal string greater than zero and at most 1000000000 |
+| `token_quota` | Integer 1–1000000000000 |
+
+`budget_period` and `token_quota_period` are allowed only alongside
+`budget_usd` and `token_quota`. Periods are UTC calendar days and months;
+`total` never resets. Narada rejects unknown fields and out-of-range values at
+startup with errors that name the path but not the value.
+
+### Estimates
+
+Before contacting a provider, Narada estimates the request:
+
+- Input tokens: `ceil(body_bytes / 4)` of the client request body.
+- Output tokens: the request's `max_completion_tokens` or `max_tokens` when
+  present and positive, otherwise `limits.default_output_tokens`.
+- Estimated tokens: input plus output.
+- Estimated cost: input tokens times the highest input price plus output tokens
+  times the highest output price among the pricing entries that could apply (the
+  deployments of an alias, or the requested model for a direct request). It is
+  zero when no price applies.
+
+### Admission
+
+After authentication and authorization, and before routing, Narada checks every
+level that sets limits, in the order key, team, organization. Admission is
+all-or-nothing: if any check fails, everything acquired for the request is
+released and the request is rejected without contacting a provider.
+
+- Concurrency: a slot is held until the response body finishes or is dropped,
+  or until the request fails before a response.
+- Requests and tokens per minute: token buckets whose capacity equals the
+  per-minute limit, refilled continuously at the limit divided by 60 seconds. A
+  request takes one request token and its estimated tokens; an estimate larger
+  than the capacity is clamped to the capacity.
+- Budgets and quotas: the request reserves its estimated cost and tokens in the
+  current period. Admission fails if spend, outstanding reservations, and the new
+  reservation would exceed the limit.
+
+### Reservations and reconciliation
+
+Each upstream attempt's metering completion hook reports usage and cost. When
+the request finishes, actual tokens (summed over all attempts) and actual cost
+replace the reservations in the budget and quota of the period in which the
+request was admitted. Token buckets are corrected by the difference between
+actual and estimated tokens: refunds are capped at the capacity, and overruns
+may drive a bucket negative, delaying later requests.
+
+- If an attempt's usage is unknown, its share keeps the reservation as spent. If
+  cost is unknown but tokens are known, the cost reservation is kept as spent.
+- A request that never reached a provider (for example, translation validation
+  rejected it) releases its reservations with nothing spent.
+- A request that contacted a provider but recorded no usage (for example, every
+  attempt failed in transport) keeps its estimate as spent.
+- Reservations are released exactly once, including on client disconnect.
+
+### Limit errors
+
+Rejections return `429` and never reach a provider:
+
+| Code | Message | `retry-after` |
+| --- | --- | --- |
+| `rate_limited` | `Rate limit exceeded` | Seconds until enough bucket capacity, rounded up, at least 1 |
+| `concurrency_limited` | `Too many concurrent requests` | `1` |
+| `budget_exceeded` | `Budget exceeded` | Seconds until the period ends (omitted for `total`) |
+| `quota_exceeded` | `Token quota exceeded` | Seconds until the period ends (omitted for `total`) |
+
+Responses use the route's error dialect; on `/v1/messages` the error type is
+`rate_limit_error` for all four codes.
+
+### Buffering and operation
+
+Limits that use tokens or cost (`tokens_per_minute`, `budget_usd`,
+`token_quota`) need the request body, so a route buffers it, bounded by
+`server.max_request_body_bytes`, when any configured level sets one of them.
+
+State resets on restart and is not shared across replicas, so each replica
+enforces its own copy: divide limits across replicas. Budgets are guard rails
+built on estimates and provider-reported usage, not billing records.
+
+Rejections log an `info` event `"Request limited"` with `request_id`, `key_id`,
+`level` (`key`, `team`, or `organization`), and `limit` (the code). Counter
+values and configured limits are not logged. Startup logs `"Limits configured"`
+with the number of levels that set limits, when any do.
 
 ## Docker
 

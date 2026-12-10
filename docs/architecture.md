@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–7)
+## Implemented architecture (Milestones 1–8)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -27,7 +27,7 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 7 runs
+until multiple crates have a concrete shared responsibility. Milestone 8 runs
 without a database or remote telemetry. The implemented modules preserve clear
 boundaries:
 
@@ -35,8 +35,9 @@ boundaries:
   `providers.openai`, `providers.anthropic`, `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
   `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
-  aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, and route and model
-  allowlists, validated at startup), with independent per-provider enablement.
+  aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, route and model
+  allowlists, and `limits` tables, validated at startup), `[limits]`
+  (`default_output_tokens`), with independent per-provider enablement.
   Provider and static gateway secrets are loaded only from environment
   variables and redacted in `Debug` output.
 - `access`: Gateway identity and policy with no provider knowledge:
@@ -125,9 +126,25 @@ boundaries:
   - `metering::observe`: A body wrapper that feeds the extractors while bytes
     stream to the client and emits exactly one event when the body finishes,
     fails, or is dropped, then invokes an optional per-attempt completion hook
-    (no callback is registered yet; later budget work will use it).
+    (`routes::inference` registers one to reconcile limits).
   - `metering::strip`: The filter that removes the OpenAI usage chunk from a
     stream when the client did not request usage.
+- `limits`: In-memory, per-process limits with no HTTP or provider knowledge:
+  - `limits::bucket`: Token buckets on `tokio::time::Instant` for requests and
+    tokens per minute, refilled continuously, with retry-after arithmetic.
+  - `limits::period`: UTC calendar day and month periods from `SystemTime`, and
+    `total`.
+  - `limits::ledger`: Budgets and token quotas with reservations, spend, and
+    exactly-once release.
+  - `limits::admission`: Request estimates, all-or-nothing admission across the
+    key, team, and organization levels, and the request guard that reconciles
+    and releases through drop semantics.
+  `routes::inference` computes the estimate (buffering the body when any level
+  sets token or cost limits), admits the request after authorization and before
+  routing, and attaches the guard to each attempt's `metering::observe`
+  completion hook and to the response body. The guard reconciles actual usage
+  and cost when the last attempt finishes, and releases the concurrency slot
+  when the body ends or is dropped. Rejections are `429` gateway errors.
 - `cli`: The `keys generate` and `keys hash` subcommands, which never load the
   server configuration.
 
@@ -166,7 +183,8 @@ capability declarations and validation, native OpenAI Chat Completions and
 Anthropic Messages passthrough, OpenAI-to-Anthropic protocol translation, and
 model routing with aliases, retries, fallbacks, and in-memory circuit breakers
 are implemented, as are usage metering with versioned pricing, costs, and usage
-events in logs and an optional rotating file; rate and budget policy and the
+events in logs and an optional rotating file, and in-memory per-process rate,
+concurrency, budget, and quota limits with reconciliation; persistence and the
 control plane are planned.
 
 ### Provider protocols and transport
@@ -192,12 +210,13 @@ will limit repeated attempts against failing deployments.
 
 Gateway authentication establishes the caller's identity as a principal, and
 authorization enforces route and model access across organization, team, and
-key levels. Planned policy enforcement will handle rate and concurrency limits, quotas, and budget
-reservations. Implemented usage events associate provider-reported token counts
+key levels. Implemented policy enforcement applies rate and concurrency limits, quotas, and
+budget reservations per organization, team, and key, in memory per process.
+Implemented usage events associate provider-reported token counts
 with request and attempt identifiers and the principal, and price them with
 versioned TOML pricing so costs stay attributable to the applicable rules. The
-per-attempt completion hook is the planned integration point for budget
-reconciliation.
+per-attempt completion hook reconciles reservations with metered usage.
+Coordinated limits across processes are planned.
 
 ### Storage, observability, and deployment
 

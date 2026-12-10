@@ -40,8 +40,9 @@ Gateway authentication accepts static shared keys loaded from
 accepts `Authorization: Bearer` only; the Anthropic route accepts `x-api-key`
 or `Authorization: Bearer` (with exactly one credential header present). Static
 keys are unrestricted. Virtual keys belong to teams in organizations and carry
-route and model permissions. There is no rate limiting, budget enforcement,
-or persistent key storage. Static gateway keys and the
+route and model permissions. Virtual keys, teams, and organizations may carry
+rate, concurrency, budget, and token-quota limits (see below); static keys are
+never limited. There is no persistent key or limit storage. Static gateway keys and the
 configured provider keys (`NARADA_OPENAI_API_KEY` and
 `NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
 omitted from logs, errors, and debug output.
@@ -103,3 +104,25 @@ is full, Narada drops events from the file (never from the log) and logs a
 rate-limited `"Usage events dropped"` warning, and a write error also drops the
 event. Usage is only as accurate as providers report it, and truncated or
 unparsable responses are recorded with unknown usage and cost.
+
+## Limits and budgets
+
+Rate limits, concurrency limits, budgets, and token quotas are guard rails, not
+billing. Their state (token buckets, in-flight counts, spend, and outstanding
+reservations) is held in memory per process. It resets on restart and is not
+shared across replicas, so a restart restores full allowances and each replica
+enforces its own copy of every limit. Divide limits across replicas, and use
+provider-side limits and invoices as the authoritative controls.
+
+Admission relies on conservative estimates made before the provider replies:
+input tokens are a quarter of the request body size in bytes, output tokens come
+from the request's maximum or `limits.default_output_tokens`, and cost uses the
+highest applicable price. Estimates can differ from provider-reported usage.
+Reconciliation replaces them with metered usage, but keeps the estimate as
+spent when usage is unknown, so budgets err toward rejecting rather than
+overspending. Concurrent requests can still overshoot a limit by in-flight
+usage that exceeds its estimate. Static keys bypass every limit.
+
+Rejections log only the request ID, key ID, the level that rejected, and the
+limit code. Configured limit values and counters are not logged at `info`, and
+limit responses do not reveal them.
