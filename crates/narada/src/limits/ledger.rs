@@ -67,6 +67,19 @@ impl Ledger {
         self.spent = self.spent.saturating_add(actual);
     }
 
+    /// Adds `amount` already spent in the period containing `now` (usage
+    /// recorded before this ledger existed). It counts until that period
+    /// ends. A seed for a period older than the ledger's current one is
+    /// ignored rather than rolling the ledger back.
+    pub(crate) fn seed(&mut self, amount: u128, now: SystemTime) {
+        let (key, _) = period::current(self.period, now);
+        if key < self.key {
+            return;
+        }
+        self.roll(now);
+        self.spent = self.spent.saturating_add(amount);
+    }
+
     /// Moves to the period containing `now` and returns the seconds until it
     /// ends.
     fn roll(&mut self, now: SystemTime) -> Option<u64> {
@@ -143,6 +156,40 @@ mod tests {
         ledger.settle(1, 90, 1_000, day_two);
         assert_eq!(ledger.try_reserve(20, day_two), Ok(2));
         assert_eq!(ledger.try_reserve(1, day_two), Err(Some(DAY)));
+    }
+
+    #[test]
+    fn seeds_count_as_spend_until_the_period_ends() {
+        let day_one = at(20_000 * DAY + 100);
+        let mut ledger = Ledger::new(100, Period::Daily);
+        ledger.seed(70, day_one);
+        assert_eq!(ledger.try_reserve(31, day_one), Err(Some(DAY - 100)));
+        assert_eq!(ledger.try_reserve(30, day_one), Ok(20_000));
+        // Seeds add to spend and outstanding reservations.
+        ledger.seed(1, day_one);
+        assert_eq!(ledger.try_reserve(0, day_one), Err(Some(DAY - 100)));
+        ledger.settle(20_000, 30, 0, day_one);
+        assert_eq!(ledger.try_reserve(29, day_one), Ok(20_000));
+
+        let day_two = at(20_001 * DAY);
+        assert_eq!(ledger.try_reserve(100, day_two), Ok(20_001));
+        // A seed for an older period neither counts nor rolls the ledger back.
+        ledger.seed(1_000, day_one);
+        assert_eq!(ledger.try_reserve(0, day_two), Ok(20_001));
+        ledger.settle(20_001, 100, 0, day_two);
+        assert_eq!(ledger.try_reserve(100, day_two), Ok(20_001));
+    }
+
+    #[test]
+    fn seeds_for_total_never_roll_off_and_saturate() {
+        let mut ledger = Ledger::new(1_000, Period::Total);
+        ledger.seed(995, at(0));
+        ledger.seed(1, at(4_000_000_000));
+        assert_eq!(ledger.try_reserve(5, at(4_000_000_000)), Err(None));
+        assert_eq!(ledger.try_reserve(4, at(4_000_000_000)), Ok(0));
+        ledger.seed(u128::MAX, at(0));
+        ledger.seed(u128::MAX, at(0));
+        assert_eq!(ledger.try_reserve(0, at(0)), Err(None));
     }
 
     #[test]

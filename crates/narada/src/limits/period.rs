@@ -36,6 +36,29 @@ pub(crate) fn current(period: Period, now: SystemTime) -> (u64, Option<u64>) {
     (key, Some(seconds.max(1)))
 }
 
+/// The start of the period containing `now`: midnight UTC of the current
+/// day or of the first day of the current month; `None` for `Total`, which
+/// has no start. Times before the epoch count as the epoch.
+#[allow(
+    dead_code,
+    reason = "used by storage seeding once the snapshot swap lands"
+)]
+pub(crate) fn start(period: Period, now: SystemTime) -> Option<SystemTime> {
+    let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    let day = since_epoch.as_secs() / SECONDS_PER_DAY;
+    let start_day = match period {
+        Period::Total => return None,
+        Period::Daily => day,
+        Period::Monthly => {
+            let (year, month0) = civil_from_days(day);
+            days_from_civil(year, month0)
+        }
+    };
+    UNIX_EPOCH.checked_add(Duration::from_secs(
+        start_day.saturating_mul(SECONDS_PER_DAY),
+    ))
+}
+
 /// The proleptic Gregorian year and zero-based month of a day since the
 /// epoch (Howard Hinnant's `civil_from_days`, for non-negative days).
 fn civil_from_days(days: u64) -> (u64, u64) {
@@ -160,6 +183,86 @@ mod tests {
             current(Period::Monthly, at(new_year)),
             (2027 * 12, Some(31 * SECONDS_PER_DAY))
         );
+    }
+
+    #[test]
+    fn starts_are_utc_midnights_of_the_day_or_month() {
+        let day = midnight(2026, 12, 10);
+        for offset in [0, 1, 43_200, 86_399] {
+            assert_eq!(start(Period::Daily, at(day + offset)), Some(at(day)));
+        }
+        assert_eq!(
+            start(
+                Period::Daily,
+                at(day + 86_399) + Duration::from_nanos(999_999_999)
+            ),
+            Some(at(day))
+        );
+        assert_eq!(
+            start(Period::Daily, at(day + 86_400)),
+            Some(at(day + 86_400))
+        );
+
+        for (year, month, days_in_month) in [
+            (2024, 2, 29), // Leap year.
+            (2026, 2, 28), // Common year.
+            (2000, 2, 29), // Divisible by 400.
+            (2100, 2, 28), // Century, not divisible by 400.
+            (2024, 3, 31),
+            (2026, 12, 31),
+        ] {
+            let first = midnight(year, month, 1);
+            let length = days_in_month * SECONDS_PER_DAY;
+            assert_eq!(start(Period::Monthly, at(first)), Some(at(first)));
+            assert_eq!(
+                start(Period::Monthly, at(first + length - 1)),
+                Some(at(first)),
+                "{year}-{month}"
+            );
+            assert_eq!(
+                start(Period::Monthly, at(first + length)),
+                Some(at(first + length)),
+                "{year}-{month}"
+            );
+        }
+        // Leap day belongs to February.
+        let leap_day = midnight(2024, 2, 29) + 3_600;
+        assert_eq!(
+            start(Period::Monthly, at(leap_day)),
+            Some(at(midnight(2024, 2, 1)))
+        );
+        assert_eq!(
+            start(Period::Daily, at(leap_day)),
+            Some(at(midnight(2024, 2, 29)))
+        );
+        // December rolls over into January of the next year.
+        let new_year = midnight(2027, 1, 1);
+        assert_eq!(
+            start(Period::Monthly, at(new_year - 1)),
+            Some(at(midnight(2026, 12, 1)))
+        );
+        assert_eq!(start(Period::Monthly, at(new_year)), Some(at(new_year)));
+    }
+
+    #[test]
+    fn total_has_no_start_and_early_times_start_at_the_epoch() {
+        assert_eq!(start(Period::Total, at(0)), None);
+        assert_eq!(start(Period::Total, at(4_000_000_000)), None);
+        let before_epoch = UNIX_EPOCH - Duration::from_secs(10);
+        assert_eq!(start(Period::Daily, before_epoch), Some(UNIX_EPOCH));
+        assert_eq!(start(Period::Monthly, before_epoch), Some(UNIX_EPOCH));
+        // Each start is consistent with the period key.
+        for seconds in [0, 59 * SECONDS_PER_DAY, 1_700_000_000, 4_102_444_799] {
+            for period in [Period::Daily, Period::Monthly] {
+                let begin = start(period, at(seconds)).unwrap();
+                assert!(begin <= at(seconds));
+                assert_eq!(current(period, begin).0, current(period, at(seconds)).0);
+                let before = begin.checked_sub(Duration::from_secs(1));
+                if let Some(before) = before.filter(|before| *before >= UNIX_EPOCH) {
+                    assert_ne!(current(period, before).0, current(period, at(seconds)).0);
+                }
+            }
+        }
     }
 
     #[test]

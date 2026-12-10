@@ -9,7 +9,9 @@ use std::{
 
 use tokio::time::Instant;
 
-use super::{Estimate, Level, Limits, Rejection, Scope, bucket::TokenBucket, ledger::Ledger};
+use super::{
+    Estimate, Level, Limits, Rejection, Scope, bucket::TokenBucket, ledger::Ledger, period,
+};
 use crate::metering::{Usage, pricing::Picodollars};
 
 type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -19,6 +21,32 @@ pub(crate) struct Limiter {
     scopes: HashMap<Scope, Arc<Mutex<ScopeState>>>,
     needs_estimate: bool,
     wall_clock: WallClock,
+}
+
+/// The result of [`Limiter::reconfigure`].
+#[allow(dead_code, reason = "built by the snapshot swap once it lands")]
+pub(crate) struct Reconfigured {
+    pub(crate) limiter: Limiter,
+    /// New or changed scopes with a budget or quota: their ledgers start
+    /// empty and need seeding from stored usage.
+    pub(crate) fresh: Vec<Scope>,
+}
+
+/// A budget (cost in picodollars) or token quota ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LedgerKind {
+    Budget,
+    Quota,
+}
+
+/// Stored spend needed to seed one ledger: the sum of the scope's usage
+/// (cost for a budget, tokens for a quota) with `timestamp >= since`, or of
+/// all retained usage when `since` is `None` (`total`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpendQuery {
+    pub(crate) scope: Scope,
+    pub(crate) kind: LedgerKind,
+    pub(crate) since: Option<SystemTime>,
 }
 
 /// The mutable state of one scope. Buckets start full on first use.
@@ -51,25 +79,15 @@ impl Limiter {
     }
 
     fn with_wall_clock(scopes: Vec<(Scope, Limits)>, wall_clock: WallClock) -> Self {
-        let scopes: HashMap<_, _> = scopes
+        let scopes = scopes
             .into_iter()
             .filter(|(_, limits)| !limits.is_empty())
-            .map(|(scope, limits)| {
-                let state = ScopeState {
-                    limits,
-                    in_flight: 0,
-                    requests: None,
-                    tokens: None,
-                    budget: limits
-                        .budget
-                        .map(|(limit, period)| Ledger::new(limit, period)),
-                    quota: limits
-                        .token_quota
-                        .map(|(limit, period)| Ledger::new(u128::from(limit), period)),
-                };
-                (scope, Arc::new(Mutex::new(state)))
-            })
+            .map(|(scope, limits)| (scope, fresh_state(limits)))
             .collect();
+        Self::from_states(scopes, wall_clock)
+    }
+
+    fn from_states(scopes: HashMap<Scope, Arc<Mutex<ScopeState>>>, wall_clock: WallClock) -> Self {
         let needs_estimate = scopes
             .values()
             .any(|state| lock(state).limits.needs_estimate());
@@ -77,6 +95,121 @@ impl Limiter {
             scopes,
             needs_estimate,
             wall_clock,
+        }
+    }
+
+    /// Builds the limiter for a new configuration, keeping the state of each
+    /// scope whose limits are unchanged: its in-flight count, buckets, and
+    /// ledgers carry over, shared with this limiter. New scopes and scopes
+    /// whose limits changed start fresh (full buckets, nothing in flight,
+    /// empty ledgers). Removed scopes are dropped; admissions already holding
+    /// their state settle on it. Scopes with empty limits are skipped, and
+    /// the wall clock is kept.
+    #[allow(dead_code, reason = "called by the snapshot swap once it lands")]
+    pub(crate) fn reconfigure(&self, scopes: Vec<(Scope, Limits)>) -> Reconfigured {
+        // As in `new`, a scope listed twice takes its last limits.
+        let configured: HashMap<Scope, Limits> = scopes
+            .into_iter()
+            .filter(|(_, limits)| !limits.is_empty())
+            .collect();
+        let mut fresh = Vec::new();
+        let scopes = configured
+            .into_iter()
+            .map(|(scope, limits)| {
+                let kept = self
+                    .scopes
+                    .get(&scope)
+                    .filter(|state| lock(state).limits == limits);
+                let state = match kept {
+                    Some(state) => Arc::clone(state),
+                    None => {
+                        if limits.budget.is_some() || limits.token_quota.is_some() {
+                            fresh.push(scope.clone());
+                        }
+                        fresh_state(limits)
+                    }
+                };
+                (scope, state)
+            })
+            .collect();
+        Reconfigured {
+            limiter: Self::from_states(scopes, Arc::clone(&self.wall_clock)),
+            fresh,
+        }
+    }
+
+    /// One query per budget or quota ledger of `scopes` (every limited scope
+    /// when `None`; scopes without such a ledger are skipped), with the start
+    /// of the period containing `now`. A scope with both a budget and a
+    /// quota yields two queries, since their periods may differ.
+    #[allow(dead_code, reason = "called by storage seeding once it lands")]
+    pub(crate) fn spend_queries(
+        &self,
+        scopes: Option<&[Scope]>,
+        now: SystemTime,
+    ) -> Vec<SpendQuery> {
+        let mut queries = Vec::new();
+        let mut push = |scope: &Scope, state: &Arc<Mutex<ScopeState>>| {
+            let limits = lock(state).limits;
+            if let Some((_, budget_period)) = limits.budget {
+                queries.push(SpendQuery {
+                    scope: scope.clone(),
+                    kind: LedgerKind::Budget,
+                    since: period::start(budget_period, now),
+                });
+            }
+            if let Some((_, quota_period)) = limits.token_quota {
+                queries.push(SpendQuery {
+                    scope: scope.clone(),
+                    kind: LedgerKind::Quota,
+                    since: period::start(quota_period, now),
+                });
+            }
+        };
+        match scopes {
+            Some(scopes) => {
+                for scope in scopes {
+                    if let Some(state) = self.scopes.get(scope) {
+                        push(scope, state);
+                    }
+                }
+            }
+            None => {
+                for (scope, state) in &self.scopes {
+                    push(scope, state);
+                }
+            }
+        }
+        queries
+    }
+
+    /// Adds `amount` already spent in the period containing `now` to the
+    /// scope's budget (picodollars) or quota (tokens) ledger. Use it once
+    /// per fresh ledger, with the sum of stored usage since the query's
+    /// `since` and the same `now`; it rolls off when that period ends.
+    /// Returns whether the scope has such a ledger.
+    #[allow(dead_code, reason = "called by storage seeding once it lands")]
+    pub(crate) fn seed_spend(
+        &self,
+        scope: &Scope,
+        kind: LedgerKind,
+        amount: u128,
+        now: SystemTime,
+    ) -> bool {
+        let Some(state) = self.scopes.get(scope) else {
+            return false;
+        };
+        let mut state = lock(state);
+        let ledger = match kind {
+            LedgerKind::Budget => &mut state.budget,
+            LedgerKind::Quota => &mut state.quota,
+        };
+        match ledger {
+            Some(ledger) => {
+                ledger.seed(amount, now);
+                true
+            }
+            None => false,
         }
     }
 
@@ -129,6 +262,21 @@ impl Limiter {
             })),
         })
     }
+}
+
+fn fresh_state(limits: Limits) -> Arc<Mutex<ScopeState>> {
+    Arc::new(Mutex::new(ScopeState {
+        limits,
+        in_flight: 0,
+        requests: None,
+        tokens: None,
+        budget: limits
+            .budget
+            .map(|(limit, period)| Ledger::new(limit, period)),
+        quota: limits
+            .token_quota
+            .map(|(limit, period)| Ledger::new(u128::from(limit), period)),
+    }))
 }
 
 /// Runs the checks of one scope in order, releasing what this scope took if
@@ -792,6 +940,261 @@ mod tests {
         today.not_sent();
         drop(today);
         assert_remaining(&limiter, &seconds, 100, 100);
+    }
+
+    fn ledger_limits(budget: u128, quota: u64) -> Limits {
+        Limits {
+            max_concurrent_requests: Some(1),
+            budget: Some((budget, Period::Daily)),
+            token_quota: Some((quota, Period::Daily)),
+            ..Limits::default()
+        }
+    }
+
+    fn request_rate(per_minute: u32) -> Limits {
+        Limits {
+            requests_per_minute: Some(per_minute),
+            ..Limits::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconfiguring_keeps_the_state_of_unchanged_scopes() {
+        let scopes = vec![(key(), ledger_limits(100, 100)), (team(), request_rate(1))];
+        let (old, seconds) = limiter(scopes.clone());
+        let held = admit(&old, &seconds, 10, 10).unwrap();
+
+        let Reconfigured {
+            limiter: new,
+            fresh,
+        } = old.reconfigure(scopes);
+        assert!(fresh.is_empty());
+        assert!(new.needs_estimate());
+        assert!(Arc::ptr_eq(&old.scopes[&key()], &new.scopes[&key()]));
+        // The admission held through the old limiter counts in the new one.
+        assert_eq!(
+            admit(&new, &seconds, 0, 0).err(),
+            Some((Level::Key, Rejection::ConcurrencyLimited))
+        );
+        drop(held);
+        // So does the request token it took.
+        assert_eq!(
+            admit(&new, &seconds, 0, 0).err(),
+            Some((
+                Level::Team,
+                Rejection::RateLimited {
+                    retry_after_seconds: 60
+                }
+            ))
+        );
+        // And its estimate, kept as spent.
+        advance(Duration::from_secs(60)).await;
+        assert_remaining(&new, &seconds, 90, 90);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconfiguring_resets_scopes_whose_limits_changed() {
+        let (old, seconds) = limiter(vec![
+            (key(), ledger_limits(100, 100)),
+            (team(), request_rate(1)),
+            (organization(), token_limits()),
+        ]);
+        let held = admit(&old, &seconds, 50, 50).unwrap();
+        held.record(Some(usage(50, 0, 0, 0)), Some(50));
+
+        let Reconfigured {
+            limiter: new,
+            fresh,
+        } = old.reconfigure(vec![
+            (key(), ledger_limits(200, 100)),
+            (team(), request_rate(2)),
+            (organization(), token_limits()),
+        ]);
+        // The team has no ledgers to seed; the organization is unchanged.
+        assert_eq!(fresh, [key()]);
+
+        // Concurrency counts only admissions after the swap.
+        let after = admit(&new, &seconds, 0, 0).unwrap();
+        assert_eq!(
+            admit(&new, &seconds, 0, 0).err(),
+            Some((Level::Key, Rejection::ConcurrencyLimited))
+        );
+        drop(held);
+        assert_eq!(
+            admit(&new, &seconds, 0, 0).err(),
+            Some((Level::Key, Rejection::ConcurrencyLimited))
+        );
+        drop(after);
+        // The request bucket started full with the new capacity.
+        let second = admit(&new, &seconds, 0, 0).unwrap();
+        drop(second);
+        assert_eq!(
+            admit(&new, &seconds, 0, 0).err().map(|(level, _)| level),
+            Some(Level::Team)
+        );
+        // The key's ledgers started empty; the organization kept its spend.
+        advance(Duration::from_secs(60)).await;
+        let admit_organization = |cost| {
+            new.admit(
+                &[organization()],
+                estimate(0, cost),
+                Instant::now(),
+                wall(&seconds),
+            )
+        };
+        assert_eq!(
+            admit_organization(951).err(),
+            Some((
+                Level::Organization,
+                Rejection::BudgetExceeded {
+                    retry_after_seconds: Some(DAY)
+                }
+            ))
+        );
+        admit_organization(950).unwrap().not_sent();
+        let admission = new
+            .admit(&[key()], estimate(100, 200), Instant::now(), wall(&seconds))
+            .unwrap();
+        admission.not_sent();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removed_scopes_settle_in_flight_admissions_once_on_their_old_state() {
+        let (old, seconds) = limiter(vec![(key(), ledger_limits(100, 100))]);
+        let held = admit(&old, &seconds, 30, 30).unwrap();
+        held.record(Some(usage(20, 0, 0, 0)), Some(20));
+        let clone = held.clone();
+        let state = Arc::clone(&old.scopes[&key()]);
+
+        let Reconfigured {
+            limiter: new,
+            fresh,
+        } = old.reconfigure(Vec::new());
+        assert!(new.is_empty());
+        assert!(!new.needs_estimate());
+        assert!(fresh.is_empty());
+        assert!(admit(&new, &seconds, 1_000, 1_000).is_ok());
+
+        drop(old);
+        drop(held);
+        assert_eq!(lock(&state).in_flight, 1);
+        drop(clone);
+        assert_eq!(lock(&state).in_flight, 0);
+
+        // Settled exactly once: 20 tokens and 20 picodollars spent.
+        let (_, clock) = wall_clock();
+        let detached = Limiter::from_states(HashMap::from([(key(), state)]), clock);
+        assert_remaining(&detached, &seconds, 80, 80);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seeded_spend_counts_toward_admission_until_its_period_ends() {
+        let (empty, seconds) = limiter(Vec::new());
+        // Day 20000 is 2024-10-04; October has 28 days left.
+        let Reconfigured { limiter, fresh } = empty.reconfigure(vec![
+            (
+                key(),
+                Limits {
+                    budget: Some((1_000, Period::Monthly)),
+                    token_quota: Some((1_000, Period::Daily)),
+                    ..Limits::default()
+                },
+            ),
+            (
+                team(),
+                Limits {
+                    budget: Some((u128::MAX, Period::Total)),
+                    ..Limits::default()
+                },
+            ),
+        ]);
+        assert_eq!(fresh.len(), 2);
+        let now = wall(&seconds);
+        assert!(limiter.seed_spend(&key(), LedgerKind::Budget, 900, now));
+        assert!(limiter.seed_spend(&key(), LedgerKind::Quota, 600, now));
+        assert!(!limiter.seed_spend(&team(), LedgerKind::Quota, 1, now));
+        assert!(!limiter.seed_spend(&organization(), LedgerKind::Budget, 1, now));
+
+        let month_left = Some(28 * DAY);
+        assert_eq!(
+            admit(&limiter, &seconds, 401, 0).err(),
+            Some((
+                Level::Key,
+                Rejection::QuotaExceeded {
+                    retry_after_seconds: Some(DAY)
+                }
+            ))
+        );
+        assert_eq!(
+            admit(&limiter, &seconds, 0, 101).err(),
+            Some((
+                Level::Key,
+                Rejection::BudgetExceeded {
+                    retry_after_seconds: month_left
+                }
+            ))
+        );
+        admit(&limiter, &seconds, 400, 100).unwrap().not_sent();
+
+        // The daily quota seed rolls off at midnight; the monthly budget's
+        // stays until November.
+        seconds.fetch_add(DAY, Ordering::SeqCst);
+        admit(&limiter, &seconds, 1_000, 100).unwrap().not_sent();
+        assert_eq!(
+            admit(&limiter, &seconds, 0, 101)
+                .err()
+                .map(|(_, r)| r.code()),
+            Some("budget_exceeded")
+        );
+        seconds.fetch_add(27 * DAY, Ordering::SeqCst);
+        admit(&limiter, &seconds, 1_000, 1_000).unwrap().not_sent();
+    }
+
+    #[test]
+    fn spend_queries_list_each_ledger_with_its_period_start() {
+        let (limiter, seconds) = limiter(vec![
+            (
+                key(),
+                Limits {
+                    budget: Some((1, Period::Monthly)),
+                    token_quota: Some((1, Period::Daily)),
+                    ..Limits::default()
+                },
+            ),
+            (team(), request_rate(1)),
+            (
+                organization(),
+                Limits {
+                    token_quota: Some((1, Period::Total)),
+                    ..Limits::default()
+                },
+            ),
+        ]);
+        let now = wall(&seconds) + Duration::from_secs(3_600);
+        let query = |scope: Scope, kind, since: Option<u64>| SpendQuery {
+            scope,
+            kind,
+            since: since.map(|day| UNIX_EPOCH + Duration::from_secs(day * DAY)),
+        };
+        let key_budget = query(key(), LedgerKind::Budget, Some(19_997));
+        let key_quota = query(key(), LedgerKind::Quota, Some(20_000));
+        let organization_quota = query(organization(), LedgerKind::Quota, None);
+
+        assert_eq!(
+            limiter.spend_queries(Some(&[organization(), team(), key()]), now),
+            [
+                organization_quota.clone(),
+                key_budget.clone(),
+                key_quota.clone()
+            ]
+        );
+        assert_eq!(
+            limiter.spend_queries(Some(&[Scope::Key("missing".into()), team()]), now),
+            []
+        );
+        let mut all = limiter.spend_queries(None, now);
+        all.sort_by_key(|query| (query.scope.level().as_str(), query.kind as u8));
+        assert_eq!(all, [key_budget, key_quota, organization_quota]);
     }
 
     #[test]
