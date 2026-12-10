@@ -34,6 +34,13 @@ jobs:
         run: cargo test --workspace --all-features --locked
       - name: Build release
         run: cargo build --workspace --release --locked
+      - name: Benchmark smoke suite
+        # Checks only that the suite completes and writes valid JSON; CI
+        # runners are too noisy for performance thresholds.
+        run: |
+          target/release/narada-bench suite --narada target/release/narada \
+            --warmup-secs 0.5 --duration-secs 2 --out-dir target/bench-smoke
+          jq -e '.scenarios | length > 0' target/bench-smoke/report.json
       - name: Check minimum supported Rust version
         run: |
           rustup toolchain install 1.95.0 --profile minimal

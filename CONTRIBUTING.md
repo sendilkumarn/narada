@@ -8,8 +8,10 @@ reads `rust-toolchain.toml` when you enter the workspace. Install
 checks. Docker is optional for Rust development and needed to test the
 image.
 
-The workspace has one member, `crates/narada`. Its source owns startup,
-configuration, HTTP routing, and logging. Keep tests alongside modules
+The workspace has two members. `crates/narada` owns startup,
+configuration, HTTP routing, and logging. `crates/narada-bench` is the
+unpublished benchmark harness described in
+[docs/benchmarks.md](docs/benchmarks.md). Keep tests alongside modules
 or in the crate's integration test directory. Example settings are under
 `config/`, and design decisions and historical specifications live in
 `docs/`. See the [architecture guide](docs/architecture.md).
