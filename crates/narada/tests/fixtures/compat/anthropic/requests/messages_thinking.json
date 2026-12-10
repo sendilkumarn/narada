@@ -1,0 +1,1 @@
+{"max_tokens":4096,"messages":[{"role":"user","content":"What is 27 * 453?"}],"model":"claude-sonnet-4-5","stream":true,"thinking":{"type":"enabled","budget_tokens":2048}}

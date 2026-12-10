@@ -737,6 +737,7 @@ impl HttpBody for TrackedUpload {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod compat;
     mod limits;
     mod metering;
     mod routed;

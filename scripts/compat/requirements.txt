@@ -1,0 +1,4 @@
+# Official SDKs exercised by smoke.py. Pinned exactly so the smoke test is
+# reproducible. Verify these versions on PyPI before you bump them.
+openai==3.66.0
+anthropic==2.19.0

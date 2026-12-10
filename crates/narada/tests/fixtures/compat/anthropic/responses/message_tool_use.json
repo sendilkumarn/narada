@@ -1,0 +1,29 @@
+{
+  "id": "msg_placeholder0001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "text",
+      "text": "I'll check the weather."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_placeholder_1",
+      "name": "get_weather",
+      "input": {
+        "city": "Paris"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 380,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 54,
+    "service_tier": "standard"
+  }
+}
