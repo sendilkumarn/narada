@@ -93,6 +93,21 @@ impl AliasTable {
             .any(|deployment| deployment.serves(operation))
     }
 
+    /// The provider and model of each deployment of `alias` eligible for the
+    /// operation, whatever its breaker state.
+    pub(crate) fn eligible_models(
+        &self,
+        alias: &str,
+        operation: Operation,
+    ) -> impl Iterator<Item = (Provider, &str)> {
+        self.aliases
+            .get(alias)
+            .into_iter()
+            .flatten()
+            .filter(move |deployment| deployment.serves(operation))
+            .map(|deployment| (deployment.provider, &*deployment.model))
+    }
+
     pub(crate) fn plan(
         &self,
         alias: &str,

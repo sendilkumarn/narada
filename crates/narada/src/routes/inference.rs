@@ -1,3 +1,5 @@
+mod admitted;
+mod estimate;
 mod metered;
 mod routed;
 
@@ -34,6 +36,7 @@ use crate::{
         Authenticator, CredentialHeaders, GatewayAuth, GatewayKeys, log_denied, require_gateway_key,
     },
     error::{ErrorDialect, GatewayError, apply_dialect},
+    limits::{Estimate, admission::Limiter},
     providers::{
         Adapter,
         capabilities::{Operation, Provider},
@@ -47,7 +50,14 @@ use crate::{
     transport::{Transport, TransportError},
 };
 
-use self::metered::{Attempt, Observed, request_stream_usage};
+use self::{
+    admitted::Admitted,
+    metered::{Attempt, Observed, request_stream_usage},
+};
+
+/// The output token estimate of an unlimited gateway; never used while no
+/// level sets a token or cost limit.
+const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 
 pub(crate) struct Inference {
     authenticator: Authenticator,
@@ -56,6 +66,8 @@ pub(crate) struct Inference {
     aliases: AliasTable,
     max_attempts: u32,
     meter: Arc<Meter>,
+    limiter: Arc<Limiter>,
+    default_output_tokens: u32,
 }
 
 impl Inference {
@@ -75,7 +87,17 @@ impl Inference {
             aliases,
             max_attempts,
             meter,
+            limiter: Arc::new(Limiter::new(Vec::new())),
+            default_output_tokens: DEFAULT_OUTPUT_TOKENS,
         }
+    }
+
+    /// Enforces `limiter`, estimating `default_output_tokens` output tokens
+    /// for requests without a positive limit of their own.
+    pub(crate) fn with_limits(mut self, limiter: Arc<Limiter>, default_output_tokens: u32) -> Self {
+        self.limiter = limiter;
+        self.default_output_tokens = default_output_tokens;
+        self
     }
 
     /// Replaces the clock that decides virtual key expiry.
@@ -91,10 +113,43 @@ impl Inference {
             .find(|(adapter, _)| adapter.provider() == provider)
     }
 
+    /// Estimates a buffered request (section 4), pricing it with every
+    /// (provider, model) that could serve it at the current time.
+    fn estimate(&self, operation: Operation, body: &[u8]) -> Estimate {
+        let request = estimate::request(body, operation, self.default_output_tokens);
+        let Some(model) = request.model.as_deref() else {
+            return estimate::estimate(request.tokens, []);
+        };
+        let prices = &self.meter.prices;
+        let now = SystemTime::now();
+        let price = |(provider, model): (Provider, &str)| {
+            prices.price(provider, model, now).map(|(price, _)| price)
+        };
+        if self.aliases.contains(model) {
+            return estimate::estimate(
+                request.tokens,
+                self.aliases
+                    .eligible_models(model, operation)
+                    .filter_map(price),
+            );
+        }
+        let translated = (operation == Operation::ChatCompletions
+            && self.provider(Provider::Anthropic).is_some())
+        .then(|| translation_model(body))
+        .flatten();
+        let target = match &translated {
+            Some(upstream) => (Provider::Anthropic, upstream.as_str()),
+            None => (native_provider(operation), model),
+        };
+        estimate::estimate(request.tokens, price(target))
+    }
+
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
         let inference = Arc::new(self);
-        // Model allowlists are checked against the buffered body.
-        let restricts_models = inference.authenticator.restricts_models();
+        // Model allowlists are checked against the buffered body, from which
+        // token and cost limits also estimate.
+        let needs_body =
+            inference.authenticator.restricts_models() || inference.limiter.needs_estimate();
         for operation in [Operation::ChatCompletions, Operation::Messages] {
             let (credentials, dialect, routes_require_buffer) = match operation {
                 // Streaming chat bodies may need stream usage requested.
@@ -113,7 +168,7 @@ impl Inference {
                     .capabilities()
                     .supports_operation(operation)
             });
-            let buffer = routes_require_buffer || (restricts_models && native.is_some());
+            let buffer = routes_require_buffer || (needs_body && native.is_some());
             let route = if buffer {
                 post(buffered).with_state(BufferedInference {
                     inference: Arc::clone(&inference),
@@ -124,6 +179,7 @@ impl Inference {
                 post(forward).with_state(NativeInference {
                     upstream: native.clone(),
                     meter: Arc::clone(&inference.meter),
+                    limiter: Arc::clone(&inference.limiter),
                     operation,
                 })
             } else {
@@ -208,20 +264,30 @@ async fn buffered(
         return GatewayError::ModelNotPermitted.into_response();
     }
 
+    let estimate = if inference.limiter.needs_estimate() {
+        inference.estimate(state.operation, &body)
+    } else {
+        Estimate::default()
+    };
+    let admitted = match Admitted::admit(&inference.limiter, request_id, &principal, estimate) {
+        Ok(admitted) => admitted,
+        Err(error) => return error.into_response(),
+    };
+
     if let Some(alias) = model.filter(|model| inference.aliases.contains(model)) {
         if exceeded.0.load(Ordering::Acquire) {
+            admitted.not_sent();
             return GatewayError::RequestBodyTooLarge.into_response();
         }
-        return state
-            .route_alias(
-                alias,
-                parts.headers,
-                body,
-                request_id,
-                principal.clone(),
-                &exceeded,
-            )
+        let caller = Caller {
+            request_id,
+            principal,
+            admitted,
+        };
+        let response = state
+            .route_alias(alias, parts.headers, body, &caller, &exceeded)
             .await;
+        return caller.admitted.hold(response);
     }
 
     if state.operation == Operation::ChatCompletions
@@ -235,13 +301,16 @@ async fn buffered(
             Provider::Anthropic.capabilities(),
         ) {
             Ok(chat) => chat,
-            Err(error) => return error.into_response(),
+            Err(error) => {
+                admitted.not_sent();
+                return error.into_response();
+            }
         };
         let request = anthropic.translated_request(
             anthropic::request::encode(&chat).into(),
             parts.headers.get(REQUEST_ID_HEADER),
         );
-        let attempt = Attempt::direct(
+        let mut attempt = Attempt::direct(
             Arc::clone(&inference.meter),
             request_id,
             principal.clone(),
@@ -249,26 +318,25 @@ async fn buffered(
             Provider::Anthropic,
             "translated",
         );
+        attempt.hook = admitted.hook();
         return match send_upstream(transport, request, attempt, &exceeded).await {
             Ok(observed) => {
                 let watch = translation_streams(&observed, &chat);
                 let (upstream, report) = observed.into_parts();
                 let response = translate::response(upstream, &chat, model).await;
-                mark_upstream(if watch {
+                admitted.hold(mark_upstream(if watch {
                     report.watch(response)
                 } else {
                     response
-                })
+                }))
             }
             Err(error) => error.gateway_error().into_response(),
         };
     }
 
-    let native = match state.operation {
-        Operation::ChatCompletions => Provider::OpenAi,
-        Operation::Messages => Provider::Anthropic,
-    };
+    let native = native_provider(state.operation);
     let Some(upstream) = inference.provider(native) else {
+        admitted.not_sent();
         return model_not_on_route(state.operation);
     };
     let mut attempt = Attempt::direct(
@@ -279,6 +347,7 @@ async fn buffered(
         native,
         "native",
     );
+    attempt.hook = admitted.hook();
     // Only OpenAI omits stream usage unless asked.
     let body = match request_stream_usage_for(native, &body) {
         Some(rewritten) => {
@@ -287,14 +356,32 @@ async fn buffered(
         }
         None => body,
     };
-    forward_native(
+    match forward_native(
         upstream,
         Request::from_parts(parts, Body::from(body)),
         attempt,
         &exceeded,
     )
     .await
-    .into_response()
+    {
+        Ok(response) => admitted.hold(response),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// An authenticated and admitted request.
+struct Caller {
+    request_id: Uuid,
+    principal: Principal,
+    admitted: Admitted,
+}
+
+/// The provider that serves `operation` natively.
+fn native_provider(operation: Operation) -> Provider {
+    match operation {
+        Operation::ChatCompletions => Provider::OpenAi,
+        Operation::Messages => Provider::Anthropic,
+    }
 }
 
 /// The rewritten body when Narada must request stream usage from `provider`.
@@ -327,6 +414,7 @@ fn model_not_on_route(operation: Operation) -> Response {
 struct NativeInference {
     upstream: (Adapter, Transport),
     meter: Arc<Meter>,
+    limiter: Arc<Limiter>,
     operation: Operation,
 }
 
@@ -340,7 +428,9 @@ async fn forward(
     let Some(principal) = request.extensions().get::<Principal>().cloned() else {
         return Err(GatewayError::Unauthorized);
     };
-    let attempt = Attempt::direct(
+    // Unbuffered routes have no token or cost limits to estimate for.
+    let admitted = Admitted::admit(&native.limiter, request_id, &principal, Estimate::default())?;
+    let mut attempt = Attempt::direct(
         native.meter,
         request_id,
         principal,
@@ -348,7 +438,10 @@ async fn forward(
         native.upstream.0.provider(),
         "native",
     );
-    forward_native(&native.upstream, request, attempt, &exceeded).await
+    attempt.hook = admitted.hook();
+    forward_native(&native.upstream, request, attempt, &exceeded)
+        .await
+        .map(|response| admitted.hold(response))
 }
 
 async fn forward_native(
@@ -514,6 +607,7 @@ impl HttpBody for TrackedUpload {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod limits;
     mod metering;
     mod routed;
 

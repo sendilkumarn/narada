@@ -5,7 +5,6 @@ mod auth;
 mod cli;
 mod config;
 mod error;
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 mod limits;
 mod metering;
 mod providers;

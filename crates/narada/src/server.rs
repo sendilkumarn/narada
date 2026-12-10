@@ -18,6 +18,7 @@ use crate::{
     },
     auth::GatewayKeys,
     config::{Config, DeploymentProvider, ProviderEnablement, RouteName, Secret},
+    limits::{Scope, admission::Limiter},
     metering::{
         pricing::{Price, PriceEntry, PriceTable},
         sink::{FileSettings, UsageSink, UsageWriter},
@@ -171,6 +172,7 @@ fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Infe
     }
     let static_keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
     let virtual_keys = configure_virtual_keys(config)?;
+    let limiter = configure_limits(config);
     Ok((!providers.is_empty()).then(|| {
         Inference::new(
             static_keys,
@@ -181,7 +183,40 @@ fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Infe
             config.routing.max_attempts(),
             meter,
         )
+        .with_limits(limiter, config.limits.default_output_tokens())
     }))
+}
+
+/// Builds the per-process limit state of every organization, team, and key.
+fn configure_limits(config: &Config) -> Arc<Limiter> {
+    let mut scopes = Vec::new();
+    for organization in config.organizations() {
+        let organization_id: Arc<str> = Arc::from(organization.id());
+        scopes.push((
+            Scope::Organization(Arc::clone(&organization_id)),
+            organization.limits(),
+        ));
+        for team in organization.teams() {
+            scopes.push((
+                Scope::Team {
+                    organization: Arc::clone(&organization_id),
+                    team: Arc::from(team.id()),
+                },
+                team.limits(),
+            ));
+            for key in team.keys() {
+                scopes.push((Scope::Key(Arc::from(key.id())), key.limits()));
+            }
+        }
+    }
+    let levels = scopes
+        .iter()
+        .filter(|(_, limits)| !limits.is_empty())
+        .count();
+    if levels > 0 {
+        tracing::info!(levels, "Limits configured");
+    }
+    Arc::new(Limiter::new(scopes))
 }
 
 /// Builds the virtual key store. Each key's policy holds its organization,

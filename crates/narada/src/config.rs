@@ -320,7 +320,6 @@ impl Default for LimitsConfig {
 
 impl LimitsConfig {
     /// The output token estimate for a request without a positive limit.
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn default_output_tokens(&self) -> u32 {
         self.default_output_tokens
     }
@@ -1112,7 +1111,6 @@ impl OrganizationConfig {
     }
 
     /// The level's limits; empty when the table is absent.
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
@@ -1144,7 +1142,6 @@ impl TeamConfig {
     }
 
     /// The level's limits; empty when the table is absent.
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
@@ -1186,7 +1183,6 @@ impl KeyConfig {
     }
 
     /// The level's limits; empty when the table is absent.
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
