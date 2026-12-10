@@ -10,7 +10,6 @@ mod control;
 mod error;
 mod limits;
 mod metering;
-#[allow(dead_code)]
 mod observability;
 mod providers;
 mod routes;
@@ -41,13 +40,21 @@ pub fn run() -> Result<()> {
     match cli.command {
         cli::Command::Serve { config } => {
             let config = config::Config::load(config.as_deref())?;
-            telemetry::init(&config.logging).context("cannot initialize tracing")?;
-
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .context("cannot create the Tokio runtime")?;
-            let result = runtime.block_on(server::run(config));
+            // Trace exports run on the runtime, and are flushed by the
+            // server within the shutdown grace period.
+            let traces =
+                observability::tracing::start(&config.telemetry, runtime.handle().clone())?;
+            telemetry::init(
+                &config.logging,
+                traces.as_ref().map(observability::tracing::Tracing::tracer),
+            )
+            .context("cannot initialize tracing")?;
+
+            let result = runtime.block_on(server::run(config, traces));
             // Each connection runs in a Tokio task. Dropping the owned
             // runtime cancels any connection still active after the drain.
             drop(runtime);

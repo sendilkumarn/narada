@@ -60,6 +60,7 @@ pub(crate) struct Config {
     pub(crate) limits: LimitsConfig,
     storage: StorageConfig,
     admin: AdminConfig,
+    pub(crate) telemetry: TelemetryConfig,
     catalog: Catalog,
 }
 
@@ -75,12 +76,213 @@ struct FileConfig {
     limits: LimitsConfig,
     storage: StorageConfig,
     admin: FileAdminConfig,
+    telemetry: TelemetryConfig,
     models: Vec<ModelSpec>,
     organizations: Vec<OrganizationSpec>,
     pricing: Vec<PricingSpec>,
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
+
+const OTLP_ENDPOINT_MAX_BYTES: usize = 2048;
+const OTLP_HEADERS_MAX: usize = 32;
+const OTLP_HEADERS_MAX_BYTES: usize = 8192;
+const SERVICE_NAME_MAX_BYTES: usize = 128;
+const OTLP_ENDPOINT_EXPECTED: &str =
+    "an http or https URL without credentials, query, or fragment, or empty to disable export";
+const OTLP_HEADERS_EXPECTED: &str =
+    "comma-separated name=value pairs with valid HTTP header names and visible ASCII values";
+
+/// OpenTelemetry trace export (`[telemetry]`), off unless an endpoint is set.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TelemetryConfig {
+    otlp_endpoint: Option<String>,
+    #[serde(deserialize_with = "deserialize_secret")]
+    otlp_headers: Option<Secret>,
+    service_name: String,
+    sample_ratio: f64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            otlp_headers: None,
+            service_name: "narada".to_owned(),
+            sample_ratio: 1.0,
+        }
+    }
+}
+
+impl TelemetryConfig {
+    /// The OTLP/HTTP traces endpoint; `None` disables export.
+    pub(crate) fn otlp_endpoint(&self) -> Option<&str> {
+        self.otlp_endpoint.as_deref()
+    }
+
+    /// The headers sent with each export. Values are secret.
+    pub(crate) fn otlp_headers(&self) -> Vec<(String, String)> {
+        self.otlp_headers
+            .as_ref()
+            .and_then(|headers| parse_otlp_headers(headers.expose()).ok())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// The sampling probability of root spans.
+    pub(crate) fn sample_ratio(&self) -> f64 {
+        self.sample_ratio
+    }
+
+    /// Export to `endpoint` with `headers` (`name=value,…`).
+    #[cfg(test)]
+    pub(crate) fn exporting(endpoint: &str, headers: &str) -> Self {
+        Self {
+            otlp_endpoint: Some(endpoint.to_owned()),
+            otlp_headers: Some(Secret::new(headers.to_owned())),
+            ..Self::default()
+        }
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        // An empty value unsets the endpoint or headers from the file.
+        apply_override(
+            &mut self.otlp_endpoint,
+            &lookup,
+            "NARADA_TELEMETRY_OTLP_ENDPOINT",
+            OTLP_ENDPOINT_EXPECTED,
+            |value| {
+                if value.is_empty() {
+                    Ok(None)
+                } else if valid_otlp_endpoint(value) {
+                    Ok(Some(value.to_owned()))
+                } else {
+                    Err(())
+                }
+            },
+        )?;
+        apply_override(
+            &mut self.otlp_headers,
+            &lookup,
+            "NARADA_TELEMETRY_OTLP_HEADERS",
+            OTLP_HEADERS_EXPECTED,
+            |value| {
+                if value.is_empty() {
+                    Ok(None)
+                } else {
+                    parse_otlp_headers(value).map(|_| Some(Secret::new(value.to_owned())))
+                }
+            },
+        )?;
+        apply_override(
+            &mut self.service_name,
+            &lookup,
+            "NARADA_TELEMETRY_SERVICE_NAME",
+            "1 to 128 visible ASCII characters",
+            |value| {
+                valid_service_name(value)
+                    .then(|| value.to_owned())
+                    .ok_or(())
+            },
+        )?;
+        apply_override(
+            &mut self.sample_ratio,
+            &lookup,
+            "NARADA_TELEMETRY_SAMPLE_RATIO",
+            "a decimal from 0.0 to 1.0",
+            |value| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|ratio| (0.0..=1.0).contains(ratio))
+                    .ok_or(())
+            },
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (valid, message) in [
+            (
+                self.otlp_endpoint
+                    .as_deref()
+                    .is_none_or(valid_otlp_endpoint),
+                "telemetry.otlp_endpoint must be an http or https URL without credentials, \
+                 query, or fragment",
+            ),
+            (
+                self.otlp_headers
+                    .as_ref()
+                    .is_none_or(|headers| parse_otlp_headers(headers.expose()).is_ok()),
+                "telemetry.otlp_headers must be comma-separated name=value pairs with valid \
+                 HTTP header names and visible ASCII values",
+            ),
+            (
+                valid_service_name(&self.service_name),
+                "telemetry.service_name must be 1 to 128 visible ASCII characters",
+            ),
+            (
+                (0.0..=1.0).contains(&self.sample_ratio),
+                "telemetry.sample_ratio must be between 0.0 and 1.0",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Secret>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(|value| value.map(Secret::new))
+}
+
+fn valid_otlp_endpoint(value: &str) -> bool {
+    value.len() <= OTLP_ENDPOINT_MAX_BYTES && valid_provider_base_url(value)
+}
+
+fn valid_service_name(value: &str) -> bool {
+    (1..=SERVICE_NAME_MAX_BYTES).contains(&value.len())
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Parses `name=value` pairs separated by commas. Names must be valid
+/// header names; values nonempty visible ASCII (inner spaces allowed).
+fn parse_otlp_headers(value: &str) -> Result<Vec<(String, String)>, ()> {
+    if value.len() > OTLP_HEADERS_MAX_BYTES {
+        return Err(());
+    }
+    let headers: Vec<_> = value
+        .split(',')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').ok_or(())?;
+            let (name, value) = (name.trim(), value.trim());
+            let valid_name = axum::http::HeaderName::from_bytes(name.as_bytes()).is_ok();
+            let valid_value = !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ');
+            if valid_name && valid_value {
+                Ok((name.to_ascii_lowercase(), value.to_owned()))
+            } else {
+                Err(())
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    if headers.len() > OTLP_HEADERS_MAX {
+        return Err(());
+    }
+    Ok(headers)
+}
 
 /// Optional SQLite storage (`[storage]`).
 #[derive(Debug, Deserialize)]
@@ -194,6 +396,8 @@ pub(crate) struct AdminConfig {
     keys: Vec<AdminKey>,
     /// Whether `NARADA_ADMIN_KEYS` set the keys, for naming it in errors.
     keys_from_env: bool,
+    /// Whether `/metrics` is served without an admin key.
+    metrics_public: bool,
 }
 
 impl Default for AdminConfig {
@@ -203,6 +407,7 @@ impl Default for AdminConfig {
             port: 9090,
             keys: Vec::new(),
             keys_from_env: false,
+            metrics_public: false,
         }
     }
 }
@@ -215,6 +420,11 @@ impl AdminConfig {
     /// The admin keys; the admin listener runs only when there is one.
     pub(crate) fn keys(&self) -> &[AdminKey] {
         &self.keys
+    }
+
+    /// Whether `/metrics` is served without an admin key.
+    pub(crate) fn metrics_public(&self) -> bool {
+        self.metrics_public
     }
 
     fn validate(&self, server: &ServerConfig) -> Result<(), ConfigError> {
@@ -266,6 +476,7 @@ struct FileAdminConfig {
     host: IpAddr,
     port: u16,
     keys: Vec<FileAdminKey>,
+    metrics_public: bool,
 }
 
 impl Default for FileAdminConfig {
@@ -275,6 +486,7 @@ impl Default for FileAdminConfig {
             host: defaults.host,
             port: defaults.port,
             keys: Vec::new(),
+            metrics_public: defaults.metrics_public,
         }
     }
 }
@@ -328,6 +540,7 @@ impl FileAdminConfig {
             port: self.port,
             keys,
             keys_from_env: false,
+            metrics_public: self.metrics_public,
         })
     }
 }
@@ -1143,15 +1356,10 @@ impl Config {
     /// import` can load a file with both storage and a TOML catalog.
     ///
     /// # Errors
-    /// Returns an error when admin keys lack storage, when an admin key hash
-    /// equals a virtual key hash, or when storage is set and the TOML catalog
-    /// is not empty. Messages never hold a value.
+    /// Returns an error when an admin key hash equals a virtual key hash, or
+    /// when storage is set and the TOML catalog is not empty. Messages never
+    /// hold a value.
     pub(crate) fn check_serve(&self) -> Result<(), ConfigError> {
-        if !self.admin.keys.is_empty() && !self.storage.is_enabled() {
-            return Err(ConfigError::InvalidSetting(
-                "admin.keys requires storage.sqlite_path",
-            ));
-        }
         let virtual_digests: HashSet<_> = self
             .catalog
             .keys()
@@ -1321,6 +1529,14 @@ impl Config {
             parse_admin_keys,
         )?;
         config.admin.keys_from_env |= keys_from_env;
+        apply_override(
+            &mut config.admin.metrics_public,
+            &lookup,
+            "NARADA_ADMIN_METRICS_PUBLIC",
+            "true or false",
+            str::parse,
+        )?;
+        config.telemetry.apply_env_overrides(&lookup)?;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
@@ -1331,6 +1547,7 @@ impl Config {
         config.limits.validate()?;
         config.storage.validate()?;
         config.admin.validate(&config.server)?;
+        config.telemetry.validate()?;
         Ok(config)
     }
 
@@ -1374,6 +1591,7 @@ impl Config {
             limits: file.limits,
             storage: file.storage,
             admin,
+            telemetry: file.telemetry,
             catalog,
             ..Self::default()
         })
@@ -4818,20 +5036,16 @@ mod tests {
     }
 
     #[test]
-    fn serve_requires_storage_for_admin_keys() {
+    fn serve_accepts_admin_keys_without_storage() {
         let admin = admin_key_toml("ops", &hash(1));
         let config = load_file("serve-admin-no-storage", &admin, no_env).unwrap();
-        let error = config.check_serve().unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "invalid configuration: admin.keys requires storage.sqlite_path"
-        );
+        config.check_serve().unwrap();
         let config = Config::load_with_env(
             None,
             env_from(&[("NARADA_ADMIN_KEYS", &format!("ops:{}", hash(1)))]),
         )
         .unwrap();
-        assert!(config.check_serve().is_err());
+        config.check_serve().unwrap();
 
         let with_storage = format!("[storage]\nsqlite_path = 'placeholder.db'\n{admin}");
         let config = load_file("serve-admin-storage", &with_storage, no_env).unwrap();
@@ -4840,6 +5054,143 @@ mod tests {
             .unwrap()
             .check_serve()
             .unwrap();
+    }
+
+    #[test]
+    fn metrics_public_defaults_off_and_reads_toml_and_environment() {
+        assert!(
+            !Config::load_with_env(None, no_env)
+                .unwrap()
+                .admin()
+                .metrics_public()
+        );
+        let config = load_file("metrics-public", "[admin]\nmetrics_public = true", no_env).unwrap();
+        assert!(config.admin().metrics_public());
+        let config =
+            Config::load_with_env(None, env_from(&[("NARADA_ADMIN_METRICS_PUBLIC", "true")]))
+                .unwrap();
+        assert!(config.admin().metrics_public());
+        let error = Config::load_with_env(
+            None,
+            env_from(&[("NARADA_ADMIN_METRICS_PUBLIC", "yes-sentinel")]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value for NARADA_ADMIN_METRICS_PUBLIC; expected true or false"
+        );
+    }
+
+    #[test]
+    fn telemetry_defaults_file_settings_and_environment_overrides() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(defaults.telemetry.otlp_endpoint(), None);
+        assert!(defaults.telemetry.otlp_headers().is_empty());
+        assert_eq!(defaults.telemetry.service_name(), "narada");
+        assert!((defaults.telemetry.sample_ratio() - 1.0).abs() < f64::EPSILON);
+
+        let input = "[telemetry]\notlp_endpoint = 'http://127.0.0.1:4318/v1/traces'\n\
+                     otlp_headers = 'x-team=ops, Authorization = Bearer token-sentinel'\n\
+                     service_name = 'gateway-a'\nsample_ratio = 0.25";
+        let config = load_file("telemetry", input, no_env).unwrap();
+        assert_eq!(
+            config.telemetry.otlp_endpoint(),
+            Some("http://127.0.0.1:4318/v1/traces")
+        );
+        assert_eq!(
+            config.telemetry.otlp_headers(),
+            [
+                ("x-team".to_owned(), "ops".to_owned()),
+                (
+                    "authorization".to_owned(),
+                    "Bearer token-sentinel".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(config.telemetry.service_name(), "gateway-a");
+        assert!((config.telemetry.sample_ratio() - 0.25).abs() < f64::EPSILON);
+        // The headers are secret.
+        assert!(!format!("{config:?}").contains("token-sentinel"));
+
+        let overridden = load_file(
+            "telemetry-env",
+            input,
+            env_from(&[
+                (
+                    "NARADA_TELEMETRY_OTLP_ENDPOINT",
+                    "https://collector.example/v1/traces",
+                ),
+                ("NARADA_TELEMETRY_OTLP_HEADERS", ""),
+                ("NARADA_TELEMETRY_SERVICE_NAME", "gateway-b"),
+                ("NARADA_TELEMETRY_SAMPLE_RATIO", "0"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.telemetry.otlp_endpoint(),
+            Some("https://collector.example/v1/traces")
+        );
+        assert!(overridden.telemetry.otlp_headers().is_empty());
+        assert_eq!(overridden.telemetry.service_name(), "gateway-b");
+        assert!(overridden.telemetry.sample_ratio().abs() < f64::EPSILON);
+        let disabled = load_file(
+            "telemetry-env-disabled",
+            input,
+            env_from(&[("NARADA_TELEMETRY_OTLP_ENDPOINT", "")]),
+        )
+        .unwrap();
+        assert_eq!(disabled.telemetry.otlp_endpoint(), None);
+    }
+
+    #[test]
+    fn telemetry_rejects_invalid_values_without_echoing_them() {
+        for (name, value) in [
+            ("NARADA_TELEMETRY_OTLP_ENDPOINT", "ftp://value-sentinel"),
+            (
+                "NARADA_TELEMETRY_OTLP_ENDPOINT",
+                "http://user:value-sentinel@host",
+            ),
+            (
+                "NARADA_TELEMETRY_OTLP_ENDPOINT",
+                "http://host/?value-sentinel",
+            ),
+            ("NARADA_TELEMETRY_OTLP_HEADERS", "value-sentinel"),
+            ("NARADA_TELEMETRY_OTLP_HEADERS", "bad name=value-sentinel"),
+            ("NARADA_TELEMETRY_OTLP_HEADERS", "x=value-sentinel\u{7f}"),
+            ("NARADA_TELEMETRY_OTLP_HEADERS", "x="),
+            ("NARADA_TELEMETRY_SERVICE_NAME", ""),
+            ("NARADA_TELEMETRY_SERVICE_NAME", "value sentinel"),
+            ("NARADA_TELEMETRY_SAMPLE_RATIO", "1.5"),
+            ("NARADA_TELEMETRY_SAMPLE_RATIO", "NaN"),
+            ("NARADA_TELEMETRY_SAMPLE_RATIO", "value-sentinel"),
+        ] {
+            let error = Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(name), "{message}");
+            assert!(!message.contains("sentinel"), "{message}");
+        }
+        let long = "a".repeat(129);
+        assert!(
+            Config::load_with_env(None, env_from(&[("NARADA_TELEMETRY_SERVICE_NAME", &long)]))
+                .is_err()
+        );
+        for (input, expected) in [
+            (
+                "[telemetry]\notlp_endpoint = 'ftp://value-sentinel'",
+                "telemetry.otlp_endpoint",
+            ),
+            (
+                "[telemetry]\notlp_headers = 'value-sentinel'",
+                "telemetry.otlp_headers",
+            ),
+            ("[telemetry]\nservice_name = ''", "telemetry.service_name"),
+            ("[telemetry]\nsample_ratio = -0.1", "telemetry.sample_ratio"),
+        ] {
+            let error = load_file("telemetry-invalid", input, no_env).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains("sentinel"), "{message}");
+        }
     }
 
     #[test]

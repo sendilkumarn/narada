@@ -22,6 +22,7 @@ use crate::{
         Estimate,
         admission::{Admission, Limiter},
     },
+    observability::metrics::Metrics,
 };
 
 /// The reservations of an admitted request; `None` when no level limits it.
@@ -35,6 +36,7 @@ impl Admitted {
     /// # Errors
     /// Returns the limit error of the first failing check, after logging it.
     pub(super) fn admit(
+        metrics: &Metrics,
         limiter: &Limiter,
         request_id: Uuid,
         principal: &Principal,
@@ -62,6 +64,7 @@ impl Admitted {
                     limit = rejection.code(),
                     "Request limited"
                 );
+                metrics.limit_rejected(level, rejection);
                 GatewayError::from(rejection)
             })
     }

@@ -12,6 +12,7 @@ use crate::{
     access::{keys::KeyStore, principal::Principal},
     control::snapshot::Snapshot,
     error::GatewayError,
+    observability::metrics::{Denial, Listener, Metrics},
     providers::capabilities::Operation,
 };
 
@@ -131,6 +132,7 @@ pub(crate) struct GatewayAuth {
     authenticator: Authenticator,
     accepted: CredentialHeaders,
     operation: Operation,
+    metrics: Arc<Metrics>,
 }
 
 impl GatewayAuth {
@@ -138,11 +140,13 @@ impl GatewayAuth {
         authenticator: Authenticator,
         accepted: CredentialHeaders,
         operation: Operation,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             authenticator,
             accepted,
             operation,
+            metrics,
         }
     }
 }
@@ -167,6 +171,7 @@ pub(crate) async fn require_gateway_key(
         auth.authenticator
             .authenticate_with(virtual_keys, token.as_bytes())
     }) else {
+        auth.metrics.auth_failed(Listener::Inference);
         return GatewayError::Unauthorized.into_response();
     };
 
@@ -176,19 +181,31 @@ pub(crate) async fn require_gateway_key(
         request.extensions_mut().insert(principal.clone());
         next.run(request).await
     } else {
-        log_denied(request.extensions().get::<Uuid>(), &principal, "route");
+        log_denied(
+            &auth.metrics,
+            request.extensions().get::<Uuid>(),
+            &principal,
+            Denial::Route,
+        );
         GatewayError::RouteNotPermitted.into_response()
     };
     response.extensions_mut().insert(principal);
     response
 }
 
-/// Logs an authorization denial. The denied value itself is never logged.
-pub(crate) fn log_denied(request_id: Option<&Uuid>, principal: &Principal, reason: &'static str) {
+/// Logs and counts an authorization denial. The denied value itself is
+/// never logged.
+pub(crate) fn log_denied(
+    metrics: &Metrics,
+    request_id: Option<&Uuid>,
+    principal: &Principal,
+    reason: Denial,
+) {
+    metrics.permission_denied(reason);
     tracing::info!(
         request_id = request_id.map(tracing::field::display),
         key_id = principal.key_id(),
-        reason,
+        reason = reason.as_str(),
         "Request denied",
     );
 }
@@ -293,6 +310,7 @@ mod tests {
             Authenticator::new(keys, KeyStore::default()),
             accepted,
             Operation::ChatCompletions,
+            Arc::default(),
         );
         Router::new()
             .route(
@@ -647,6 +665,7 @@ mod tests {
             Authenticator::new(keys, virtual_keys),
             CredentialHeaders::BearerOrApiKey,
             Operation::Messages,
+            Arc::default(),
         );
         let rendered_auth = format!("{auth:?}");
         assert!(!rendered_auth.contains(FIRST_KEY));
@@ -772,6 +791,7 @@ mod tests {
                         authenticator.clone(),
                         CredentialHeaders::BearerOrApiKey,
                         operation,
+                        Arc::default(),
                     ),
                     require_gateway_key,
                 ))

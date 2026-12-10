@@ -126,6 +126,7 @@ impl BufferedInference {
                 }),
                 strip_usage,
                 hook: caller.admitted.hook(),
+                span: tracing::Span::none(),
             };
             let result = send_upstream(transport, request, metered, exceeded).await;
             sent = true;

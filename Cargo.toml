@@ -24,6 +24,10 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "service", "tokio"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-http = { version = "0.33", default-features = false }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 serde = { version = "1", features = ["derive"] }
@@ -34,6 +38,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["limit"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "registry", "std"] }
 uuid = { version = "1", features = ["v4"] }
 

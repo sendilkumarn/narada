@@ -4,6 +4,7 @@
 mod api;
 mod dashboard;
 mod live;
+mod observability;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -22,7 +23,7 @@ use tokio::{
 };
 use tower::ServiceExt;
 
-use super::router;
+use super::{Admin, router};
 use crate::{
     access::keys::{digest, to_hex},
     auth::GatewayKeys,
@@ -33,7 +34,8 @@ use crate::{
         snapshot::{Live, Snapshot, seed},
     },
     metering::sink::UsageSink,
-    providers::{Adapter, anthropic::Anthropic, openai::OpenAi},
+    observability::metrics::Metrics,
+    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
     storage::{Settings, Storage, testing::TempDir, usage::DatabaseWriter},
@@ -155,6 +157,7 @@ struct Harness {
     control: Arc<Control>,
     admin: Router,
     gateway: Router,
+    metrics: Arc<Metrics>,
     writer: Option<DatabaseWriter>,
     upstream: Upstream,
 }
@@ -203,12 +206,14 @@ impl Harness {
             }
             _ => ProviderEnablement::Enabled,
         };
+        let metrics = Arc::new(Metrics::default());
         let control = Arc::new(Control::new(
             storage.clone(),
             live.clone(),
             stored,
             AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
             enablement,
+            Arc::clone(&metrics),
         ));
         let (recorder, writer) = storage.spawn_usage_writer().unwrap();
         let sink = UsageSink::log_only().with_recorder(Arc::new(recorder));
@@ -235,6 +240,18 @@ impl Harness {
                 transport(),
             ));
         }
+        let admin = router(Admin {
+            keys: AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
+            control: Some(Arc::clone(&control)),
+            live: live.clone(),
+            metrics: Arc::clone(&metrics),
+            metrics_public: false,
+            providers: if anthropic {
+                vec![Provider::OpenAi, Provider::Anthropic]
+            } else {
+                vec![Provider::OpenAi]
+            },
+        });
         let inference = Inference::from_live(
             GatewayKeys::new([GATEWAY_KEY]),
             providers,
@@ -245,13 +262,15 @@ impl Harness {
                 max_attempts: 2,
                 default_output_tokens: 1,
             },
+            Arc::clone(&metrics),
         );
         Self {
             dir,
             storage,
-            admin: router(Arc::clone(&control)),
+            admin,
             control,
-            gateway: routes::router(Readiness::default(), 1 << 16, Some(inference)),
+            gateway: routes::router(Readiness::default(), 1 << 16, Some(inference), &metrics),
+            metrics,
             writer: Some(writer),
             upstream,
         }

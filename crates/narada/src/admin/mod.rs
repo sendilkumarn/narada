@@ -8,11 +8,17 @@
 //! peer address. Request bodies are JSON of at most 1 MiB. Errors use the
 //! gateway format with a `type`. Every response carries `nosniff` and
 //! `no-store`.
+//!
+//! Without storage the listener serves `/metrics`, the status endpoint, and
+//! the dashboard; catalog, usage, and audit endpoints answer
+//! `409 storage_disabled` (Milestone 10). `/metrics` needs no key when
+//! `admin.metrics_public` is set.
 
 mod dashboard;
 mod handlers;
 mod json;
 mod query;
+mod status;
 mod throttle;
 
 use std::sync::Arc;
@@ -24,7 +30,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get},
+    routing::{any, delete, get},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -34,7 +40,9 @@ use uuid::Uuid;
 use crate::{
     auth::{CredentialHeaders, extract_token},
     catalog::EntityError,
-    control::{Control, ControlError},
+    control::{AdminKeys, Control, ControlError, snapshot::Live},
+    observability::metrics::{Listener, Metrics},
+    providers::capabilities::Provider,
     routes::observe_admin_request,
     server::BodyTimeout,
     storage::StorageError,
@@ -43,11 +51,114 @@ use crate::{
 /// The largest accepted request body.
 const MAX_BODY_BYTES: usize = 1 << 20;
 
+/// The management API paths, which need storage.
+const MANAGEMENT_PATHS: [&str; 12] = [
+    "/admin/v1/organizations",
+    "/admin/v1/organizations/{organization}",
+    "/admin/v1/organizations/{organization}/teams",
+    "/admin/v1/organizations/{organization}/teams/{team}",
+    "/admin/v1/organizations/{organization}/teams/{team}/keys",
+    "/admin/v1/keys/{key}",
+    "/admin/v1/models",
+    "/admin/v1/models/{name}",
+    "/admin/v1/pricing",
+    "/admin/v1/pricing/{id}",
+    "/admin/v1/usage",
+    "/admin/v1/audit",
+];
+
+/// What the admin listener serves.
+pub(crate) struct Admin {
+    pub(crate) keys: AdminKeys,
+    /// The management service; `None` without storage.
+    pub(crate) control: Option<Arc<Control>>,
+    /// The snapshot inference serves, for status and breaker gauges.
+    pub(crate) live: Live,
+    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) metrics_public: bool,
+    /// The enabled inference providers.
+    pub(crate) providers: Vec<Provider>,
+}
+
+/// The state of authentication, status, and metrics.
+pub(crate) struct Shared {
+    keys: AdminKeys,
+    live: Live,
+    metrics: Arc<Metrics>,
+    storage: bool,
+    providers: Vec<Provider>,
+}
+
 /// The admin router. Binding and serving are the server's.
-pub(crate) fn router(control: Arc<Control>) -> Router {
+pub(crate) fn router(admin: Admin) -> Router {
+    let Admin {
+        keys,
+        control,
+        live,
+        metrics,
+        metrics_public,
+        providers,
+    } = admin;
+    let shared = Arc::new(Shared {
+        keys,
+        live,
+        metrics: Arc::clone(&metrics),
+        storage: control.is_some(),
+        providers,
+    });
+    let metrics_route = Router::new().route(
+        "/metrics",
+        get(status::metrics).with_state(Arc::clone(&shared)),
+    );
+    let mut api = management(control)
+        .route(
+            "/admin/v1/status",
+            get(status::status).with_state(Arc::clone(&shared)),
+        )
+        .fallback(|| async { AdminError::NotFound })
+        .method_not_allowed_fallback(|| async { AdminError::MethodNotAllowed });
+    if !metrics_public {
+        api = api.merge(metrics_route.clone());
+    }
+    let mut api = api
+        .layer(middleware::from_fn(reject_query))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&shared),
+            authenticate,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(throttle::Throttle::default()),
+            throttle::throttle,
+        ));
+    if metrics_public {
+        api = api.merge(
+            metrics_route
+                .method_not_allowed_fallback(|| async { AdminError::MethodNotAllowed })
+                .layer(middleware::from_fn(reject_query)),
+        );
+    }
+    api.merge(dashboard::router())
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(normalize_errors))
+        .layer(middleware::map_response(security_headers))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            observe_admin_request,
+        ))
+}
+
+/// The management API: served by `control`, or `409 storage_disabled`
+/// on every path without storage.
+fn management(control: Option<Arc<Control>>) -> Router {
     use handlers::*;
 
-    let api = Router::new()
+    let Some(control) = control else {
+        return MANAGEMENT_PATHS.iter().fold(Router::new(), |router, path| {
+            router.route(path, any(|| async { AdminError::StorageDisabled }))
+        });
+    };
+    Router::new()
         .route(
             "/admin/v1/organizations",
             get(list_organizations).post(create_organization),
@@ -83,24 +194,7 @@ pub(crate) fn router(control: Arc<Control>) -> Router {
         .route("/admin/v1/pricing/{id}", delete(delete_pricing))
         .route("/admin/v1/usage", get(usage))
         .route("/admin/v1/audit", get(audit))
-        .fallback(|| async { AdminError::NotFound })
-        .method_not_allowed_fallback(|| async { AdminError::MethodNotAllowed })
-        .layer(middleware::from_fn(reject_query))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&control),
-            authenticate,
-        ))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(throttle::Throttle::default()),
-            throttle::throttle,
-        ))
-        .with_state(control);
-    api.merge(dashboard::router())
-        .layer(DefaultBodyLimit::disable())
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        .layer(middleware::from_fn(normalize_errors))
-        .layer(middleware::map_response(security_headers))
-        .layer(middleware::from_fn(observe_admin_request))
+        .with_state(control)
 }
 
 /// Adds `nosniff` and `no-store` to every admin response.
@@ -121,13 +215,14 @@ pub(crate) struct Actor(pub(crate) Arc<str>);
 
 /// Requires an admin key as a bearer token and strips it from the request.
 async fn authenticate(
-    axum::extract::State(control): axum::extract::State<Arc<Control>>,
+    axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let actor = extract_token(request.headers(), CredentialHeaders::Bearer)
-        .and_then(|token| control.admin_keys().authenticate(token.as_bytes()));
+        .and_then(|token| shared.keys.authenticate(token.as_bytes()));
     let Some(actor) = actor else {
+        shared.metrics.auth_failed(Listener::Admin);
         tracing::info!(
             request_id = request
                 .extensions()
@@ -182,6 +277,8 @@ pub(crate) enum AdminError {
     NotFound,
     MethodNotAllowed,
     Conflict(&'static str),
+    /// A management endpoint without storage.
+    StorageDisabled,
     /// A malformed body or query (400).
     BadRequest(String),
     /// A well-formed body with an invalid field (422).
@@ -221,6 +318,12 @@ impl AdminError {
             Self::Conflict(message) => {
                 (StatusCode::CONFLICT, "conflict", "conflict_error", message)
             }
+            Self::StorageDisabled => (
+                StatusCode::CONFLICT,
+                "storage_disabled",
+                "conflict_error",
+                "This endpoint requires storage.sqlite_path",
+            ),
             Self::BadRequest(message) => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request",

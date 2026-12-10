@@ -115,6 +115,23 @@ impl AliasTable {
         self.aliases.is_empty()
     }
 
+    /// The open breakers of `provider`'s deployments, counting each
+    /// (provider, model) once since aliases share its breaker.
+    pub(crate) fn open_breakers(&self, provider: Provider) -> usize {
+        let mut models: Vec<&str> = self
+            .aliases
+            .values()
+            .flatten()
+            .filter(|deployment| {
+                deployment.provider == provider && deployment.breaker.state() == BreakerState::Open
+            })
+            .map(|deployment| &*deployment.model)
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        models.len()
+    }
+
     pub(crate) fn contains(&self, alias: &str) -> bool {
         self.aliases.contains_key(alias)
     }
@@ -546,6 +563,9 @@ mod tests {
             Some(PlanError::NoneAvailable)
         );
         assert!(table.plan("different-provider", CHAT, &mut rng, 1).is_ok());
+        // The shared breaker counts once.
+        assert_eq!(table.open_breakers(Provider::Anthropic), 1);
+        assert_eq!(table.open_breakers(Provider::OpenAi), 0);
     }
 
     /// Opens the breaker of the first deployment `alias` would attempt.
