@@ -1,7 +1,7 @@
 mod health;
 mod inference;
 
-pub(crate) use inference::Inference;
+pub(crate) use inference::{Inference, Meter};
 
 use std::{
     sync::{

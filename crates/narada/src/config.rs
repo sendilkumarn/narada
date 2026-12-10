@@ -209,7 +209,6 @@ impl Default for MeteringConfig {
     }
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 impl MeteringConfig {
     /// The usage file; `None` disables it.
     pub(crate) fn usage_log_path(&self) -> Option<&Path> {
@@ -782,7 +781,6 @@ pub(crate) struct PricingConfig {
     cache_write: u64,
 }
 
-#[allow(dead_code)] // Wired into the inference routes in a later commit.
 impl PricingConfig {
     pub(crate) fn provider(&self) -> DeploymentProvider {
         self.provider
@@ -1423,7 +1421,6 @@ impl Config {
     }
 
     /// Price entries in file order.
-    #[allow(dead_code)] // Wired into the inference routes in a later commit.
     pub(crate) fn pricing(&self) -> &[PricingConfig] {
         &self.pricing
     }

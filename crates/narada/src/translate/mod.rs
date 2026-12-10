@@ -17,7 +17,6 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use hyper::body::Incoming;
 use serde_json::json;
 
 use crate::{error::GatewayError, providers};
@@ -36,7 +35,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Translate the response while retaining only the allowed upstream headers.
 pub(crate) async fn response(
-    upstream: axum::http::Response<Incoming>,
+    upstream: axum::http::Response<Body>,
     request: &ChatRequest,
     model: String,
 ) -> Response {
@@ -50,7 +49,7 @@ pub(crate) async fn response(
 
 /// Translate the response with the client-facing model for a routed request.
 pub(crate) async fn response_with_model(
-    upstream: axum::http::Response<Incoming>,
+    upstream: axum::http::Response<Body>,
     request: &ChatRequest,
     model: String,
 ) -> Response {
@@ -74,7 +73,7 @@ pub(crate) async fn response_with_model(
             translate_stream(body, ctx),
         )
             .into_response()
-    } else if let Ok(bytes) = to_bytes(Body::new(body), MAX_RESPONSE_BYTES).await {
+    } else if let Ok(bytes) = to_bytes(body, MAX_RESPONSE_BYTES).await {
         if parts.status.is_success() {
             match decode_response(&bytes) {
                 Ok(decoded) => (

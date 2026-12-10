@@ -3,12 +3,13 @@ use std::{
     future::{Future, IntoFuture},
     io,
     pin::pin,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
 use axum::{Router, serve::Listener};
-use tokio::{net::TcpListener, sync::oneshot};
+use tokio::{net::TcpListener, sync::oneshot, time::Instant};
 
 use crate::{
     access::{
@@ -17,13 +18,17 @@ use crate::{
     },
     auth::GatewayKeys,
     config::{Config, DeploymentProvider, ProviderEnablement, RouteName, Secret},
+    metering::{
+        pricing::{Price, PriceEntry, PriceTable},
+        sink::{FileSettings, UsageSink, UsageWriter},
+    },
     providers::{
         Adapter,
         anthropic::Anthropic,
         capabilities::{Operation, Provider},
         openai::OpenAi,
     },
-    routes::{self, Inference, Readiness},
+    routes::{self, Inference, Meter, Readiness},
     routing::{
         breaker::BreakerSettings,
         plan::{AliasTable, DeploymentSpec},
@@ -33,7 +38,8 @@ use crate::{
 };
 
 pub(crate) async fn run(config: &Config) -> Result<()> {
-    let inference = configure_inference(config)?;
+    let (meter, usage_writer) = configure_metering(config)?;
+    let inference = configure_inference(config, meter)?;
     let config = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
     let address = config.address();
@@ -44,18 +50,73 @@ pub(crate) async fn run(config: &Config) -> Result<()> {
     let readiness = Readiness::default();
     let app = routes::router(readiness.clone(), config.max_request_body_bytes, inference);
     tracing::info!(%address, "HTTP listener bound");
-    serve(
+    let result = serve(
         listener,
         app,
         readiness,
         shutdown,
         config.shutdown_timeout(),
     )
-    .await
-    .context("HTTP server failed")
+    .await;
+    if let Some(writer) = usage_writer {
+        // The usage file drains within the grace period that began with the
+        // shutdown signal, after the HTTP server has finished or given up.
+        let deadline = match &result {
+            Ok(Some(deadline)) => *deadline,
+            _ => Instant::now() + config.shutdown_timeout(),
+        };
+        writer.shutdown(deadline).await;
+    }
+    result.map(drop).context("HTTP server failed")
 }
 
-fn configure_inference(config: &Config) -> Result<Option<Inference>> {
+/// Builds the price table and the usage sink. Opens the usage file, if
+/// configured, and starts its writer.
+fn configure_metering(config: &Config) -> Result<(Arc<Meter>, Option<UsageWriter>)> {
+    let prices = PriceTable::new(
+        config
+            .pricing()
+            .iter()
+            .map(|entry| PriceEntry {
+                provider: match entry.provider() {
+                    DeploymentProvider::OpenAi => Provider::OpenAi,
+                    DeploymentProvider::Anthropic => Provider::Anthropic,
+                },
+                pattern: entry.model().to_owned(),
+                effective_from: entry.effective_from(),
+                price: Price {
+                    input: entry.input(),
+                    output: entry.output(),
+                    cache_read: entry.cache_read(),
+                    cache_write: entry.cache_write(),
+                },
+            })
+            .collect(),
+    );
+    let metering = &config.metering;
+    let (sink, writer) = match metering.usage_log_path() {
+        Some(path) => {
+            // The error names the setting rather than the path.
+            let (sink, writer) = UsageSink::with_file(FileSettings {
+                path: path.to_owned(),
+                max_bytes: metering.usage_log_max_bytes(),
+                max_files: metering.usage_log_max_files(),
+                queue_capacity: metering.usage_queue_capacity(),
+            })
+            .context("cannot open the usage file at metering.usage_log_path")?;
+            (sink, Some(writer))
+        }
+        None => (UsageSink::log_only(), None),
+    };
+    tracing::info!(
+        pricing_entries = config.pricing().len(),
+        usage_file = writer.is_some(),
+        "Metering configured"
+    );
+    Ok((Arc::new(Meter { prices, sink }), writer))
+}
+
+fn configure_inference(config: &Config, meter: Arc<Meter>) -> Result<Option<Inference>> {
     let aliases = configure_aliases(config)?;
     let mut providers = Vec::new();
     for (provider, settings, enablement) in [
@@ -118,6 +179,7 @@ fn configure_inference(config: &Config) -> Result<Option<Inference>> {
             config.translation.default_max_tokens(),
             aliases,
             config.routing.max_attempts(),
+            meter,
         )
     }))
 }
@@ -233,13 +295,15 @@ fn configure_aliases(config: &Config) -> Result<AliasTable> {
     ))
 }
 
+/// Serves until the shutdown signal, then drains within `shutdown_timeout`.
+/// Returns the end of that grace period when a signal started the shutdown.
 async fn serve<L: Listener>(
     listener: L,
     app: Router,
     readiness: Readiness,
     shutdown_signal: impl Future<Output = io::Result<()>>,
     shutdown_timeout: Duration,
-) -> io::Result<()>
+) -> io::Result<Option<Instant>>
 where
     L::Addr: Debug,
 {
@@ -258,13 +322,15 @@ where
         signal = shutdown_signal => {
             readiness.set_ready(false);
             signal?;
+            let deadline = Instant::now() + shutdown_timeout;
             let _ = stop.send(());
             tracing::info!("HTTP shutdown initiated");
-            shutdown::drain(server, shutdown_timeout).await
+            shutdown::drain(server, shutdown_timeout).await?;
+            Ok(Some(deadline))
         }
         result = &mut server => {
             readiness.set_ready(false);
-            result
+            result.map(|()| None)
         }
     }
 }
@@ -415,7 +481,9 @@ mod tests {
         started.notified().await;
         let shutdown_started = tokio::time::Instant::now();
         stop.send(()).unwrap();
-        server.await.unwrap().unwrap();
+        // The grace period returned for the usage file drain ends with the drain's.
+        let grace_end = server.await.unwrap().unwrap();
+        assert_eq!(grace_end, Some(shutdown_started + deadline));
         assert_eq!(shutdown_started.elapsed(), deadline);
         assert!(!readiness.is_ready());
     }

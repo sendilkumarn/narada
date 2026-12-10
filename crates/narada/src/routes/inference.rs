@@ -1,4 +1,7 @@
+mod metered;
 mod routed;
+
+pub(crate) use metered::Meter;
 
 use std::{
     error::Error,
@@ -8,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use axum::{
@@ -21,7 +24,7 @@ use axum::{
     routing::post,
 };
 use http_body_util::LengthLimitError;
-use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
 use crate::{
@@ -44,12 +47,15 @@ use crate::{
     transport::{Transport, TransportError},
 };
 
+use self::metered::{Attempt, Observed, request_stream_usage};
+
 pub(crate) struct Inference {
     authenticator: Authenticator,
     providers: Vec<(Adapter, Transport)>,
     default_max_tokens: u32,
     aliases: AliasTable,
     max_attempts: u32,
+    meter: Arc<Meter>,
 }
 
 impl Inference {
@@ -60,6 +66,7 @@ impl Inference {
         default_max_tokens: u32,
         aliases: AliasTable,
         max_attempts: u32,
+        meter: Arc<Meter>,
     ) -> Self {
         Self {
             authenticator: Authenticator::new(static_keys, virtual_keys),
@@ -67,6 +74,7 @@ impl Inference {
             default_max_tokens,
             aliases,
             max_attempts,
+            meter,
         }
     }
 
@@ -85,16 +93,14 @@ impl Inference {
 
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
         let inference = Arc::new(self);
-        let anthropic_enabled = inference.provider(Provider::Anthropic).is_some();
         // Model allowlists are checked against the buffered body.
         let restricts_models = inference.authenticator.restricts_models();
         for operation in [Operation::ChatCompletions, Operation::Messages] {
             let (credentials, dialect, routes_require_buffer) = match operation {
-                Operation::ChatCompletions => (
-                    CredentialHeaders::Bearer,
-                    ErrorDialect::Narada,
-                    anthropic_enabled || !inference.aliases.is_empty(),
-                ),
+                // Streaming chat bodies may need stream usage requested.
+                Operation::ChatCompletions => {
+                    (CredentialHeaders::Bearer, ErrorDialect::Narada, true)
+                }
                 Operation::Messages => (
                     CredentialHeaders::BearerOrApiKey,
                     ErrorDialect::Anthropic,
@@ -115,7 +121,11 @@ impl Inference {
                     max_request_body_bytes,
                 })
             } else if let Some(native) = native {
-                post(forward).with_state(native.clone())
+                post(forward).with_state(NativeInference {
+                    upstream: native.clone(),
+                    meter: Arc::clone(&inference.meter),
+                    operation,
+                })
             } else {
                 continue;
             };
@@ -184,7 +194,7 @@ async fn buffered(
     // Authentication inserts the principal before any inference handler
     // runs. Without one the handler was reached unauthenticated, so fail
     // closed rather than skip the model check.
-    let Some(principal) = parts.extensions.get::<Principal>() else {
+    let Some(principal) = parts.extensions.get::<Principal>().cloned() else {
         return GatewayError::Unauthorized.into_response();
     };
     let inference = &state.inference;
@@ -194,7 +204,7 @@ async fn buffered(
         .then(|| alias_model(&body))
         .flatten();
     if !policy.allows_model(model.as_deref()) {
-        log_denied(Some(&request_id), principal, "model");
+        log_denied(Some(&request_id), &principal, "model");
         return GatewayError::ModelNotPermitted.into_response();
     }
 
@@ -203,7 +213,14 @@ async fn buffered(
             return GatewayError::RequestBodyTooLarge.into_response();
         }
         return state
-            .route_alias(alias, parts.headers, body, request_id, &exceeded)
+            .route_alias(
+                alias,
+                parts.headers,
+                body,
+                request_id,
+                principal.clone(),
+                &exceeded,
+            )
             .await;
     }
 
@@ -224,18 +241,25 @@ async fn buffered(
             anthropic::request::encode(&chat).into(),
             parts.headers.get(REQUEST_ID_HEADER),
         );
-        return match send_upstream(
-            transport,
-            request,
+        let attempt = Attempt::direct(
+            Arc::clone(&inference.meter),
             request_id,
+            principal.clone(),
+            state.operation,
             Provider::Anthropic,
             "translated",
-            &exceeded,
-            None,
-        )
-        .await
-        {
-            Ok(upstream) => mark_upstream(translate::response(upstream, &chat, model).await),
+        );
+        return match send_upstream(transport, request, attempt, &exceeded).await {
+            Ok(observed) => {
+                let watch = translation_streams(&observed, &chat);
+                let (upstream, report) = observed.into_parts();
+                let response = translate::response(upstream, &chat, model).await;
+                mark_upstream(if watch {
+                    report.watch(response)
+                } else {
+                    response
+                })
+            }
             Err(error) => error.gateway_error().into_response(),
         };
     }
@@ -244,17 +268,47 @@ async fn buffered(
         Operation::ChatCompletions => Provider::OpenAi,
         Operation::Messages => Provider::Anthropic,
     };
-    match inference.provider(native) {
-        Some(upstream) => forward(
-            State(upstream.clone()),
-            Extension(request_id),
-            Extension(exceeded),
-            Request::from_parts(parts, Body::from(body)),
-        )
-        .await
-        .into_response(),
-        None => model_not_on_route(state.operation),
+    let Some(upstream) = inference.provider(native) else {
+        return model_not_on_route(state.operation);
+    };
+    let mut attempt = Attempt::direct(
+        Arc::clone(&inference.meter),
+        request_id,
+        principal.clone(),
+        state.operation,
+        native,
+        "native",
+    );
+    // Only OpenAI omits stream usage unless asked.
+    let body = match request_stream_usage_for(native, &body) {
+        Some(rewritten) => {
+            attempt.strip_usage = true;
+            Bytes::from(rewritten)
+        }
+        None => body,
+    };
+    forward_native(
+        upstream,
+        Request::from_parts(parts, Body::from(body)),
+        attempt,
+        &exceeded,
+    )
+    .await
+    .into_response()
+}
+
+/// The rewritten body when Narada must request stream usage from `provider`.
+fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
+    match provider {
+        Provider::OpenAi => request_stream_usage(body),
+        Provider::Anthropic => None,
     }
+}
+
+/// Whether the translated response streams, so that the translator may drop
+/// the upstream body at its terminal event.
+fn translation_streams(observed: &Observed, chat: &translate::ir::ChatRequest) -> bool {
+    chat.stream && observed.response.status().is_success()
 }
 
 fn model_not_on_route(operation: Operation) -> Response {
@@ -268,29 +322,50 @@ fn model_not_on_route(operation: Operation) -> Response {
     }
 }
 
+/// A route served by one provider without buffering the request body.
+#[derive(Clone)]
+struct NativeInference {
+    upstream: (Adapter, Transport),
+    meter: Arc<Meter>,
+    operation: Operation,
+}
+
 async fn forward(
-    State((adapter, transport)): State<(Adapter, Transport)>,
+    State(native): State<NativeInference>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
 ) -> Result<Response, GatewayError> {
-    let upstream = send_upstream(
-        &transport,
-        adapter.request(request),
+    // Authentication inserts the principal before any inference handler runs.
+    let Some(principal) = request.extensions().get::<Principal>().cloned() else {
+        return Err(GatewayError::Unauthorized);
+    };
+    let attempt = Attempt::direct(
+        native.meter,
         request_id,
-        adapter.provider(),
+        principal,
+        native.operation,
+        native.upstream.0.provider(),
         "native",
-        &exceeded,
-        None,
-    )
-    .await
-    .map_err(ExchangeError::gateway_error)?;
-    Ok(native_response(&adapter, upstream))
+    );
+    forward_native(&native.upstream, request, attempt, &exceeded).await
 }
 
-fn native_response(adapter: &Adapter, upstream: axum::http::Response<Incoming>) -> Response {
-    let (parts, incoming) = upstream.into_parts();
-    let mut response = Response::new(Body::new(incoming));
+async fn forward_native(
+    (adapter, transport): &(Adapter, Transport),
+    request: Request,
+    attempt: Attempt,
+    exceeded: &UploadLimit,
+) -> Result<Response, GatewayError> {
+    let observed = send_upstream(transport, adapter.request(request), attempt, exceeded)
+        .await
+        .map_err(ExchangeError::gateway_error)?;
+    Ok(native_response(adapter, observed.response))
+}
+
+fn native_response(adapter: &Adapter, upstream: axum::http::Response<Body>) -> Response {
+    let (parts, body) = upstream.into_parts();
+    let mut response = Response::new(body);
     *response.status_mut() = parts.status;
     *response.headers_mut() = adapter.response_headers(&parts.headers);
     mark_upstream(response)
@@ -318,21 +393,15 @@ impl ExchangeError {
     }
 }
 
-struct RoutedExchange<'a> {
-    alias: &'a str,
-    deployment_model: &'a str,
-    attempt: u32,
-}
-
+/// Sends one upstream attempt and observes its response body for metering.
 async fn send_upstream(
     transport: &Transport,
     request: Request,
-    request_id: Uuid,
-    provider: Provider,
-    mode: &'static str,
+    attempt: Attempt,
     exceeded: &UploadLimit,
-    routed: Option<RoutedExchange<'_>>,
-) -> Result<axum::http::Response<Incoming>, ExchangeError> {
+) -> Result<Observed, ExchangeError> {
+    let attempt_id = Uuid::new_v4();
+    let started_at = SystemTime::now();
     let started = Instant::now();
     let result = transport.send(request).await;
     let upstream_duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -342,34 +411,42 @@ async fn send_upstream(
         result.map_err(ExchangeError::Transport)
     };
 
-    let alias = routed.as_ref().map(|routed| routed.alias);
-    let deployment_model = routed.as_ref().map(|routed| routed.deployment_model);
-    let attempt = routed.map(|routed| routed.attempt);
+    let request_id = attempt.request_id;
+    let provider = attempt.provider;
+    let mode = attempt.mode;
+    let alias = attempt.routed.as_ref().map(|routed| &*routed.alias);
+    let deployment_model = attempt
+        .routed
+        .as_ref()
+        .map(|routed| &*routed.deployment_model);
+    let number = attempt.routed.as_ref().map(|_| attempt.number);
     match &result {
         Ok(upstream) => tracing::info!(
             %request_id,
+            %attempt_id,
             provider = provider.name(),
             mode,
             alias,
             deployment_model,
-            attempt,
+            attempt = number,
             upstream_status = upstream.status().as_u16(),
             upstream_duration_ms,
             "Upstream exchange completed",
         ),
         Err(error) => tracing::info!(
             %request_id,
+            %attempt_id,
             provider = provider.name(),
             mode,
             alias,
             deployment_model,
-            attempt,
+            attempt = number,
             error = error.gateway_error().code(),
             upstream_duration_ms,
             "Upstream exchange failed",
         ),
     }
-    result
+    result.map(|upstream| attempt.observe(attempt_id, started_at, upstream))
 }
 
 #[derive(Clone, Default)]
@@ -437,6 +514,7 @@ impl HttpBody for TrackedUpload {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod metering;
     mod routed;
 
     use std::{net::SocketAddr, time::Duration};
@@ -458,6 +536,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        metering::{pricing::PriceTable, sink::UsageSink},
         providers::{anthropic::Anthropic, openai::OpenAi},
         routes::{self, Readiness},
         routing::breaker::BreakerSettings,
@@ -511,8 +590,17 @@ mod tests {
                 123,
                 aliases,
                 max_attempts,
+                log_only_meter(),
             )),
         )
+    }
+
+    /// Logs usage events without prices or a usage file.
+    fn log_only_meter() -> Arc<Meter> {
+        Arc::new(Meter {
+            prices: PriceTable::default(),
+            sink: UsageSink::log_only(),
+        })
     }
 
     fn upstreams(
@@ -1091,7 +1179,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_upload_streams_until_it_crosses_the_limit() {
-        for provider in PROVIDERS {
+        // The chat route always buffers its uploads to request stream usage.
+        for provider in [Provider::Anthropic] {
             let path = path(provider);
             let (credential_header, key) = credential(provider == Provider::OpenAi);
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1879,6 +1968,7 @@ mod tests {
                 .filter(|event| {
                     event["fields"]["provider"] == provider.name()
                         && event["fields"]["mode"] == "native"
+                        && event["fields"]["message"] != "Usage recorded"
                 })
                 .collect();
             assert_eq!(exchanges.len(), 2, "{text}");
@@ -1900,7 +1990,9 @@ mod tests {
         let translated: Vec<_> = events
             .iter()
             .map(|event| &event["fields"])
-            .filter(|fields| fields["mode"] == "translated")
+            .filter(|fields| {
+                fields["mode"] == "translated" && fields["message"] != "Usage recorded"
+            })
             .collect();
         assert_eq!(translated.len(), 2);
         assert!(
