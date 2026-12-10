@@ -165,7 +165,7 @@ fn count(value: u128) -> Value {
     }
 }
 
-pub(super) fn audit_event(event: &AuditEvent) -> Value {
+pub(crate) fn audit_event(event: &AuditEvent) -> Value {
     json!({
         "id": event.id,
         "timestamp": time_ms(event.timestamp_ms),

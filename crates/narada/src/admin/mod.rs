@@ -21,6 +21,9 @@ mod query;
 mod status;
 mod throttle;
 
+/// An audit event as `GET /admin/v1/audit` shows it.
+pub(crate) use json::audit_event as audit_json;
+
 use std::sync::Arc;
 
 use axum::{

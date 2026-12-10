@@ -1438,6 +1438,8 @@ matched route template (or `unmatched`).
 | `narada_circuit_breakers_open` | gauge | `provider` | Deployment circuit breakers currently open |
 | `narada_usage_events_dropped_total` | counter | `sink` | Usage events dropped from a full queue; `sink` is `file` or `database` |
 | `narada_catalog_swaps_total` | counter | none | Live catalog snapshots swapped in by management changes |
+| `narada_webhook_deliveries_total` | counter | `webhook`, `result` | Webhook delivery attempts; `result` is `success`, `retried` (a failed attempt that will be retried), `rejected` (permanent `4xx`, batch dropped), or `failed` (retries exhausted or shutdown deadline, batch dropped). Present only when webhooks are configured |
+| `narada_webhook_events_dropped_total` | counter | `webhook` | Webhook events dropped from a full queue or with a rejected or failed batch. Present only when webhooks are configured |
 
 Both histograms use the same fixed buckets, in seconds: 0.005, 0.01, 0.025,
 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, and 300, plus `+Inf`. The
@@ -1485,6 +1487,89 @@ URLs, query strings, header values, key material, or client model strings.
 Identifiers come from configuration, so do not put secrets in them. Only
 inference requests produce spans, not admin requests. `otlp_headers` values
 are secret and never logged.
+
+## Webhooks
+
+Webhooks push usage and audit events to your own HTTP receivers, such as a
+billing system, in signed batches. Configure up to 8 in TOML:
+
+```toml
+[[webhooks]]
+name = "billing"                     # 1-32 of a-z, 0-9, _ (starts with a letter)
+url = "https://billing.example.com/narada"
+events = ["usage", "audit"]          # "audit" requires storage
+batch_max_events = 100               # 1-1000 (default 100)
+flush_millis = 1000                  # 50-60000 (default 1000)
+queue_capacity = 10000               # 1-1000000 (default 10000)
+max_retries = 5                      # 0-20 (default 5)
+timeout_seconds = 10                 # 1-300 per attempt (default 10)
+```
+
+- The signing secret is read only from the environment, from
+  `NARADA_WEBHOOK_<NAME uppercased>_SECRET` (`NARADA_WEBHOOK_BILLING_SECRET`
+  above): 32 to 1024 visible ASCII characters, such as the output of
+  `openssl rand -hex 32`. It is required, and a `secret` key in the file is
+  rejected. Configuration loading fails without it, also for `narada db`
+  commands that read the same file.
+- `url` must be `https`, or `http` only for a loopback host (`localhost`,
+  `127.0.0.0/8`, `[::1]`), with no user info, query, or fragment. Delivery uses
+  the same TLS transport and platform roots as provider requests.
+- `usage` events are exactly the JSON objects of the
+  [usage log](#usage-events); `audit` events are the items of
+  `GET /admin/v1/audit` (with the stored `id` and `timestamp`), sent only after
+  the management change has committed.
+
+Each webhook has a bounded in-memory queue. Requests never wait for it: when it
+is full, events are dropped, counted in `narada_webhook_events_dropped_total`,
+and reported by a `warn` `"Webhook events dropped"` log (with `sink =
+"webhook"`, the webhook name, and the count since the last warning) at most
+once a minute. One worker per webhook sends one request at a time, so events
+arrive in order:
+
+```http
+POST /narada HTTP/1.1
+content-type: application/json
+narada-webhook-id: 3f0c1d9e-6b8a-4f3e-9d0e-2a7c5b1e4f60
+narada-webhook-timestamp: 1796904000
+narada-webhook-signature: v1=5d41402abc4b2a76b9719d911017c592...
+
+{"type":"usage","events":[{"type":"usage","version":1,...},...]}
+```
+
+A batch holds events of one `type` (`usage` or `audit`), at most
+`batch_max_events`; it is sent when full, `flush_millis` after its first event,
+or when an event of the other type arrives. `narada-webhook-id` is a UUID per
+batch that stays the same across retries, so receivers can deduplicate.
+`narada-webhook-timestamp` is the Unix time in seconds of each attempt, and
+`narada-webhook-signature` is `v1=` followed by the lowercase hex
+HMAC-SHA256, keyed with the secret's bytes, of `<timestamp>.<raw body>`.
+
+A `2xx` answer completes the delivery. A `4xx` other than `408` and `429` is
+permanent: the batch is dropped and counted. Any other status, a connection
+error, or a timeout is retried after 1 s, doubling up to 60 s, or after the
+receiver's `retry-after` delta-seconds (capped at 60 s), at most `max_retries`
+times; then the batch is dropped and counted. Delivery is at least once while
+the process runs, so deduplicate by `narada-webhook-id` (and, for usage,
+`attempt_id`). Queues are not persisted: on shutdown Narada sends what is
+queued at once and stops within `server.shutdown_timeout_seconds`, dropping
+(and counting) what is left; a crash loses queued events. Reconcile against
+the [usage API](#usage-and-audit-queries) when you need completeness.
+
+Narada never logs webhook URLs, secrets, or response bodies. To verify a
+delivery, recompute the signature over the raw body before parsing it, compare
+in constant time, and reject stale timestamps:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, headers, body: bytes, tolerance: int = 300) -> bool:
+    timestamp = headers["narada-webhook-timestamp"]
+    if abs(time.time() - int(timestamp)) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), timestamp.encode() + b"." + body,
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest("v1=" + expected, headers["narada-webhook-signature"])
+```
 
 ## Dashboard
 

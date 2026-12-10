@@ -20,6 +20,7 @@ mod storage;
 mod telemetry;
 mod translate;
 mod transport;
+mod webhooks;
 
 #[cfg(test)]
 mod robustness_tests;
