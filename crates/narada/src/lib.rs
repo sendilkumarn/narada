@@ -5,6 +5,11 @@ mod admin;
 mod auth;
 mod catalog;
 mod cli;
+#[allow(
+    dead_code,
+    reason = "wired into startup together with the PostgreSQL storage backend"
+)]
+mod cluster;
 mod config;
 mod control;
 mod error;

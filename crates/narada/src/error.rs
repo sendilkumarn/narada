@@ -35,6 +35,8 @@ pub(crate) enum GatewayError {
     QuotaExceeded {
         retry_after_seconds: Option<u64>,
     },
+    /// A cluster limit needed the shared store, which failed.
+    LimitsUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,12 @@ impl GatewayError {
                 "quota_exceeded",
                 "rate_limit_error",
                 "Token quota exceeded",
+            ),
+            Self::LimitsUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "limits_unavailable",
+                "api_error",
+                "Limits cannot be checked",
             ),
         }
     }
