@@ -26,6 +26,9 @@ const SETTINGS: &[&str] = &[
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
+    "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
+    "NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS",
+    "NARADA_SERVER_MAX_CONNECTIONS",
     "NARADA_LOGGING_LEVEL",
     "NARADA_LOGGING_FORMAT",
     "NARADA_GATEWAY_API_KEYS",
@@ -398,6 +401,24 @@ fn configured_body_limit_is_enforced_over_tcp() {
     assert_eq!(rejected.status, 413);
     rejected.request_id();
     assert_eq!(rejected.json()["error"]["code"], "request_body_too_large");
+}
+
+#[test]
+fn a_client_slow_to_send_headers_is_disconnected() {
+    let server = Server::start(&[("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "1")]);
+    let mut stream = server.connect();
+    let started = Instant::now();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: narada.test\r\nX-Slow: ")
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(!String::from_utf8_lossy(&raw).contains("HTTP/1.1 200"));
+    // The server still serves complete requests and shuts down cleanly.
+    assert_eq!(server.get("/health").status, 200);
+    let (status, log) = server.stop("TERM");
+    assert!(status.success(), "{status}\n{}", log.join("\n"));
 }
 
 #[test]

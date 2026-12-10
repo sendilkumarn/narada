@@ -24,6 +24,9 @@ use crate::{
 };
 
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
+const MAX_HEADER_READ_TIMEOUT_SECONDS: u64 = 300;
+const MAX_REQUEST_BODY_TIMEOUT_SECONDS: u64 = 3_600;
+const MAX_CONNECTIONS: usize = 1_000_000;
 
 /// A secret string whose debug representation redacts its contents.
 #[derive(Clone)]
@@ -958,6 +961,9 @@ pub(crate) struct ServerConfig {
     port: u16,
     shutdown_timeout_seconds: u64,
     pub(crate) max_request_body_bytes: usize,
+    header_read_timeout_seconds: u64,
+    request_body_timeout_seconds: u64,
+    max_connections: usize,
 }
 
 impl Default for ServerConfig {
@@ -967,6 +973,9 @@ impl Default for ServerConfig {
             port: 4000,
             shutdown_timeout_seconds: 30,
             max_request_body_bytes: 1_048_576,
+            header_read_timeout_seconds: 30,
+            request_body_timeout_seconds: 60,
+            max_connections: 10_000,
         }
     }
 }
@@ -978,6 +987,22 @@ impl ServerConfig {
 
     pub(crate) fn shutdown_timeout(&self) -> Duration {
         Duration::from_secs(self.shutdown_timeout_seconds)
+    }
+
+    /// The time a client has to send a request's headers, which also bounds
+    /// an idle keep-alive connection.
+    pub(crate) fn header_read_timeout(&self) -> Duration {
+        Duration::from_secs(self.header_read_timeout_seconds)
+    }
+
+    /// The time a client has to send a request's body.
+    pub(crate) fn request_body_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_body_timeout_seconds)
+    }
+
+    /// The connections each listener serves at once.
+    pub(crate) fn max_connections(&self) -> usize {
+        self.max_connections
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -992,6 +1017,21 @@ impl ServerConfig {
         if self.max_request_body_bytes == 0 {
             return Err(ConfigError::InvalidSetting(
                 "server.max_request_body_bytes must be nonzero",
+            ));
+        }
+        if !(1..=MAX_HEADER_READ_TIMEOUT_SECONDS).contains(&self.header_read_timeout_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "server.header_read_timeout_seconds must be between 1 and 300",
+            ));
+        }
+        if !(1..=MAX_REQUEST_BODY_TIMEOUT_SECONDS).contains(&self.request_body_timeout_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "server.request_body_timeout_seconds must be between 1 and 3600",
+            ));
+        }
+        if !(1..=MAX_CONNECTIONS).contains(&self.max_connections) {
+            return Err(ConfigError::InvalidSetting(
+                "server.max_connections must be between 1 and 1000000",
             ));
         }
         Ok(())
@@ -1210,6 +1250,27 @@ impl Config {
             str::parse,
         )?;
         apply_override(
+            &mut config.server.header_read_timeout_seconds,
+            &lookup,
+            "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
+            "an integer from 1 to 300",
+            str::parse,
+        )?;
+        apply_override(
+            &mut config.server.request_body_timeout_seconds,
+            &lookup,
+            "NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS",
+            "an integer from 1 to 3600",
+            str::parse,
+        )?;
+        apply_override(
+            &mut config.server.max_connections,
+            &lookup,
+            "NARADA_SERVER_MAX_CONNECTIONS",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )?;
+        apply_override(
             &mut config.logging.level,
             &lookup,
             "NARADA_LOGGING_LEVEL",
@@ -1395,8 +1456,20 @@ mod tests {
         );
         assert_eq!(config.server.shutdown_timeout(), Duration::from_secs(30));
         assert_eq!(config.server.max_request_body_bytes, 1_048_576);
+        assert_eq!(
+            server_connection_values(&config),
+            (Duration::from_secs(30), Duration::from_secs(60), 10_000)
+        );
         assert!(matches!(config.logging.level, LogLevel::Info));
         assert!(matches!(config.logging.format, LogFormat::Json));
+    }
+
+    fn server_connection_values(config: &Config) -> (Duration, Duration, usize) {
+        (
+            config.server.header_read_timeout(),
+            config.server.request_body_timeout(),
+            config.server.max_connections(),
+        )
     }
 
     #[test]
@@ -1420,6 +1493,9 @@ mod tests {
                 "NARADA_SERVER_PORT" => "4123",
                 "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS" => "45",
                 "NARADA_SERVER_MAX_REQUEST_BODY_BYTES" => "4096",
+                "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS" => "5",
+                "NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS" => "7",
+                "NARADA_SERVER_MAX_CONNECTIONS" => "9",
                 "NARADA_LOGGING_LEVEL" => "debug",
                 "NARADA_LOGGING_FORMAT" => "text",
                 _ => return Err(VarError::NotPresent),
@@ -1433,6 +1509,10 @@ mod tests {
         );
         assert_eq!(config.server.shutdown_timeout(), Duration::from_secs(45));
         assert_eq!(config.server.max_request_body_bytes, 4096);
+        assert_eq!(
+            server_connection_values(&config),
+            (Duration::from_secs(5), Duration::from_secs(7), 9)
+        );
         assert!(matches!(config.logging.level, LogLevel::Debug));
         assert!(matches!(config.logging.format, LogFormat::Text));
     }
@@ -1455,6 +1535,12 @@ mod tests {
             ("NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "0"),
             ("NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "86401"),
             ("NARADA_SERVER_MAX_REQUEST_BODY_BYTES", "0"),
+            ("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "0"),
+            ("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "301"),
+            ("NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS", "0"),
+            ("NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS", "3601"),
+            ("NARADA_SERVER_MAX_CONNECTIONS", "0"),
+            ("NARADA_SERVER_MAX_CONNECTIONS", "1000001"),
         ] {
             let result = Config::load_with_env(None, |key| {
                 if key == name {
@@ -1524,6 +1610,10 @@ mod tests {
             defaults.server.max_request_body_bytes
         );
         assert_eq!(
+            server_connection_values(&example),
+            server_connection_values(&defaults)
+        );
+        assert_eq!(
             format!("{:?}", example.logging),
             format!("{:?}", defaults.logging)
         );
@@ -1579,6 +1669,9 @@ mod tests {
             "NARADA_ANTHROPIC_API_KEY",
         ];
         let default_names = [
+            "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
+            "NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS",
+            "NARADA_SERVER_MAX_CONNECTIONS",
             "NARADA_OPENAI_BASE_URL",
             "NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS",
             "NARADA_OPENAI_RESPONSE_HEADER_TIMEOUT_SECONDS",
@@ -1653,6 +1746,10 @@ mod tests {
             format!("{:?}", defaults.logging)
         );
         for example in [config, defaults_from_env] {
+            assert_eq!(
+                server_connection_values(&example),
+                server_connection_values(&defaults)
+            );
             assert_provider_defaults(&example.providers.openai, &defaults.providers.openai);
             assert_provider_defaults(&example.providers.anthropic, &defaults.providers.anthropic);
             assert_eq!(
@@ -2750,6 +2847,12 @@ mod tests {
             "[server]\nshutdown_timeout_seconds = 0",
             "[server]\nshutdown_timeout_seconds = 86401",
             "[server]\nmax_request_body_bytes = 0",
+            "[server]\nheader_read_timeout_seconds = 0",
+            "[server]\nheader_read_timeout_seconds = 301",
+            "[server]\nrequest_body_timeout_seconds = 0",
+            "[server]\nrequest_body_timeout_seconds = 3601",
+            "[server]\nmax_connections = 0",
+            "[server]\nmax_connections = 1000001",
         ] {
             assert!(
                 matches!(
@@ -2769,9 +2872,20 @@ mod tests {
                 ("NARADA_SERVER_PORT", "65535"),
                 ("NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "86400"),
                 ("NARADA_SERVER_MAX_REQUEST_BODY_BYTES", "1"),
+                ("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "300"),
+                ("NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS", "3600"),
+                ("NARADA_SERVER_MAX_CONNECTIONS", "1000000"),
             ]),
         )
         .unwrap();
+        assert_eq!(
+            server_connection_values(&config),
+            (
+                Duration::from_secs(300),
+                Duration::from_secs(3_600),
+                1_000_000
+            )
+        );
         assert_eq!(config.server.address().port(), 65535);
         assert_eq!(
             config.server.shutdown_timeout(),
@@ -2784,9 +2898,16 @@ mod tests {
             env_from(&[
                 ("NARADA_SERVER_PORT", "1"),
                 ("NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "1"),
+                ("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "1"),
+                ("NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS", "1"),
+                ("NARADA_SERVER_MAX_CONNECTIONS", "1"),
             ]),
         )
         .unwrap();
+        assert_eq!(
+            server_connection_values(&config),
+            (Duration::from_secs(1), Duration::from_secs(1), 1)
+        );
         assert_eq!(config.server.address().port(), 1);
         assert_eq!(config.server.shutdown_timeout(), Duration::from_secs(1));
     }
@@ -2802,6 +2923,9 @@ mod tests {
             ("NARADA_SERVER_PORT", " 4000"),
             ("NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS", "1.5"),
             ("NARADA_SERVER_MAX_REQUEST_BODY_BYTES", "1MB"),
+            ("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "1.5"),
+            ("NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS", "-1"),
+            ("NARADA_SERVER_MAX_CONNECTIONS", "10k"),
             ("NARADA_LOGGING_LEVEL", "verbose"),
             ("NARADA_LOGGING_LEVEL", "INFO"),
             ("NARADA_LOGGING_FORMAT", "yaml"),

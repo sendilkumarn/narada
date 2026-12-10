@@ -911,6 +911,7 @@ mod tests {
             GatewayError::NotFound => StatusCode::NOT_FOUND,
             GatewayError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             GatewayError::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            GatewayError::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             GatewayError::Unauthorized => StatusCode::UNAUTHORIZED,
             GatewayError::UpstreamUnavailable | GatewayError::UpstreamError => {
                 StatusCode::BAD_GATEWAY
@@ -951,6 +952,11 @@ mod tests {
                 "request_body_too_large",
                 "request_too_large",
                 "Request body exceeds the configured limit",
+            ),
+            RequestTimeout => (
+                "request_timeout",
+                "timeout_error",
+                "Request body was not received in time",
             ),
             Unauthorized => (
                 "unauthorized",
@@ -1316,6 +1322,51 @@ mod tests {
             listener.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
+    }
+
+    /// A request body that sends a prefix and then nothing more.
+    struct Stalled(Option<&'static str>);
+
+    impl HttpBody for Stalled {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            match self.0.take() {
+                Some(prefix) => {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(prefix.as_bytes())))))
+                }
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_not_sent_in_time_is_a_408_in_the_route_dialect() {
+        // The upstream accepts nothing, so no request can be answered by it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = app_with_providers(
+            &[(Provider::OpenAi, address), (Provider::Anthropic, address)],
+            1024,
+            DEADLINE,
+        );
+        for provider in PROVIDERS {
+            for prefix in [None, Some("{\"model\":")] {
+                let request = crate::server::with_body_timeout(
+                    request(provider, Body::new(Stalled(prefix))),
+                    Duration::from_millis(50),
+                );
+                let response = timeout(DEADLINE, gateway.clone().oneshot(request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_error(response, provider, GatewayError::RequestTimeout).await;
+            }
+        }
     }
 
     #[tokio::test]

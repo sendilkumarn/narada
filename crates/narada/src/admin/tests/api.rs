@@ -536,6 +536,34 @@ impl axum::body::HttpBody for Undeclared {
     }
 }
 
+/// A body that never sends anything.
+struct Stalled;
+
+impl axum::body::HttpBody for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_body_not_sent_in_time_is_a_408() {
+    let harness = Harness::new().await;
+    let request = Request::post("/admin/v1/organizations")
+        .header(header::AUTHORIZATION, format!("Bearer {ADMIN_KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::new(Stalled))
+        .unwrap();
+    let request = crate::server::with_body_timeout(request, Duration::from_millis(50));
+    let reply = send_request(&harness.admin, request).await;
+    assert_error(&reply, StatusCode::REQUEST_TIMEOUT, "request_timeout");
+}
+
 #[tokio::test]
 async fn usage_is_aggregated_and_audit_events_page_newest_first() {
     let harness = Harness::new().await;

@@ -21,9 +21,9 @@ getrandom = "0.4"
 ring = { version = "0.17", default-features = false }
 rusqlite = { version = "0.44", default-features = false, features = ["backup", "bundled", "cache"] }
 http-body-util = "0.1"
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "service", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 serde = { version = "1", features = ["derive"] }

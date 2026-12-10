@@ -22,7 +22,9 @@ use axum::{
 use tower_http::limit::RequestBodyLimitLayer;
 use uuid::Uuid;
 
-use crate::{REQUEST_ID_HEADER, access::principal::Principal, error::GatewayError};
+use crate::{
+    REQUEST_ID_HEADER, access::principal::Principal, error::GatewayError, server::BodyTimeout,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct Readiness(Arc<AtomicBool>);
@@ -71,8 +73,17 @@ fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
 #[derive(Clone)]
 struct UpstreamResponse;
 
+/// Renders body limit rejections, and failures to read a body that timed
+/// out, as gateway errors.
 async fn normalize_body_limit(request: Request, next: Next) -> Response {
+    let body_timeout = request.extensions().get::<BodyTimeout>().cloned();
     let response = next.run(request).await;
+    // Whatever the handler made of the failed read, the client was too slow.
+    if body_timeout.is_some_and(|timeout| timeout.expired())
+        && response.extensions().get::<UpstreamResponse>().is_none()
+    {
+        return GatewayError::RequestTimeout.into_response();
+    }
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && response.extensions().get::<UpstreamResponse>().is_none()
         && response.extensions().get::<GatewayError>().is_none()

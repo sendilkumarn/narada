@@ -31,6 +31,7 @@ use crate::{
     catalog::EntityError,
     control::{Control, ControlError},
     routes::observe_admin_request,
+    server::BodyTimeout,
     storage::StorageError,
 };
 
@@ -136,9 +137,14 @@ async fn reject_query(request: Request, next: Next) -> Response {
 #[derive(Clone)]
 struct Rendered;
 
-/// Renders the body limit's own rejection as an admin error.
+/// Renders the body limit's own rejection, and failures to read a body
+/// that timed out, as admin errors.
 async fn normalize_errors(request: Request, next: Next) -> Response {
+    let body_timeout = request.extensions().get::<BodyTimeout>().cloned();
     let response = next.run(request).await;
+    if body_timeout.is_some_and(|timeout| timeout.expired()) {
+        return AdminError::RequestTimeout.into_response();
+    }
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && response.extensions().get::<Rendered>().is_none()
     {
@@ -160,6 +166,8 @@ pub(crate) enum AdminError {
     Unprocessable(String),
     UnsupportedMediaType,
     PayloadTooLarge,
+    /// The body was not received within `server.request_body_timeout_seconds`.
+    RequestTimeout,
     Internal,
 }
 
@@ -210,6 +218,12 @@ impl AdminError {
                 "payload_too_large",
                 "invalid_request_error",
                 "Request body exceeds 1 MiB",
+            ),
+            Self::RequestTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "timeout_error",
+                "Request body was not received in time",
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

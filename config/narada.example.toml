@@ -3,6 +3,11 @@ host = "127.0.0.1"
 port = 4000
 shutdown_timeout_seconds = 30
 max_request_body_bytes = 1048576
+# Both listeners: the time to send request headers (also the idle keep-alive
+# limit) and a request body, and the connections each serves at once.
+header_read_timeout_seconds = 30
+request_body_timeout_seconds = 60
+max_connections = 10000
 
 [logging]
 level = "info"

@@ -23,6 +23,8 @@ mod translate;
 mod transport;
 
 #[cfg(test)]
+mod robustness_tests;
+#[cfg(test)]
 mod test_logs;
 
 use anyhow::{Context, Result};
@@ -46,7 +48,7 @@ pub fn run() -> Result<()> {
                 .build()
                 .context("cannot create the Tokio runtime")?;
             let result = runtime.block_on(server::run(config));
-            // Axum runs each connection in a Tokio task. Dropping the owned
+            // Each connection runs in a Tokio task. Dropping the owned
             // runtime cancels any connection still active after the drain.
             drop(runtime);
             result

@@ -14,6 +14,9 @@ pub(crate) enum GatewayError {
     NotFound,
     MethodNotAllowed,
     RequestBodyTooLarge,
+    /// The client did not send the request body within
+    /// `server.request_body_timeout_seconds`.
+    RequestTimeout,
     Unauthorized,
     UpstreamUnavailable,
     UpstreamTimeout,
@@ -22,10 +25,16 @@ pub(crate) enum GatewayError {
     ModelNotOnRoute,
     RouteNotPermitted,
     ModelNotPermitted,
-    RateLimited { retry_after_seconds: u64 },
+    RateLimited {
+        retry_after_seconds: u64,
+    },
     ConcurrencyLimited,
-    BudgetExceeded { retry_after_seconds: Option<u64> },
-    QuotaExceeded { retry_after_seconds: Option<u64> },
+    BudgetExceeded {
+        retry_after_seconds: Option<u64>,
+    },
+    QuotaExceeded {
+        retry_after_seconds: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +147,12 @@ impl GatewayError {
                 "request_body_too_large",
                 "request_too_large",
                 "Request body exceeds the configured limit",
+            ),
+            Self::RequestTimeout => (
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "timeout_error",
+                "Request body was not received in time",
             ),
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
@@ -316,6 +331,15 @@ mod tests {
                 "request_body_too_large",
                 "request_too_large",
                 "Request body exceeds the configured limit",
+                None,
+                None,
+            ),
+            (
+                GatewayError::RequestTimeout,
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "timeout_error",
+                "Request body was not received in time",
                 None,
                 None,
             ),

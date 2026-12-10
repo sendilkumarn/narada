@@ -1,6 +1,7 @@
+mod connection;
+
 use std::{
-    fmt::Debug,
-    future::{Future, IntoFuture},
+    future::Future,
     io,
     pin::pin,
     sync::Arc,
@@ -9,6 +10,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use axum::{Router, serve::Listener};
+pub(crate) use connection::BodyTimeout;
+#[cfg(test)]
+pub(crate) use connection::with_body_timeout;
+use connection::{ConnectionSettings, TcpAcceptor};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
@@ -94,6 +99,7 @@ pub(crate) async fn run(config: Config) -> Result<()> {
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot bind HTTP listener to {address}"))?;
+    let connections = ConnectionSettings::new(server);
     let readiness = Readiness::default();
     let app = routes::router(readiness.clone(), server.max_request_body_bytes, inference);
     tracing::info!(%address, "HTTP listener bound");
@@ -107,8 +113,9 @@ pub(crate) async fn run(config: Config) -> Result<()> {
                 .with_context(|| format!("cannot bind admin listener to {address}"))?;
             tracing::info!(%address, "Admin listener bound");
             Some(tokio::spawn(serve_admin(
-                listener,
+                TcpAcceptor::new(listener),
                 admin::router(control),
+                connections,
                 admin_stopped,
                 server.shutdown_timeout(),
             )))
@@ -122,7 +129,15 @@ pub(crate) async fn run(config: Config) -> Result<()> {
         stop_admin.send_replace(true);
         result
     };
-    let result = serve(listener, app, readiness, signal, server.shutdown_timeout()).await;
+    let result = serve(
+        TcpAcceptor::new(listener),
+        app,
+        connections,
+        readiness,
+        signal,
+        server.shutdown_timeout(),
+    )
+    .await;
     stop_admin.send_replace(true);
     // Writers drain within the grace period that began with the shutdown
     // signal, after the HTTP servers have finished or given up.
@@ -363,17 +378,16 @@ fn configure_inference(config: &Config, live: Live, sink: UsageSink) -> Result<O
 /// Serves the admin router until `stop`, then drains within
 /// `shutdown_timeout`.
 async fn serve_admin(
-    listener: TcpListener,
+    listener: TcpAcceptor,
     app: Router,
+    connections: ConnectionSettings,
     mut stop: watch::Receiver<bool>,
     shutdown_timeout: Duration,
 ) -> io::Result<()> {
     let mut graceful = stop.clone();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = graceful.wait_for(|stopped| *stopped).await;
-        })
-        .into_future();
+    let server = connection::serve(listener, app, connections, async move {
+        let _ = graceful.wait_for(|stopped| *stopped).await;
+    });
     let mut server = pin!(server);
     let stopped = async move {
         // The guard is not `Send`, so it is dropped here.
@@ -390,22 +404,19 @@ async fn serve_admin(
 async fn serve<L: Listener>(
     listener: L,
     app: Router,
+    connections: ConnectionSettings,
     readiness: Readiness,
     shutdown_signal: impl Future<Output = io::Result<()>>,
     shutdown_timeout: Duration,
 ) -> io::Result<Option<Instant>>
 where
-    L::Addr: Debug,
+    L::Addr: Clone + Send + Sync + 'static,
 {
     let (stop, stop_requested) = oneshot::channel();
     let graceful = async move {
         let _ = stop_requested.await;
     };
-    let mut server = pin!(
-        axum::serve(listener, app)
-            .with_graceful_shutdown(graceful)
-            .into_future()
-    );
+    let mut server = pin!(connection::serve(listener, app, connections, graceful));
 
     readiness.set_ready(true);
     tokio::select! {
@@ -490,6 +501,12 @@ mod tests {
 
     use super::*;
 
+    const CONNECTIONS: ConnectionSettings = ConnectionSettings {
+        header_read_timeout: Duration::from_secs(30),
+        request_body_timeout: Duration::from_secs(60),
+        max_connections: 16,
+    };
+
     #[tokio::test]
     async fn shutdown_marks_unready_and_drains_an_active_request() {
         async fn slow(
@@ -511,6 +528,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             Duration::from_secs(5),
@@ -559,6 +577,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             deadline,
@@ -587,6 +606,7 @@ mod tests {
             serve(
                 listener,
                 Router::new(),
+                CONNECTIONS,
                 readiness.clone(),
                 async { Err(io::Error::other("signal failure")) },
                 Duration::from_secs(5),
@@ -611,6 +631,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             Duration::from_secs(5),
