@@ -10,6 +10,8 @@ mod control;
 mod error;
 mod limits;
 mod metering;
+#[allow(dead_code)]
+mod observability;
 mod providers;
 mod routes;
 mod routing;
