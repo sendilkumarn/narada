@@ -3,15 +3,17 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 6).** Narada provides native OpenAI
+> **Status: early development (Milestone 7).** Narada provides native OpenAI
 > Chat Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic
 > protocol translation, and model routing with aliases, weighted and priority
 > selection, retries, fallbacks, and circuit breakers over per-provider pooled
 > upstream transports. Gateway access uses virtual API keys that belong to
 > teams in organizations, with key expiry, rotation through overlapping keys,
 > and route and model permissions, alongside static gateway API keys. It is not
-> production-ready; usage metering, rate limits, and budgets are not
-> implemented yet. See the [roadmap](ROADMAP.md).
+> production-ready. Milestone 7 adds token usage extraction, versioned model
+> pricing, cost calculation, usage events in logs and an optional rotating
+> file, and attempt IDs; rate limits, concurrency limits, and budgets are still
+> planned. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -24,7 +26,8 @@ authentication with static and virtual keys, route and model permissions,
 provider-specific error dialects, native OpenAI Chat
 Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
 translation, and model routing with aliases, retries, fallbacks, and circuit
-breakers. Rate limits, usage metering, and budgets are planned. Use this
+breakers, plus token and cost metering with usage events. Rate limits and
+budgets are planned. Use this
 build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
@@ -85,6 +88,10 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `routing.max_attempts` | `NARADA_ROUTING_MAX_ATTEMPTS` | `3` | Integer 1–10 |
 | `routing.breaker_failure_threshold` | `NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD` | `5` | Integer 1–100 |
 | `routing.breaker_cooldown_seconds` | `NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS` | `30` | Integer 1–3600 |
+| `metering.usage_log_path` | `NARADA_METERING_USAGE_LOG_PATH` | unset | A file path; unset disables the usage file |
+| `metering.usage_log_max_bytes` | `NARADA_METERING_USAGE_LOG_MAX_BYTES` | `104857600` | Integer 1048576–10737418240 |
+| `metering.usage_log_max_files` | `NARADA_METERING_USAGE_LOG_MAX_FILES` | `5` | Integer 1–100 (rotated files kept) |
+| `metering.usage_queue_capacity` | `NARADA_METERING_USAGE_QUEUE_CAPACITY` | `10000` | Integer 1–1000000 |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -94,7 +101,8 @@ Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
 `NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
 TOML fails as an unknown field. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
-[Virtual keys](#virtual-keys)).
+[Virtual keys](#virtual-keys)). Model pricing is also TOML only (see
+[Metering](#metering)).
 
 > [!WARNING]
 > Setting a provider's `base_url` (`providers.openai.base_url`,
@@ -465,9 +473,9 @@ with the message `"Model is not supported on this route"`.
 
 A route buffers and parses the request body, bounded by
 `server.max_request_body_bytes`, only when it needs to inspect `model`: on
-`/v1/chat/completions` when Anthropic is enabled or any alias exists, and on
-`/v1/messages` when any alias has an Anthropic deployment. Otherwise the route
-streams request bodies unbuffered.
+`/v1/chat/completions` always (see [OpenAI stream usage](#openai-stream-usage))
+and on `/v1/messages` when any alias has an Anthropic deployment. Otherwise
+the `/v1/messages` route streams request bodies unbuffered.
 
 For a routed native attempt, Narada replaces only the top-level `model` field
 with the deployment's `model` and re-serializes the JSON (field order and
@@ -677,6 +685,150 @@ secrets. A permission denial logs an `info` event `"Request denied"` with
 never logged. Startup logs an `info` event `"Virtual keys configured"` with
 the counts of organizations, teams, keys, and expired or disabled keys. Key
 material and key hashes are never logged.
+
+## Metering
+
+Narada accounts for the tokens and cost of every upstream attempt, attributes
+them to the request's principal, and emits versioned usage events to the
+structured logs and, optionally, to a bounded rotating JSONL file. It uses
+only what providers report: there are no tokenizers or token estimates, and
+costs are in USD. Limits and budgets are not implemented yet; storage and
+queries are planned for a later milestone.
+
+### Pricing
+
+Prices are configured in TOML only, as `[[pricing]]` entries (0–10000):
+
+```toml
+[[pricing]]
+provider = "openai"            # openai | anthropic
+model = "gpt-5-mini*"          # exact, or a prefix ending in '*'
+effective_from = 2026-01-01T00:00:00Z
+input_per_million = "0.25"     # USD per 1M uncached input tokens
+output_per_million = "2.00"
+# cache_read_per_million = "0.025"   # default: input_per_million
+# cache_write_per_million = "0.3125" # default: input_per_million
+```
+
+`model` follows the virtual key pattern rules (1–256 visible ASCII characters,
+`*` only as the last character). `effective_from` is a TOML offset date-time
+at or after `1970-01-01T00:00:00Z`. Prices are decimal strings with up to six
+fractional digits, at most `1000000`, and no sign or exponent. The tuple
+(`provider`, `model`, `effective_from`) must be unique, and unknown fields are
+rejected. Validation errors name the offending path and never include values.
+
+Narada stores each price as integer picodollars per token (USD per million
+tokens × 10⁶) and computes cost as the sum of each counter times its price in
+`u128` picodollars. It never uses floating point, so costs are exact and
+large counts do not overflow. `cost_usd` is a decimal string with trailing
+zeros trimmed and at least one fractional digit (for example `"0.0"` or
+`"0.000325"`).
+
+Lookup uses the attempt's provider and the model the provider reported. An
+entry applies only when its `effective_from` is at or before the attempt's
+start time; entries not yet in effect are ignored. Among applicable entries,
+the longest pattern wins (an exact model beats a prefix), then the latest
+`effective_from`. `pricing_version` is the chosen entry's `effective_from` in
+RFC 3339 UTC. When usage or pricing is unknown, `cost_usd` and
+`pricing_version` are `null`.
+
+### Usage extraction
+
+Narada observes each upstream response body in the provider's native format,
+before any translation, while it streams to the client. Observation does not
+change the bytes the client receives, except for the OpenAI stream behavior
+below. Usage has four counters: `input_tokens` (uncached input),
+`output_tokens`, `cache_read_tokens`, and `cache_write_tokens`.
+
+- **OpenAI:** `usage.prompt_tokens`, `usage.completion_tokens`, and
+  `usage.prompt_tokens_details.cached_tokens` (cache read). `input_tokens` is
+  `prompt_tokens` minus `cached_tokens`, saturating at zero. Streams use the
+  chunk that carries a non-null `usage`. Cache writes are always zero.
+- **Anthropic:** `usage.input_tokens`, `usage.output_tokens`,
+  `usage.cache_read_input_tokens`, and `usage.cache_creation_input_tokens`.
+  Streams use `message_start.message.usage`, then each `message_delta.usage`;
+  these are cumulative, so later values replace earlier ones per field.
+
+The recorded `model` is the one the provider reports in the response, if it
+is 1–256 visible ASCII characters, and otherwise `null`. Narada never records
+the model string the client sent. JSON bodies are observed up to 16 MiB and
+streams use the SSE parser's 1 MiB per-event limit. Beyond those bounds, or
+on unparsable data, usage is `null` and the response still passes through
+unchanged. Non-2xx responses are observed the same way, though they usually
+carry no usage.
+
+### OpenAI stream usage
+
+OpenAI streams report usage only when the request sets
+`stream_options.include_usage`. For `/v1/chat/completions` requests that
+Narada sends natively to OpenAI with `"stream": true` (direct or routed),
+Narada always sets `stream_options.include_usage = true` in the upstream body
+and keeps other `stream_options` fields. If the client did not itself set it
+to `true`, Narada removes the usage chunk (a chunk with empty `choices` and a
+non-null `usage`) before the stream reaches the client. Other chunks pass
+through unchanged, but they may carry `"usage": null`, as OpenAI documents for
+this option. Because Narada must inspect and rewrite the body, the chat route
+now always buffers request bodies, within `server.max_request_body_bytes`. The
+`/v1/messages` route keeps its existing buffering rules, because Anthropic
+always reports usage.
+
+### Usage events
+
+Narada emits one event per upstream attempt that received response headers.
+That covers direct, translated, and routed attempts, including retryable
+failures. Transport failures that produce no response emit none. Narada emits
+the event once, when the response body finishes, fails, or is dropped (for
+example when the client disconnects).
+
+```json
+{"type":"usage","version":1,"timestamp":"2026-12-10T12:00:00.123Z",
+ "request_id":"…","attempt_id":"…","attempt":1,
+ "key_id":"search-prod","organization":"acme","team":"search",
+ "route":"chat_completions","provider":"anthropic","mode":"translated",
+ "alias":"fast","deployment_model":"claude-haiku-5-5","model":"claude-haiku-5-5",
+ "status":200,"stream":true,"outcome":"completed",
+ "usage":{"input_tokens":12,"output_tokens":40,"cache_read_tokens":0,"cache_write_tokens":0},
+ "cost_usd":"0.000215","pricing_version":"2026-01-01T00:00:00Z"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `type`, `version` | Always `"usage"` and the schema version (`1`) |
+| `timestamp` | Event time, RFC 3339 UTC with milliseconds |
+| `request_id`, `attempt_id`, `attempt` | The request's UUID, the attempt's UUID, and the 1-based attempt number (direct requests have one attempt, numbered 1) |
+| `key_id`, `organization`, `team` | The authenticated principal; `organization` and `team` are `null` for static keys, whose `key_id` is `"static"` |
+| `route`, `provider`, `mode` | The inference route, the upstream provider, and `native` or `translated` |
+| `alias`, `deployment_model` | Present only on routed attempts |
+| `model` | The model the provider reported, or `null` |
+| `status`, `stream` | The upstream status and whether the request streamed |
+| `outcome` | `completed` when the body ended normally; `incomplete` for an upstream body error, a client disconnect, or a retryable response that routing discarded unread. Partial stream usage is still reported |
+| `usage` | The four counters, or `null` when unknown |
+| `cost_usd`, `pricing_version` | See [Pricing](#pricing); `null` when unknown |
+
+Every event is also logged at `info` as `"Usage recorded"`, with the same
+fields flattened (`usage` becomes four fields). The upstream-exchange log
+events carry `attempt_id`, which joins them to the usage event. Prompts,
+completions, keys, and client model strings never appear in events.
+
+### Usage file
+
+Set `metering.usage_log_path` to also append each event to a file as one JSON
+line. Narada opens the file at startup in append mode and creates it with
+mode `0600` on Unix. Startup fails if it cannot open the file.
+
+One writer task receives events through a bounded queue
+(`metering.usage_queue_capacity`). When the queue is full, Narada drops the
+event from the file, never from the log, and logs a `warn` event
+`"Usage events dropped"` with a `dropped` count, at most once per minute.
+Request traffic is never blocked.
+
+Before a write would make the file exceed `metering.usage_log_max_bytes`, the
+writer rotates it: `path.(n-1)` becomes `path.n`, down to `path` becoming
+`path.1`, and files beyond `metering.usage_log_max_files` are deleted. Write
+errors log a `warn` without paths and drop the event. On shutdown the writer
+drains the queue and flushes within the shutdown grace period. Until storage
+arrives in a later milestone, the file is the record of usage; collect it with
+your own log tooling.
 
 ## Docker
 

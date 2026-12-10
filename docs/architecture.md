@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–6)
+## Implemented architecture (Milestones 1–7)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -27,7 +27,7 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 6 runs
+until multiple crates have a concrete shared responsibility. Milestone 7 runs
 without a database or remote telemetry. The implemented modules preserve clear
 boundaries:
 
@@ -35,7 +35,7 @@ boundaries:
   `providers.openai`, `providers.anthropic`, `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
   `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
-  aliases, and `[[organizations]]` tenancy (teams, keys, and route and model
+  aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, and route and model
   allowlists, validated at startup), with independent per-provider enablement.
   Provider and static gateway secrets are loaded only from environment
   variables and redacted in `Debug` output.
@@ -100,9 +100,34 @@ boundaries:
   checks the client's `model` against the principal's policy (before alias
   resolution) using that same buffered body; denials return `403` and never
   reach a provider. Unrouted requests keep Milestone 2–4 behavior, streaming
-  unbuffered when no inspection is needed. Each upstream attempt emits one `info` event with
+  unbuffered when no inspection is needed, except that the chat route always
+  buffers so it can inject `stream_options.include_usage` on native OpenAI
+  streams. The handler assigns each upstream attempt a UUID (`attempt_id`) and
+  wraps every upstream response body (direct, translated, and routed) in a
+  `metering::observe` observer that reads the provider's native format before
+  translation and hands the finished event to `metering::sink`. When the client
+  did not ask for stream usage, the handler applies `metering::strip`. Each upstream attempt emits one `info` event with
   `mode` (`native` or `translated`), plus `alias`, `deployment_model`, and
   `attempt` on routed requests.
+- `metering`: Token and cost accounting with no routing or HTTP-route knowledge:
+  - `metering::pricing`: Decimal price parsing into integer picodollars, the
+    versioned price table, lookup (provider and model, effective date, longest
+    pattern, then latest `effective_from`), and `u128` cost calculation.
+  - `metering::usage`: Normalized usage (`input_tokens`, `output_tokens`,
+    `cache_read_tokens`, `cache_write_tokens`) and extractors for OpenAI and
+    Anthropic JSON bodies and SSE streams.
+  - `metering::event`: The versioned usage event, its JSON serialization, and
+    RFC 3339 formatting.
+  - `metering::sink`: `"Usage recorded"` log emission and the single writer
+    task that appends JSON lines to the optional usage file through a bounded
+    queue, with rotation, `0600` creation, rate-limited drop warnings, and
+    draining on shutdown.
+  - `metering::observe`: A body wrapper that feeds the extractors while bytes
+    stream to the client and emits exactly one event when the body finishes,
+    fails, or is dropped, then invokes an optional per-attempt completion hook
+    (no callback is registered yet; later budget work will use it).
+  - `metering::strip`: The filter that removes the OpenAI usage chunk from a
+    stream when the client did not request usage.
 - `cli`: The `keys generate` and `keys hash` subcommands, which never load the
   server configuration.
 
@@ -140,8 +165,9 @@ and model permissions, per-provider upstream transports, provider error dialects
 capability declarations and validation, native OpenAI Chat Completions and
 Anthropic Messages passthrough, OpenAI-to-Anthropic protocol translation, and
 model routing with aliases, retries, fallbacks, and in-memory circuit breakers
-are implemented; rate and budget policy, usage metering, and the control plane
-are planned.
+are implemented, as are usage metering with versioned pricing, costs, and usage
+events in logs and an optional rotating file; rate and budget policy and the
+control plane are planned.
 
 ### Provider protocols and transport
 
@@ -167,14 +193,17 @@ will limit repeated attempts against failing deployments.
 Gateway authentication establishes the caller's identity as a principal, and
 authorization enforces route and model access across organization, team, and
 key levels. Planned policy enforcement will handle rate and concurrency limits, quotas, and budget
-reservations. Usage events will associate provider-reported token counts
-with request and attempt identifiers. Pricing must be versioned so costs
-stay attributable to the applicable rules.
+reservations. Implemented usage events associate provider-reported token counts
+with request and attempt identifiers and the principal, and price them with
+versioned TOML pricing so costs stay attributable to the applicable rules. The
+per-attempt completion hook is the planned integration point for budget
+reconciliation.
 
 ### Storage, observability, and deployment
 
 The standalone executable and container are the initial deployment modes.
-The current milestone needs only in-memory runtime state. SQLite is planned
+The current milestone needs only in-memory runtime state, plus the optional
+usage file. SQLite is planned
 for single-instance persistence. Distributed operation is planned to use a
 shared database and coordinated limits and budgets. The current observability
 surface consists of health probes and structured local logs. Future metrics

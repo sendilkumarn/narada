@@ -41,7 +41,7 @@ accepts `Authorization: Bearer` only; the Anthropic route accepts `x-api-key`
 or `Authorization: Bearer` (with exactly one credential header present). Static
 keys are unrestricted. Virtual keys belong to teams in organizations and carry
 route and model permissions. There is no rate limiting, budget enforcement,
-usage metering, or persistent key storage. Static gateway keys and the
+or persistent key storage. Static gateway keys and the
 configured provider keys (`NARADA_OPENAI_API_KEY` and
 `NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
 omitted from logs, errors, and debug output.
@@ -82,3 +82,24 @@ Plain `http://` values for `providers.openai.base_url` and
 `providers.anthropic.base_url` are accepted for local providers and testing,
 but send the provider API key unencrypted. Use `https://` for any non-local
 upstream.
+
+## Usage events and the usage file
+
+Usage events contain identifiers (request, attempt, key, organization, and
+team), the provider-reported model name, status, token counts, and costs. They
+never contain prompts, completions, gateway or provider keys, or the model
+strings that clients send. Identifiers come from configuration, so do not put
+secrets in them. Narada writes every event to the structured log. If
+`metering.usage_log_path` is set, Narada also appends events to that file. It
+creates the file with mode `0600` on Unix, but it does not change the mode of
+an existing file, so check the permissions of a pre-existing file and of its
+directory. Rotated files (`path.1`, `path.2`, and so on) keep the mode they
+had when active and are deleted once they exceed `metering.usage_log_max_files`.
+Usage data reveals tenant activity and spend, so protect it like other
+operational logs and collect it over trusted channels.
+
+The usage file is not a guaranteed audit record. When the bounded writer queue
+is full, Narada drops events from the file (never from the log) and logs a
+rate-limited `"Usage events dropped"` warning, and a write error also drops the
+event. Usage is only as accurate as providers report it, and truncated or
+unparsable responses are recorded with unknown usage and cost.

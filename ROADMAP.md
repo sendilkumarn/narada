@@ -35,13 +35,13 @@ of version 0.1.0.
 - Priority and weighted routing
 - Retries, fallbacks, and circuit breakers
 
-## Milestone 6 — Authentication and authorization (implemented, in review)
+## Milestone 6 — Authentication and authorization (implemented)
 
 - Virtual API keys and key rotation
 - Permissions and model access restrictions
 - Organizations, teams, and tenant isolation
 
-## Milestone 7 — Metering
+## Milestone 7 — Metering (implemented, in review)
 
 - Token usage accounting and versioned model pricing
 - Cost calculation and usage events
