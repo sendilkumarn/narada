@@ -59,7 +59,8 @@ cargo build --workspace --release --locked
 
 To install the binary in Cargo's bin directory, run
 `cargo install --path crates/narada --locked`. For development, run
-`cargo run -p narada -- serve`.
+`cargo run -p narada -- serve`. Add `--features wasm` to any of these commands
+to build with support for WebAssembly [plugins](#plugins).
 
 ## Configuration
 
@@ -1273,6 +1274,7 @@ matched route template (or `unmatched`).
 | `narada_circuit_breakers_open` | gauge | `provider` | Deployment circuit breakers currently open |
 | `narada_usage_events_dropped_total` | counter | `sink` | Usage events dropped from a full queue; `sink` is `file` or `database` |
 | `narada_catalog_swaps_total` | counter | none | Live catalog snapshots swapped in by management changes |
+| `narada_plugin_calls_total` | counter | `plugin`, `hook`, `result` | [Plugin](#plugins) calls. `plugin` is a configured name. `hook` is `request` or `response`. `result` is `allow`, `deny`, `replace`, or a failure kind. Present only when plugins are configured. |
 
 Both histograms use the same fixed buckets, in seconds: 0.005, 0.01, 0.025,
 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, and 300, plus `+Inf`. The
@@ -1377,6 +1379,55 @@ translation, decimals and dates) and check that they neither panic nor grow
 unbounded output, and that results do not depend on how input is chunked.
 They run with `cargo test`.
 
+## Plugins
+
+Narada can run sandboxed WebAssembly modules as request and response hooks.
+A plugin receives the JSON body with the route, model, alias, and caller. It
+returns `allow`, `deny` (with its own 4xx status, code, and message), or
+`replace` (with a new JSON body). Plugins are core WebAssembly modules with no
+imports (no WASI and no host functions), compiled once at startup with
+[wasmtime](https://wasmtime.dev/).
+
+```toml
+[[plugins]]
+name = "private-key-guard"
+path = "/etc/narada/plugins/private_key_guard.wasm"
+sha256 = "<64 lowercase hex characters>"  # optional integrity pin
+hooks = ["request", "response"]
+failure = "deny"                          # or "allow" to skip a failed call
+fuel = 10000000
+max_memory_bytes = 16777216
+timeout_millis = 50
+```
+
+- Plugins need a binary built with the `wasm` cargo feature (`cargo build
+  --release --locked -p narada --features wasm`). The Docker image is built
+  with it. A default build refuses to start when plugins are configured, with
+  the error `plugins require the wasm feature`.
+- You can configure at most 16 plugins, which run in configuration order.
+  Startup fails, naming the plugin, when a module cannot be read, fails its
+  `sha256` pin, has any import, or lacks a required export.
+- Request hooks run after authentication and before model permissions, alias
+  resolution, and limits. A replaced request is checked like a client's,
+  including `server.max_request_body_bytes`. Configured plugins buffer every
+  request, and request hooks require a JSON object body.
+- Response hooks run on non-streaming JSON responses before metering reads
+  them. On routed requests they run only for the attempt that is returned.
+  Event streams skip them.
+- Each call runs in a fresh instance with a fuel budget, a memory limit, and a
+  deadline. Calls run on the blocking thread pool, at most one per CPU at a
+  time.
+- Narada treats traps, exhausted fuel, the memory limit, timeouts, and invalid
+  or oversized output as failures. With `failure = "deny"` the request fails
+  with `502` and the code `plugin_failed`. With `"allow"` Narada skips the
+  hook. Narada logs failures at `warn` with the plugin name and failure kind
+  only, never bodies.
+
+[docs/plugins.md](docs/plugins.md) documents the ABI, the JSON input and
+output schemas, the limits, and the failure behavior. It also covers the
+sample `no_std` Rust plugin in [examples/plugins/](examples/plugins/). See the
+[security policy](SECURITY.md#webassembly-plugins) for the trust model.
+
 ## Compatibility testing
 
 Narada's native passthrough and translation are tested against the request
@@ -1418,7 +1469,9 @@ docker build -t narada:local .
 docker run --rm -p 127.0.0.1:4000:4000 narada:local
 ```
 
-The container runs as a non-root user and binds to `0.0.0.0:4000`.
+The image is built with the `wasm` feature, so it can run
+[plugins](#plugins). The container runs as a non-root user and binds to
+`0.0.0.0:4000`.
 The example publishes port 4000 on the host's loopback interface.
 To give Narada its full shutdown window, set Docker's stop timeout above
 `NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS`. For the default 30-second window,

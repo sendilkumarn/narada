@@ -75,6 +75,65 @@ const LIMITS: [&str; 4] = [
 ];
 const DENIALS: [Denial; 2] = [Denial::Route, Denial::Model];
 const SINKS: [UsageSinkKind; 2] = [UsageSinkKind::File, UsageSinkKind::Database];
+const PLUGIN_HOOKS: [&str; 2] = ["request", "response"];
+const PLUGIN_RESULTS: [PluginResult; 9] = [
+    PluginResult::Allow,
+    PluginResult::Deny,
+    PluginResult::Replace,
+    PluginResult::Trap,
+    PluginResult::Fuel,
+    PluginResult::Memory,
+    PluginResult::Timeout,
+    PluginResult::InvalidOutput,
+    PluginResult::OutputTooLarge,
+];
+
+/// How a plugin call ended: its action, or its failure kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginResult {
+    Allow,
+    Deny,
+    Replace,
+    Trap,
+    Fuel,
+    Memory,
+    Timeout,
+    InvalidOutput,
+    OutputTooLarge,
+}
+
+impl PluginResult {
+    /// The `result` label value, also logged as the failure kind.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Replace => "replace",
+            Self::Trap => "trap",
+            Self::Fuel => "fuel",
+            Self::Memory => "memory",
+            Self::Timeout => "timeout",
+            Self::InvalidOutput => "invalid_output",
+            Self::OutputTooLarge => "output_too_large",
+        }
+    }
+}
+
+/// The call counters of one configured plugin, by hook and result.
+pub(crate) struct PluginCalls {
+    name: Arc<str>,
+    /// Whether the plugin declares the request and the response hook.
+    hooks: [bool; PLUGIN_HOOKS.len()],
+    calls: [[AtomicU64; PLUGIN_RESULTS.len()]; PLUGIN_HOOKS.len()],
+}
+
+impl PluginCalls {
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// Counts one call of the request (`response == false`) or response hook.
+    pub(crate) fn count(&self, response: bool, result: PluginResult) {
+        self.calls[usize::from(response)][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The listener that served a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +358,8 @@ pub(crate) struct Metrics {
     permission_denials: [AtomicU64; DENIALS.len()],
     usage_drops: [AtomicU64; SINKS.len()],
     catalog_swaps: AtomicU64,
+    /// Configured plugins, in configuration order; rendered when nonempty.
+    plugins: RwLock<Vec<Arc<PluginCalls>>>,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -325,6 +386,7 @@ impl Default for Metrics {
             permission_denials: Default::default(),
             usage_drops: Default::default(),
             catalog_swaps: AtomicU64::new(0),
+            plugins: RwLock::default(),
         }
     }
 }
@@ -448,6 +510,27 @@ impl Metrics {
 
     pub(crate) fn catalog_swapped(&self) {
         self.catalog_swaps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// Registers a configured plugin's call counters, which start at zero
+    /// for each declared hook. Plugin names come from configuration.
+    pub(crate) fn register_plugin(
+        &self,
+        name: &str,
+        request: bool,
+        response: bool,
+    ) -> Arc<PluginCalls> {
+        let calls = Arc::new(PluginCalls {
+            name: Arc::from(name),
+            hooks: [request, response],
+            calls: Default::default(),
+        });
+        self.plugins
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&calls));
+        calls
     }
 
     /// Renders every metric. `open_breakers` counts the open circuit
@@ -707,6 +790,39 @@ impl Metrics {
             "narada_catalog_swaps_total {}",
             load(&self.catalog_swaps)
         );
+
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !plugins.is_empty() {
+            family(
+                &mut out,
+                "narada_plugin_calls_total",
+                "counter",
+                "WebAssembly plugin calls, by plugin, hook, and result.",
+            );
+            for plugin in &plugins {
+                for (hook, by_result) in PLUGIN_HOOKS.iter().zip(&plugin.calls) {
+                    if !plugin.hooks[usize::from(*hook == "response")] {
+                        continue;
+                    }
+                    for (result, counter) in PLUGIN_RESULTS.iter().zip(by_result) {
+                        sample(
+                            &mut out,
+                            "narada_plugin_calls_total",
+                            &[
+                                ("plugin", &plugin.name),
+                                ("hook", hook),
+                                ("result", result.as_str()),
+                            ],
+                            load(counter),
+                        );
+                    }
+                }
+            }
+        }
         out
     }
 }
@@ -1097,6 +1213,30 @@ mod tests {
         ] {
             assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
         }
+    }
+
+    #[test]
+    fn plugin_calls_are_rendered_for_declared_hooks_only() {
+        let metrics = Metrics::default();
+        assert!(!render(&metrics).contains("narada_plugin_calls_total"));
+        let calls = metrics.register_plugin("pii-guard", false, true);
+        calls.count(true, PluginResult::Replace);
+        calls.count(true, PluginResult::Replace);
+        calls.count(true, PluginResult::OutputTooLarge);
+        let text = render(&metrics);
+        assert!(text.contains("# TYPE narada_plugin_calls_total counter"));
+        let series = |hook: &str, result: &str| {
+            value(
+                &text,
+                &format!(
+                    "narada_plugin_calls_total{{plugin=\"pii-guard\",hook=\"{hook}\",result=\"{result}\"}}"
+                ),
+            )
+        };
+        assert_eq!(series("response", "replace").as_deref(), Some("2"));
+        assert_eq!(series("response", "output_too_large").as_deref(), Some("1"));
+        assert_eq!(series("response", "allow").as_deref(), Some("0"));
+        assert_eq!(series("request", "allow"), None);
     }
 
     #[test]

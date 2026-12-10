@@ -1,6 +1,7 @@
 mod admitted;
 mod estimate;
 mod metered;
+mod respond;
 mod routed;
 
 pub(crate) use metered::Meter;
@@ -43,6 +44,7 @@ use crate::{
         metrics::{AttemptResult, Denial, Metrics},
         tracing::{self as traces, Routed},
     },
+    plugins::{self, Plugins, ResponseHooks},
     providers::{
         Adapter,
         capabilities::{Operation, Provider},
@@ -61,6 +63,7 @@ use crate::{limits::admission::Limiter, routing::plan::AliasTable};
 use self::{
     admitted::Admitted,
     metered::{Attempt, Observed, request_stream_usage},
+    respond::Sent,
 };
 
 /// The output token estimate of an unlimited gateway; never used while no
@@ -77,6 +80,8 @@ pub(crate) struct Inference {
     sink: UsageSink,
     default_output_tokens: u32,
     metrics: Arc<Metrics>,
+    /// WebAssembly hooks; always `None` without the `wasm` feature.
+    plugins: Option<Arc<Plugins>>,
 }
 
 /// Inference settings that do not change while serving.
@@ -108,7 +113,15 @@ impl Inference {
             sink,
             default_output_tokens: settings.default_output_tokens,
             metrics,
+            plugins: None,
         }
+    }
+
+    /// Runs `plugins` at the request and response hook points. Plugins make
+    /// every request buffered.
+    pub(crate) fn with_plugins(mut self, plugins: Option<Arc<Plugins>>) -> Self {
+        self.plugins = plugins;
+        self
     }
 
     /// Serves a fixed snapshot of `virtual_keys` and `aliases` priced by
@@ -246,7 +259,8 @@ impl Inference {
                     // Model allowlists are checked against the buffered
                     // body, from which token and cost limits also estimate.
                     let buffer = snapshot.aliases().serves(operation)
-                        || (snapshot.needs_body() && native.is_some());
+                        || ((snapshot.needs_body() || inference.plugins.is_some())
+                            && native.is_some());
                     if buffer {
                         post(buffered).with_state(buffered_state)
                     } else if let Some(native) = native {
@@ -315,7 +329,10 @@ async fn dispatch(
     exceeded: Extension<UploadLimit>,
     request: Request,
 ) -> Response {
-    if snapshot.aliases().serves(state.buffered.operation) || snapshot.needs_body() {
+    if snapshot.aliases().serves(state.buffered.operation)
+        || snapshot.needs_body()
+        || state.buffered.inference.plugins.is_some()
+    {
         buffered(
             State(state.buffered),
             Extension(snapshot),
@@ -387,6 +404,20 @@ async fn buffered(
         return GatewayError::Unauthorized.into_response();
     };
     let inference = &state.inference;
+    // Request hooks see the body before alias resolution and admission; a
+    // replaced body goes through the checks below like a client's.
+    let (body, hooks) = match plugins::on_request(
+        inference.plugins.as_ref(),
+        state.operation,
+        &principal,
+        body,
+        |model| snapshot.aliases().contains(model),
+    )
+    .await
+    {
+        Ok(hooked) => hooked,
+        Err(response) => return response,
+    };
     let policy = principal.policy();
     // The client's model as sent, parsed once for the policy and alias routing.
     let model = (policy.restricts_models() || !snapshot.aliases().is_empty())
@@ -430,6 +461,7 @@ async fn buffered(
             admitted,
             snapshot,
             meter,
+            hooks,
         };
         let response = state
             .route_alias(alias, parts.headers, body, &caller, &exceeded)
@@ -466,7 +498,11 @@ async fn buffered(
             "translated",
         );
         attempt.hook = admitted.hook();
-        return match send_upstream(transport, request, attempt, &exceeded).await {
+        let sent = match send_upstream(transport, request, attempt, &exceeded).await {
+            Ok(sent) => sent.respond(&hooks).await,
+            Err(error) => return error.gateway_error().into_response(),
+        };
+        return match sent {
             Ok(observed) => {
                 let watch = translation_streams(&observed, &chat);
                 let (upstream, report) = observed.into_parts();
@@ -477,7 +513,7 @@ async fn buffered(
                     response
                 }))
             }
-            Err(error) => error.gateway_error().into_response(),
+            Err(response) => admitted.hold(response),
         };
     }
 
@@ -508,6 +544,7 @@ async fn buffered(
         Request::from_parts(parts, Body::from(body)),
         attempt,
         &exceeded,
+        &hooks,
     )
     .await
     {
@@ -524,6 +561,8 @@ struct Caller {
     /// The snapshot read at the request's start.
     snapshot: Arc<Snapshot>,
     meter: Meter,
+    /// The request's response hooks.
+    hooks: ResponseHooks,
 }
 
 /// The provider that serves `operation` natively.
@@ -595,9 +634,16 @@ async fn forward(
         "native",
     );
     attempt.hook = admitted.hook();
-    forward_native(&native.upstream, request, attempt, &exceeded)
-        .await
-        .map(|response| admitted.hold(response))
+    // Plugins make every request buffered, so none apply here.
+    forward_native(
+        &native.upstream,
+        request,
+        attempt,
+        &exceeded,
+        &ResponseHooks::default(),
+    )
+    .await
+    .map(|response| admitted.hold(response))
 }
 
 async fn forward_native(
@@ -605,11 +651,16 @@ async fn forward_native(
     request: Request,
     attempt: Attempt,
     exceeded: &UploadLimit,
+    hooks: &ResponseHooks,
 ) -> Result<Response, GatewayError> {
-    let observed = send_upstream(transport, adapter.request(request), attempt, exceeded)
+    let sent = send_upstream(transport, adapter.request(request), attempt, exceeded)
         .await
         .map_err(ExchangeError::gateway_error)?;
-    Ok(native_response(adapter, observed.response))
+    // A hook's response replaces the upstream's after the attempt was sent.
+    Ok(match sent.respond(hooks).await {
+        Ok(observed) => native_response(adapter, observed.response),
+        Err(response) => response,
+    })
 }
 
 fn native_response(adapter: &Adapter, upstream: axum::http::Response<Body>) -> Response {
@@ -642,13 +693,14 @@ impl ExchangeError {
     }
 }
 
-/// Sends one upstream attempt and observes its response body for metering.
+/// Sends one upstream attempt. The response is observed for metering by
+/// [`Sent::observe`] or [`Sent::respond`].
 async fn send_upstream(
     transport: &Transport,
     request: Request,
     mut attempt: Attempt,
     exceeded: &UploadLimit,
-) -> Result<Observed, ExchangeError> {
+) -> Result<Sent, ExchangeError> {
     let attempt_id = Uuid::new_v4();
     let span = traces::attempt_span(
         attempt_id,
@@ -719,7 +771,12 @@ async fn send_upstream(
             "Upstream exchange failed",
         ),
     }
-    result.map(|upstream| attempt.observe(attempt_id, started_at, upstream))
+    result.map(|response| Sent {
+        response,
+        attempt,
+        attempt_id,
+        started_at,
+    })
 }
 
 #[derive(Clone, Default)]
@@ -790,6 +847,8 @@ mod tests {
     mod compat;
     mod limits;
     mod metering;
+    #[cfg(feature = "wasm")]
+    mod plugins;
     mod routed;
     mod spans;
 
@@ -972,7 +1031,10 @@ mod tests {
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
-            GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
+            GatewayError::ModelNotOnRoute | GatewayError::InvalidJsonBody => {
+                StatusCode::BAD_REQUEST
+            }
+            GatewayError::PluginFailed => StatusCode::BAD_GATEWAY,
             GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
                 StatusCode::FORBIDDEN
             }
@@ -1056,6 +1118,12 @@ mod tests {
             ),
             BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
             QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
+            InvalidJsonBody => (
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+            ),
+            PluginFailed => ("plugin_failed", "api_error", "A policy plugin failed"),
         };
         let expected = match provider {
             Provider::OpenAi => json!({"error": {"code": code, "message": message}}),

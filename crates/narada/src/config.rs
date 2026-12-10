@@ -1,3 +1,9 @@
+mod plugins;
+
+#[cfg(any(test, feature = "wasm"))]
+pub(crate) use plugins::FailurePolicy;
+pub(crate) use plugins::PluginConfig;
+
 use std::{
     collections::HashSet,
     env::{self, VarError},
@@ -62,6 +68,8 @@ pub(crate) struct Config {
     admin: AdminConfig,
     pub(crate) telemetry: TelemetryConfig,
     catalog: Catalog,
+    /// WebAssembly plugins, in the order they run.
+    pub(crate) plugins: Vec<PluginConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -80,6 +88,7 @@ struct FileConfig {
     models: Vec<ModelSpec>,
     organizations: Vec<OrganizationSpec>,
     pricing: Vec<PricingSpec>,
+    plugins: Vec<plugins::PluginSpec>,
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
@@ -1573,6 +1582,7 @@ impl Config {
         })?;
 
         let admin = file.admin.validate()?;
+        let plugins = plugins::validate(file.plugins)?;
         let catalog = Catalog::from_spec(
             CatalogSpec {
                 organizations: file.organizations,
@@ -1593,6 +1603,7 @@ impl Config {
             admin,
             telemetry: file.telemetry,
             catalog,
+            plugins,
             ..Self::default()
         })
     }

@@ -174,6 +174,26 @@ trace export. The implemented modules preserve clear boundaries:
   - `admin::status`: The status endpoint and the `/metrics` handler.
   - `admin::dashboard`: See below.
   A response layer adds `nosniff` and `no-store` to every admin response.
+- `plugins`: WebAssembly request and response hooks (Milestone 12;
+  [plugins](plugins.md)). The `[[plugins]]` settings are parsed and validated in
+  every build (`config::plugins`). The runtime is compiled only with the `wasm`
+  cargo feature:
+  - `plugins::runtime`: One wasmtime engine with Cranelift, fuel, and epoch
+    interruption, and no WASI or component model. It compiles each module at
+    startup and checks for no imports and the ABI exports. It runs each call
+    with a fresh store and instance, and a `StoreLimits`-based limiter that
+    traps on the memory cap. Calls run on the blocking pool behind a semaphore
+    sized to the CPU count. One Tokio task advances the epoch every
+    millisecond while calls run, and it idles otherwise.
+  - `plugins::protocol`: The input documents and the strict parsing and
+    validation of outputs.
+  The inference pipeline calls one narrow function per hook point:
+  `plugins::on_request` on the buffered body after authentication and before
+  model policy, alias resolution, and admission, and
+  `ResponseHooks::on_response` through `routes::inference`'s `Sent::respond`
+  on the returned attempt, before `metering::observe` wraps the body. Without
+  the feature, `Plugins` has no values and both hook points return their input
+  unchanged. Configured plugins then fail startup.
 - `server`: Listener binding and startup stay in `server`; the connection loop
   lives in `server::connection`, described below.
 - `observability`: Metrics and traces with no HTTP-route knowledge of their

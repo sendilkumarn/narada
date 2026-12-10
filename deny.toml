@@ -6,7 +6,19 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 ignore = []
 
 [licenses]
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+# "Apache-2.0 WITH LLVM-exception" (wasmtime, Cranelift, and their
+# Bytecode Alliance dependencies behind the `wasm` feature) is Apache-2.0
+# plus an additional permission that waives the attribution requirement for
+# compiled output; it only relaxes Apache-2.0 and is OSI-approved.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
 
 [bans]
 multiple-versions = "warn"

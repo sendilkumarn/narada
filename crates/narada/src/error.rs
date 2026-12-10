@@ -35,6 +35,12 @@ pub(crate) enum GatewayError {
     QuotaExceeded {
         retry_after_seconds: Option<u64>,
     },
+    /// A request hook needs a JSON object body.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    InvalidJsonBody,
+    /// A plugin with `failure = "deny"` failed.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    PluginFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +231,18 @@ impl GatewayError {
                 "quota_exceeded",
                 "rate_limit_error",
                 "Token quota exceeded",
+            ),
+            Self::InvalidJsonBody => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+            ),
+            Self::PluginFailed => (
+                StatusCode::BAD_GATEWAY,
+                "plugin_failed",
+                "api_error",
+                "A policy plugin failed",
             ),
         }
     }
@@ -476,6 +494,24 @@ mod tests {
                 "quota_exceeded",
                 "rate_limit_error",
                 "Token quota exceeded",
+                None,
+                None,
+            ),
+            (
+                GatewayError::InvalidJsonBody,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+                None,
+                None,
+            ),
+            (
+                GatewayError::PluginFailed,
+                StatusCode::BAD_GATEWAY,
+                "plugin_failed",
+                "api_error",
+                "A policy plugin failed",
                 None,
                 None,
             ),

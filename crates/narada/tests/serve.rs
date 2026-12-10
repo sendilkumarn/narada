@@ -1429,6 +1429,35 @@ fn an_unopenable_usage_file_fails_startup_without_its_path() {
     assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
 }
 
+#[test]
+fn a_plugin_with_imports_fails_startup_naming_the_plugin() {
+    let directory = TempDirectory::new("plugin");
+    let module = directory.0.join("sentinel.wasm");
+    let wasm = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "fd_write" (func)) (memory (export "memory") 1))"#,
+    )
+    .unwrap();
+    std::fs::write(&module, wasm).unwrap();
+    let config = RoutingConfigFile::new(&format!(
+        "[[plugins]]\nname = \"guard\"\npath = {:?}\nhooks = [\"request\"]\n",
+        module.to_str().unwrap()
+    ));
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server =
+        Server::spawn_with_config(occupied.local_addr().unwrap().port(), &[], Some(&config.0));
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    let expected = if cfg!(feature = "wasm") {
+        "plugin guard must not import anything"
+    } else {
+        "plugins require the wasm feature"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
+    assert!(!stderr.contains("sentinel"), "{stderr}");
+    assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
+}
+
 const ADMIN_KEY: &str = "placeholder-admin-key-sentinel";
 
 /// Sends an admin request with `ADMIN_KEY` to `address`.

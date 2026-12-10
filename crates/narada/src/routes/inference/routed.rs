@@ -131,7 +131,7 @@ impl BufferedInference {
             let result = send_upstream(transport, request, metered, exceeded).await;
             sent = true;
             let outcome = match &result {
-                Ok(observed) => outcome::classify_status(observed.response.status()),
+                Ok(sent) => outcome::classify_status(sent.status()),
                 Err(ExchangeError::Transport(error)) => outcome::classify_transport(error),
                 Err(ExchangeError::UploadLimit) => {
                     return GatewayError::RequestBodyTooLarge.into_response();
@@ -154,13 +154,21 @@ impl BufferedInference {
             if outcome == Outcome::Retryable
                 && let Some(next) = plan.next_attempt()
             {
-                if let Ok(observed) = result {
-                    observed.discard();
+                if let Ok(sent) = result {
+                    sent.observe().discard();
                 }
                 attempt = next;
                 continue;
             }
 
+            let result = match result {
+                // Response hooks see only the response that is returned.
+                Ok(sent) => match sent.respond(&caller.hooks).await {
+                    Ok(observed) => Ok(observed),
+                    Err(response) => return response,
+                },
+                Err(error) => Err(error),
+            };
             return match result {
                 Ok(observed) => match translated {
                     Some(chat) => {

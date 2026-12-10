@@ -33,6 +33,7 @@ use crate::{
     },
     metering::sink::{FileSettings, UsageSink, UsageWriter},
     observability::{metrics::Metrics, tracing::Tracing},
+    plugins,
     providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
@@ -98,7 +99,13 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         }
         _ => (Live::fixed(snapshot), None),
     };
-    let inference = configure_inference(&config, live.clone(), sink, &metrics)?;
+    let plugins = plugins::load(
+        &config.plugins,
+        config.server.max_request_body_bytes,
+        &metrics,
+    )?;
+    let inference = configure_inference(&config, live.clone(), sink, &metrics)?
+        .map(|inference| inference.with_plugins(plugins));
 
     let server = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
