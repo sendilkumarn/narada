@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–5)
+## Implemented architecture (Milestones 1–6)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -15,7 +15,9 @@ exposes liveness, readiness, version metadata, native routes for enabled
 providers (`POST /v1/chat/completions` when OpenAI or Anthropic is enabled,
 `POST /v1/messages` when Anthropic is enabled), OpenAI-to-Anthropic translation
 on `POST /v1/chat/completions`, and model routing with retries, fallbacks, and
-circuit breakers on both inference routes.
+circuit breakers on both inference routes. Requests authenticate with static or
+virtual keys, and each virtual key's organization, team, and key policy limits
+the routes and models it may use.
 
 Middleware assigns a gateway-generated request ID, bounds the request body,
 and records the method, matched route template, response status, and
@@ -25,20 +27,33 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 5 runs
+until multiple crates have a concrete shared responsibility. Milestone 6 runs
 without a database or remote telemetry. The implemented modules preserve clear
 boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
   `providers.openai`, `providers.anthropic`, `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
-  `breaker_failure_threshold`, `breaker_cooldown_seconds`), and `[[models]]`
-  aliases, with independent per-provider enablement. Secrets are loaded only
-  from environment variables and redacted in `Debug` output.
-- `auth`: Static gateway key set and middleware with a per-route set of
+  `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
+  aliases, and `[[organizations]]` tenancy (teams, keys, and route and model
+  allowlists, validated at startup), with independent per-provider enablement.
+  Provider and static gateway secrets are loaded only from environment
+  variables and redacted in `Debug` output.
+- `access`: Gateway identity and policy with no provider knowledge:
+  - `access::keys`: SHA-256 hashing, the virtual key store built from
+    configuration, and lookup by digest that rejects disabled and expired keys.
+  - `access::policy`: Route and model patterns (exact, or a trailing `*`) and
+    the effective policy that intersects the organization, team, and key
+    allowlists for route and model checks.
+  - `access::principal`: The authenticated principal (`key_id`, organization,
+    team, and effective policy; static keys use `key_id` `static` with no
+    restrictions), carried as a request and response extension.
+- `auth`: Credential extraction and middleware with a per-route set of
   accepted credential headers (`Authorization: Bearer` on OpenAI; `x-api-key`
-  or `Authorization: Bearer` on Anthropic), using constant-time comparison
-  across all configured keys. No provider knowledge.
+  or `Authorization: Bearer` on Anthropic). It checks every static key with
+  constant-time comparison and looks up the SHA-256 of the presented token among
+  virtual keys, using `access`, then inserts the principal into the request and
+  response. Failures return `401` without revealing why. No provider knowledge.
 - `error`: `GatewayError` and its rendering in each error dialect (`narada` and
   `anthropic`), applied to all gateway-generated rejections on matched routes.
 - `transport`: Shared pooled HTTP(S) client built on `hyper-util` and
@@ -80,10 +95,16 @@ boundaries:
   requests execute the attempt loop from `routing::plan`, consulting and
   updating `routing::breaker` and `routing::outcome`, rewriting the top-level
   `model` per deployment, and stopping retries once response headers are sent.
-  Unrouted requests keep Milestone 2–4 behavior, streaming unbuffered when no
-  inspection is needed. Each upstream attempt emits one `info` event with
+  Route permissions are checked before the body is read. The handler also
+  buffers the body when any organization, team, or key sets `models`, and
+  checks the client's `model` against the principal's policy (before alias
+  resolution) using that same buffered body; denials return `403` and never
+  reach a provider. Unrouted requests keep Milestone 2–4 behavior, streaming
+  unbuffered when no inspection is needed. Each upstream attempt emits one `info` event with
   `mode` (`native` or `translated`), plus `alias`, `deployment_model`, and
   `attempt` on routed requests.
+- `cli`: The `keys generate` and `keys hash` subcommands, which never load the
+  server configuration.
 
 ## Planned data and control planes
 
@@ -113,13 +134,14 @@ flowchart LR
     Adapter -->|Usage events| Control
 ```
 
-The diagram depicts the planned system. The HTTP foundation, static gateway
-authentication, per-provider upstream transports, provider error dialects,
+The diagram depicts the planned system. The HTTP foundation, gateway
+authentication with static and virtual keys, organization, team, and key route
+and model permissions, per-provider upstream transports, provider error dialects,
 capability declarations and validation, native OpenAI Chat Completions and
 Anthropic Messages passthrough, OpenAI-to-Anthropic protocol translation, and
 model routing with aliases, retries, fallbacks, and in-memory circuit breakers
-are implemented; policy enforcement, usage metering, and the control plane are
-planned.
+are implemented; rate and budget policy, usage metering, and the control plane
+are planned.
 
 ### Provider protocols and transport
 
@@ -142,9 +164,9 @@ will limit repeated attempts against failing deployments.
 
 ### Identity, policy, and usage
 
-Gateway authentication will establish the caller's identity. Authorization
-will enforce model and operation access with tenant boundaries. Policy
-enforcement will handle rate and concurrency limits, quotas, and budget
+Gateway authentication establishes the caller's identity as a principal, and
+authorization enforces route and model access across organization, team, and
+key levels. Planned policy enforcement will handle rate and concurrency limits, quotas, and budget
 reservations. Usage events will associate provider-reported token counts
 with request and attempt identifiers. Pricing must be versioned so costs
 stay attributable to the applicable rules.
