@@ -45,6 +45,7 @@ const SETTINGS: &[&str] = &[
     "NARADA_METERING_USAGE_LOG_MAX_BYTES",
     "NARADA_METERING_USAGE_LOG_MAX_FILES",
     "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+    "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -1118,6 +1119,117 @@ expires_at = 2999-01-01T00:00:00Z
         OPENAI_KEY,
         "denied-model-sentinel",
     ] {
+        assert!(!log.contains(secret), "{log}");
+    }
+}
+
+#[test]
+fn limits_a_virtual_key_to_one_request_per_minute() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hash = key_hash(VIRTUAL_KEY);
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.openai]
+base_url = "http://{}/v1"
+
+[[organizations]]
+id = "acme"
+
+[[organizations.teams]]
+id = "search"
+
+[[organizations.teams.keys]]
+id = "search-prod-2026-12"
+sha256 = "{hash}"
+
+[organizations.teams.keys.limits]
+requests_per_minute = 1
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    let server =
+        Server::start_with_config(&[("NARADA_OPENAI_API_KEY", OPENAI_KEY)], Some(&config.0));
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = r#"{"served":true}"#;
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+        upstream
+    });
+
+    let first = server.send(&chat_request(VIRTUAL_KEY, "gpt-test"));
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json(), serde_json::json!({"served": true}));
+    let upstream = mock.join().unwrap();
+
+    let second = server.send(&chat_request(VIRTUAL_KEY, "gpt-test"));
+    assert_eq!(second.status, 429);
+    assert_eq!(
+        second.json(),
+        serde_json::json!({"error": {
+            "code": "rate_limited",
+            "message": "Rate limit exceeded",
+        }})
+    );
+    let retry_after: u64 = second.header("retry-after").unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let limited_id = second.request_id().to_owned();
+
+    // The rejected request never reached the provider.
+    upstream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{log:?}");
+    let events = json_lines(&log);
+    let configured = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Limits configured")
+        .unwrap();
+    assert_eq!(configured["level"], "INFO");
+    assert_eq!(configured["fields"]["levels"], 1);
+    let limited = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Request limited")
+        .unwrap();
+    assert_eq!(limited["level"], "INFO");
+    assert_eq!(
+        limited["fields"],
+        serde_json::json!({
+            "message": "Request limited",
+            "request_id": limited_id,
+            "key_id": "search-prod-2026-12",
+            "level": "key",
+            "limit": "rate_limited",
+        })
+    );
+    let completed = completed_requests(&events);
+    assert_eq!(completed.len(), 2, "{log:?}");
+    assert_eq!(completed[0]["status"], 200);
+    assert_eq!(completed[1]["status"], 429);
+
+    let log = log.join("\n");
+    for secret in [VIRTUAL_KEY, hash.as_str(), OPENAI_KEY, "hello"] {
         assert!(!log.contains(secret), "{log}");
     }
 }

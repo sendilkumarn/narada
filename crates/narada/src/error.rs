@@ -7,6 +7,8 @@ use axum::{
 };
 use serde::Serialize;
 
+use crate::limits::Rejection;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GatewayError {
     NotFound,
@@ -20,6 +22,10 @@ pub(crate) enum GatewayError {
     ModelNotOnRoute,
     RouteNotPermitted,
     ModelNotPermitted,
+    RateLimited { retry_after_seconds: u64 },
+    ConcurrencyLimited,
+    BudgetExceeded { retry_after_seconds: Option<u64> },
+    QuotaExceeded { retry_after_seconds: Option<u64> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,8 +93,30 @@ impl GatewayError {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
+        if let Some(seconds) = self.retry_after_seconds() {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         response.extensions_mut().insert(self);
         response
+    }
+
+    /// The `retry-after` value for limit rejections.
+    fn retry_after_seconds(self) -> Option<u64> {
+        match self {
+            Self::RateLimited {
+                retry_after_seconds,
+            } => Some(retry_after_seconds),
+            Self::ConcurrencyLimited => Some(1),
+            Self::BudgetExceeded {
+                retry_after_seconds,
+            }
+            | Self::QuotaExceeded {
+                retry_after_seconds,
+            } => retry_after_seconds,
+            _ => None,
+        }
     }
 
     fn details(&self) -> (StatusCode, &'static str, &'static str, &'static str) {
@@ -159,6 +187,53 @@ impl GatewayError {
                 "permission_error",
                 "API key is not permitted to use this model",
             ),
+            Self::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "rate_limit_error",
+                "Rate limit exceeded",
+            ),
+            Self::ConcurrencyLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "concurrency_limited",
+                "rate_limit_error",
+                "Too many concurrent requests",
+            ),
+            Self::BudgetExceeded { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget_exceeded",
+                "rate_limit_error",
+                "Budget exceeded",
+            ),
+            Self::QuotaExceeded { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                "rate_limit_error",
+                "Token quota exceeded",
+            ),
+        }
+    }
+}
+
+impl From<Rejection> for GatewayError {
+    fn from(rejection: Rejection) -> Self {
+        match rejection {
+            Rejection::RateLimited {
+                retry_after_seconds,
+            } => Self::RateLimited {
+                retry_after_seconds,
+            },
+            Rejection::ConcurrencyLimited => Self::ConcurrencyLimited,
+            Rejection::BudgetExceeded {
+                retry_after_seconds,
+            } => Self::BudgetExceeded {
+                retry_after_seconds,
+            },
+            Rejection::QuotaExceeded {
+                retry_after_seconds,
+            } => Self::QuotaExceeded {
+                retry_after_seconds,
+            },
         }
     }
 }
@@ -191,6 +266,7 @@ pub(crate) async fn apply_dialect(
         if name == header::CONTENT_TYPE
             || name == header::CONTENT_LENGTH
             || name == header::WWW_AUTHENTICATE
+            || name == header::RETRY_AFTER
         {
             continue;
         }
@@ -215,13 +291,14 @@ mod tests {
 
     #[tokio::test]
     async fn every_error_has_a_stable_status_code_and_sanitized_message_in_both_dialects() {
-        for (error, status, code, anthropic_type, message, www_authenticate) in [
+        for (error, status, code, anthropic_type, message, www_authenticate, retry_after) in [
             (
                 GatewayError::NotFound,
                 StatusCode::NOT_FOUND,
                 "not_found",
                 "not_found_error",
                 "Route not found",
+                None,
                 None,
             ),
             (
@@ -231,6 +308,7 @@ mod tests {
                 "invalid_request_error",
                 "Method not allowed for this route",
                 None,
+                None,
             ),
             (
                 GatewayError::RequestBodyTooLarge,
@@ -238,6 +316,7 @@ mod tests {
                 "request_body_too_large",
                 "request_too_large",
                 "Request body exceeds the configured limit",
+                None,
                 None,
             ),
             (
@@ -247,6 +326,7 @@ mod tests {
                 "authentication_error",
                 "Missing or invalid gateway API key",
                 Some("Bearer"),
+                None,
             ),
             (
                 GatewayError::UpstreamUnavailable,
@@ -254,6 +334,7 @@ mod tests {
                 "upstream_unavailable",
                 "api_error",
                 "Upstream is unavailable",
+                None,
                 None,
             ),
             (
@@ -263,6 +344,7 @@ mod tests {
                 "timeout_error",
                 "Upstream response timed out",
                 None,
+                None,
             ),
             (
                 GatewayError::UpstreamError,
@@ -270,6 +352,7 @@ mod tests {
                 "upstream_error",
                 "api_error",
                 "Upstream protocol error",
+                None,
                 None,
             ),
             (
@@ -279,6 +362,7 @@ mod tests {
                 "overloaded_error",
                 "No deployment is currently available",
                 None,
+                None,
             ),
             (
                 GatewayError::ModelNotOnRoute,
@@ -286,6 +370,7 @@ mod tests {
                 "model_not_supported",
                 "invalid_request_error",
                 "Model is not supported on this route",
+                None,
                 None,
             ),
             (
@@ -295,6 +380,7 @@ mod tests {
                 "permission_error",
                 "API key is not permitted to use this route",
                 None,
+                None,
             ),
             (
                 GatewayError::ModelNotPermitted,
@@ -302,6 +388,71 @@ mod tests {
                 "permission_denied",
                 "permission_error",
                 "API key is not permitted to use this model",
+                None,
+                None,
+            ),
+            (
+                GatewayError::RateLimited {
+                    retry_after_seconds: 17,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "rate_limit_error",
+                "Rate limit exceeded",
+                None,
+                Some("17"),
+            ),
+            (
+                GatewayError::ConcurrencyLimited,
+                StatusCode::TOO_MANY_REQUESTS,
+                "concurrency_limited",
+                "rate_limit_error",
+                "Too many concurrent requests",
+                None,
+                Some("1"),
+            ),
+            (
+                GatewayError::BudgetExceeded {
+                    retry_after_seconds: Some(86_400),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget_exceeded",
+                "rate_limit_error",
+                "Budget exceeded",
+                None,
+                Some("86400"),
+            ),
+            (
+                GatewayError::BudgetExceeded {
+                    retry_after_seconds: None,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget_exceeded",
+                "rate_limit_error",
+                "Budget exceeded",
+                None,
+                None,
+            ),
+            (
+                GatewayError::QuotaExceeded {
+                    retry_after_seconds: Some(5),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                "rate_limit_error",
+                "Token quota exceeded",
+                None,
+                Some("5"),
+            ),
+            (
+                GatewayError::QuotaExceeded {
+                    retry_after_seconds: None,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                "rate_limit_error",
+                "Token quota exceeded",
+                None,
                 None,
             ),
         ] {
@@ -315,6 +466,13 @@ mod tests {
                     .get(header::WWW_AUTHENTICATE)
                     .and_then(|value| value.to_str().ok()),
                 www_authenticate
+            );
+            assert_eq!(
+                narada
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                retry_after
             );
             assert_eq!(narada.extensions().get::<GatewayError>(), Some(&error));
             let body = to_bytes(narada.into_body(), 1024).await.unwrap();
@@ -334,6 +492,13 @@ mod tests {
                     .get(header::WWW_AUTHENTICATE)
                     .and_then(|value| value.to_str().ok()),
                 www_authenticate
+            );
+            assert_eq!(
+                anthropic
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+                retry_after
             );
             assert_eq!(anthropic.extensions().get::<GatewayError>(), Some(&error));
             let body = to_bytes(anthropic.into_body(), 1024).await.unwrap();
@@ -428,6 +593,81 @@ mod tests {
                     "type": "invalid_request_error",
                     "message": "Method not allowed for this route"
                 }
+            })
+        );
+    }
+
+    #[test]
+    fn rejections_map_to_limit_errors() {
+        for (rejection, error) in [
+            (
+                Rejection::RateLimited {
+                    retry_after_seconds: 3,
+                },
+                GatewayError::RateLimited {
+                    retry_after_seconds: 3,
+                },
+            ),
+            (
+                Rejection::ConcurrencyLimited,
+                GatewayError::ConcurrencyLimited,
+            ),
+            (
+                Rejection::BudgetExceeded {
+                    retry_after_seconds: Some(9),
+                },
+                GatewayError::BudgetExceeded {
+                    retry_after_seconds: Some(9),
+                },
+            ),
+            (
+                Rejection::QuotaExceeded {
+                    retry_after_seconds: None,
+                },
+                GatewayError::QuotaExceeded {
+                    retry_after_seconds: None,
+                },
+            ),
+        ] {
+            assert_eq!(GatewayError::from(rejection), error);
+            assert_eq!(error.code(), rejection.code());
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_dialect_keeps_a_single_retry_after_header() {
+        let app = Router::new()
+            .route(
+                "/limited",
+                get(|| async {
+                    GatewayError::RateLimited {
+                        retry_after_seconds: 42,
+                    }
+                    .into_response()
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                ErrorDialect::Anthropic,
+                apply_dialect,
+            ));
+        let response = app
+            .oneshot(HttpRequest::get("/limited").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let values: Vec<_> = response
+            .headers()
+            .get_all(header::RETRY_AFTER)
+            .iter()
+            .collect();
+        assert_eq!(values, ["42"]);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "type": "error",
+                "error": {"type": "rate_limit_error", "message": "Rate limit exceeded"}
             })
         );
     }

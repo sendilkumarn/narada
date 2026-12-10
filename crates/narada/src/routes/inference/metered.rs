@@ -62,7 +62,8 @@ pub(super) struct Attempt {
     /// Narada requested stream usage the client did not ask for, so the
     /// usage chunk is removed from the client's stream.
     pub(super) strip_usage: bool,
-    /// Per-attempt completion callback (section 10); none in this milestone.
+    /// Per-attempt completion callback (section 10) that reconciles the
+    /// request's limits; none for requests no level limits.
     pub(super) hook: Option<CompletionHook>,
 }
 

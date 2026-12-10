@@ -30,6 +30,10 @@ max_attempts = 3
 breaker_failure_threshold = 5
 breaker_cooldown_seconds = 30
 
+# Output tokens estimated for a request that sets no positive output limit.
+[limits]
+default_output_tokens = 4096
+
 # Usage events always go to the structured log. Set a path to also append
 # them as JSON lines to a rotating file; rotated files are path.1 to path.N.
 [metering]
@@ -70,19 +74,40 @@ usage_queue_capacity = 10000
 # SHA-256 from `narada keys generate` or `narada keys hash`, never the key.
 # Organizations, teams, and keys may each set `routes` and `models`
 # allowlists; a request must satisfy every level that sets one.
+# Each level may also set a `limits` table; every field is optional, and a
+# request must fit every level's limits. Limits are kept in memory per process
+# and reset on restart. Budget and quota periods are UTC calendar days or
+# months, or `total`, which never resets.
 # Rotate by adding a new key, restarting, moving clients, and then expiring,
 # disabling, or removing the old key. The hashes below are placeholders.
 # [[organizations]]
 # id = "acme"
 # routes = ["chat_completions", "messages"]
 #
+# [organizations.limits]
+# requests_per_minute = 600
+# tokens_per_minute = 200000
+# max_concurrent_requests = 20
+# budget_usd = "500.00"          # A decimal string in USD.
+# budget_period = "monthly"      # daily | monthly | total (default monthly)
+# token_quota = 50000000
+# token_quota_period = "monthly" # daily | monthly | total (default monthly)
+#
 # [[organizations.teams]]
 # id = "search"
 # models = ["fast", "anthropic/*", "gpt-5*"] # `*` may only end a pattern.
 #
+# [organizations.teams.limits]
+# budget_usd = "100.00"
+# budget_period = "daily"
+#
 # [[organizations.teams.keys]]
 # id = "search-prod-2027-03"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+#
+# [organizations.teams.keys.limits]
+# requests_per_minute = 60
+# max_concurrent_requests = 4
 #
 # [[organizations.teams.keys]]
 # id = "search-prod-2026-12"
