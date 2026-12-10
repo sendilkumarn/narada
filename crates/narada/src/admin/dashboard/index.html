@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Narada dashboard</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="bar">
+  <h1>Narada</h1>
+  <nav id="nav" aria-label="Views" hidden>
+    <a href="#overview" data-view="overview">Overview</a>
+    <a href="#usage" data-view="usage" data-storage>Usage</a>
+    <a href="#organizations" data-view="organizations" data-storage>Organizations</a>
+    <a href="#models" data-view="models" data-storage>Model aliases</a>
+    <a href="#pricing" data-view="pricing" data-storage>Pricing</a>
+    <a href="#audit" data-view="audit" data-storage>Audit log</a>
+  </nav>
+  <button type="button" id="sign-out" hidden>Sign out</button>
+</header>
+
+<main>
+  <div id="message" role="status" aria-live="polite"></div>
+
+  <section id="login" hidden aria-labelledby="login-title">
+    <h2 id="login-title">Sign in</h2>
+    <p>Enter an admin key. It is kept in this browser tab's session storage
+      until you sign out or close the tab.</p>
+    <form id="login-form" autocomplete="off">
+      <label for="login-key">Admin key</label>
+      <input id="login-key" name="key" type="password" required spellcheck="false">
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+
+  <section id="view" hidden aria-live="polite"></section>
+</main>
+
+<noscript><p>The Narada dashboard requires JavaScript.</p></noscript>
+</body>
+</html>

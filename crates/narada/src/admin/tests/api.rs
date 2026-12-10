@@ -159,7 +159,8 @@ async fn organizations_teams_and_keys_are_managed_through_the_api() {
         assert!(!reply.text.contains(key), "{}", reply.text);
         assert!(!reply.text.contains(&hash), "{}", reply.text);
         assert!(!reply.text.contains(&given), "{}", reply.text);
-        assert!(reply.headers.get(header::CACHE_CONTROL).is_none());
+        // Every admin response has `no-store` since Milestone 10.
+        assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
     }
     let keys = harness
         .get("/admin/v1/organizations/acme/teams/search/keys")

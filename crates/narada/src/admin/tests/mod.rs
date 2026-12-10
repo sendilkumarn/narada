@@ -2,6 +2,7 @@
 //! file, with a mock upstream that closes every connection.
 
 mod api;
+mod dashboard;
 mod live;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};

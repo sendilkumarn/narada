@@ -3,12 +3,17 @@
 //! See `docs/prompts/009-control-plane.md` and ADR-011.
 //!
 //! Every request, including one for an unknown path, must carry an admin
-//! key; gateway keys (static or virtual) are never accepted. Request bodies
-//! are JSON of at most 1 MiB. Errors use the gateway format with a `type`.
+//! key, except for the dashboard's static assets; gateway keys (static or
+//! virtual) are never accepted. Failed authentications are throttled per
+//! peer address. Request bodies are JSON of at most 1 MiB. Errors use the
+//! gateway format with a `type`. Every response carries `nosniff` and
+//! `no-store`.
 
+mod dashboard;
 mod handlers;
 mod json;
 mod query;
+mod throttle;
 
 use std::sync::Arc;
 
@@ -85,11 +90,28 @@ pub(crate) fn router(control: Arc<Control>) -> Router {
             Arc::clone(&control),
             authenticate,
         ))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(throttle::Throttle::default()),
+            throttle::throttle,
+        ))
         .with_state(control);
-    api.layer(DefaultBodyLimit::disable())
+    api.merge(dashboard::router())
+        .layer(DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
         .layer(middleware::from_fn(normalize_errors))
+        .layer(middleware::map_response(security_headers))
         .layer(middleware::from_fn(observe_admin_request))
+}
+
+/// Adds `nosniff` and `no-store` to every admin response.
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// The id of the admin key that authenticated the request: the actor of
@@ -168,6 +190,10 @@ pub(crate) enum AdminError {
     PayloadTooLarge,
     /// The body was not received within `server.request_body_timeout_seconds`.
     RequestTimeout,
+    /// Too many failed authentications from the peer address (429).
+    Throttled {
+        retry_after_seconds: u64,
+    },
     Internal,
 }
 
@@ -225,6 +251,12 @@ impl AdminError {
                 "timeout_error",
                 "Request body was not received in time",
             ),
+            Self::Throttled { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "rate_limit_error",
+                "Too many failed admin authentications; retry later",
+            ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -247,6 +279,14 @@ impl IntoResponse for AdminError {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        if let Self::Throttled {
+            retry_after_seconds,
+        } = self
+        {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_seconds));
         }
         response.extensions_mut().insert(Rendered);
         response
