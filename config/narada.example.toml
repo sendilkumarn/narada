@@ -94,17 +94,24 @@ usage_queue_capacity = 10000
 # Model aliases are configured in TOML. Enable each provider used by an alias.
 # [[models]]
 # name = "fast"
+# strategy = "priority" # priority | least_latency | least_in_flight | cost
 #
 # [[models.deployments]]
 # provider = "anthropic"
 # model = "claude-haiku-5-5"
 # priority = 0 # Lower priorities are tried first.
 # weight = 3   # Relative share within the same priority.
+# tags = ["eu"]
 #
 # [[models.deployments]]
 # provider = "openai"
 # model = "gpt-5-mini"
 # priority = 1
+#
+# # The first matching rule restricts the alias to deployments with its tags.
+# [[models.rules]]
+# when = { organization = ["acme"], header = { name = "x-narada-route-region", values = ["eu"] } }
+# require_tags = ["eu"]
 
 # Virtual keys are configured in TOML only. Store each key's lowercase hex
 # SHA-256 from `narada keys generate` or `narada keys hash`, never the key.

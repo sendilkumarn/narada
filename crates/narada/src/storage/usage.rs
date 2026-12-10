@@ -223,9 +223,9 @@ fn insert_events(
             "INSERT INTO usage_events (attempt_id, request_id, attempt, timestamp, key_id, \
              organization_id, team_id, route, provider, mode, alias, deployment_model, model, \
              status, stream, outcome, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, cost_picodollars, pricing_version) \
+             cache_write_tokens, cost_picodollars, pricing_version, rule) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22) \
+             ?17, ?18, ?19, ?20, ?21, ?22, ?23) \
              ON CONFLICT (attempt_id) DO NOTHING",
         )?;
         for event in events {
@@ -254,6 +254,7 @@ fn insert_events(
                 // Costs beyond `i64::MAX` picodollars (~9.2M USD) are stored as unknown.
                 event.cost.and_then(|cost| i64::try_from(cost).ok()),
                 event.pricing_version.map(millis),
+                event.rule,
             ])?;
         }
     }
@@ -299,6 +300,7 @@ pub(crate) mod tests {
             mode: "native",
             alias: None,
             deployment_model: None,
+            rule: None,
             model: Some(MODEL_SENTINEL.to_owned()),
             status: 200,
             stream: false,
@@ -351,6 +353,7 @@ pub(crate) mod tests {
         let mut full = event(1, 1, 1_234);
         full.alias = Some(Arc::from("fast"));
         full.deployment_model = Some(Arc::from("gpt"));
+        full.rule = Some(4);
         full.stream = true;
         full.outcome = Outcome::Incomplete;
         full.status = 502;
@@ -374,6 +377,14 @@ pub(crate) mod tests {
         assert_eq!(count(&storage), 3);
 
         let connection = storage.connection();
+        let rules: Vec<Option<i64>> = connection
+            .prepare("SELECT rule FROM usage_events ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rules, [Some(4), None, None]);
         let row: (
             String,
             String,

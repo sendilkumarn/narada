@@ -5,8 +5,8 @@ use std::{fmt, time::SystemTime};
 
 use super::{
     spec::{
-        CatalogSpec, DeploymentSpec, KeySpec, LimitsSpec, ModelSpec, OrganizationSpec, PricingSpec,
-        TeamSpec, Timestamp,
+        CatalogSpec, DeploymentSpec, HeaderConditionSpec, KeySpec, LimitsSpec, ModelSpec,
+        OrganizationSpec, PricingSpec, RuleSpec, TeamSpec, Timestamp, WhenSpec,
     },
     validate::{PICODOLLARS_PER_MICRODOLLAR, format_millionths},
 };
@@ -15,6 +15,7 @@ use crate::{
     config::ConfigError,
     limits::{Limits, Period},
     providers::capabilities::Provider,
+    routing::{rules::Rule, strategy::Strategy},
 };
 
 /// The validated catalog: organizations with their teams and keys, model
@@ -395,11 +396,13 @@ fn limits_spec(limits: Limits) -> Option<LimitsSpec> {
     })
 }
 
-/// A model alias and its deployments.
+/// A model alias: its deployments, strategy, and routing rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Model {
     pub(super) name: String,
     pub(super) deployments: Vec<Deployment>,
+    pub(super) strategy: Strategy,
+    pub(super) rules: Vec<Rule>,
 }
 
 impl Model {
@@ -411,6 +414,15 @@ impl Model {
         &self.deployments
     }
 
+    pub(crate) fn strategy(&self) -> Strategy {
+        self.strategy
+    }
+
+    pub(crate) fn rules(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    /// The stored form; the default strategy and empty lists are omitted.
     pub(crate) fn to_spec(&self) -> ModelSpec {
         ModelSpec {
             name: self.name.clone(),
@@ -422,9 +434,28 @@ impl Model {
                     model: deployment.model.clone(),
                     priority: i64::from(deployment.priority),
                     weight: i64::from(deployment.weight),
+                    tags: deployment.tags.clone(),
                 })
                 .collect(),
+            strategy: (self.strategy != Strategy::Priority)
+                .then(|| self.strategy.as_str().to_owned()),
+            rules: self.rules.iter().map(rule_spec).collect(),
         }
+    }
+}
+
+fn rule_spec(rule: &Rule) -> RuleSpec {
+    RuleSpec {
+        when: WhenSpec {
+            organization: rule.organizations.clone(),
+            team: rule.teams.clone(),
+            key_id: rule.key_ids.clone(),
+            header: rule.header.as_ref().map(|header| HeaderConditionSpec {
+                name: header.name.as_str().to_owned(),
+                values: header.values.clone(),
+            }),
+        },
+        require_tags: rule.require_tags.clone(),
     }
 }
 
@@ -434,6 +465,7 @@ pub(crate) struct Deployment {
     pub(super) model: String,
     pub(super) priority: u8,
     pub(super) weight: u16,
+    pub(super) tags: Vec<String>,
 }
 
 impl Deployment {
@@ -451,6 +483,10 @@ impl Deployment {
 
     pub(crate) fn weight(&self) -> u16 {
         self.weight
+    }
+
+    pub(crate) fn tags(&self) -> &[String] {
+        &self.tags
     }
 }
 

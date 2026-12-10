@@ -5,10 +5,10 @@ use rusqlite::{Connection, TransactionBehavior};
 use super::StorageError;
 
 /// Migration `n` (0-based) moves the schema from version `n` to `n + 1`.
-const MIGRATIONS: &[&str] = &[V1];
+const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// The schema version this binary creates and reads.
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 
@@ -110,6 +110,12 @@ CREATE TABLE audit_events (
 ) STRICT;
 ";
 
+/// Schema version 2: the applied routing rule of routed usage events
+/// (Milestone 12). Earlier rows keep `NULL`.
+const V2: &str = "
+ALTER TABLE usage_events ADD COLUMN rule INTEGER CHECK (rule >= 0);
+";
+
 /// Applies every pending migration in one transaction and returns the
 /// resulting schema version.
 ///
@@ -148,4 +154,49 @@ pub(super) fn migrate(connection: &mut Connection) -> Result<u32, StorageError> 
 /// The schema version stored in the database.
 pub(super) fn version(connection: &Connection) -> Result<i64, StorageError> {
     Ok(connection.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{Settings, Storage, testing::TempDir};
+
+    #[test]
+    fn version_one_databases_gain_a_null_usage_rule() {
+        let dir = TempDir::new();
+        let path = dir.file("v1");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(V1).unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO usage_events (attempt_id, request_id, attempt, timestamp, \
+                     key_id, route, provider, mode, alias, status, stream, outcome) VALUES \
+                     ('a', 'r', 1, 0, 'k', 'chat_completions', 'openai', 'native', 'fast', \
+                     200, 0, 'completed')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let storage = Storage::open(&path, Settings::default()).unwrap();
+        assert_eq!(storage.schema_version(), 2);
+        let connection = storage.connection();
+        let rule: Option<i64> = connection
+            .query_row("SELECT rule FROM usage_events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rule, None);
+        connection
+            .execute(
+                "UPDATE usage_events SET rule = 3 WHERE attempt_id = 'a'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            connection
+                .execute("UPDATE usage_events SET rule = -1", [])
+                .is_err()
+        );
+    }
 }

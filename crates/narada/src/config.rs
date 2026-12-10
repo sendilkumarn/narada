@@ -2259,6 +2259,24 @@ mod tests {
         assert_eq!(second.model(), "gpt-5-mini");
         assert_eq!(second.priority(), 1);
         assert_eq!(second.weight(), 1);
+        assert_eq!(
+            alias.strategy(),
+            crate::routing::strategy::Strategy::Priority
+        );
+        assert_eq!(first.tags(), ["eu"]);
+        assert!(second.tags().is_empty());
+        let [rule] = alias.rules() else {
+            panic!("expected one rule");
+        };
+        assert_eq!(
+            rule.organizations.as_deref(),
+            Some(&["acme".to_owned()][..])
+        );
+        assert_eq!(
+            rule.header.as_ref().map(|header| header.name.as_str()),
+            Some("x-narada-route-region")
+        );
+        assert_eq!(rule.require_tags, ["eu"]);
     }
 
     /// Returns the example file with the commented block that starts at

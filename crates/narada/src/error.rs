@@ -22,6 +22,8 @@ pub(crate) enum GatewayError {
     UpstreamTimeout,
     UpstreamError,
     NoAvailableDeployment,
+    /// A routing rule matched, but no deployment carries its tags.
+    NoDeployment,
     ModelNotOnRoute,
     RouteNotPermitted,
     ModelNotPermitted,
@@ -183,6 +185,12 @@ impl GatewayError {
                 "no_available_deployment",
                 "overloaded_error",
                 "No deployment is currently available",
+            ),
+            Self::NoDeployment => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
             ),
             Self::ModelNotOnRoute => (
                 StatusCode::BAD_REQUEST,
@@ -385,6 +393,15 @@ mod tests {
                 "no_available_deployment",
                 "overloaded_error",
                 "No deployment is currently available",
+                None,
+                None,
+            ),
+            (
+                GatewayError::NoDeployment,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
                 None,
                 None,
             ),

@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(storage.schema_version(), schema::SCHEMA_VERSION);
 
         let connection = storage.connection();
-        assert_eq!(schema::version(&connection).unwrap(), 1);
+        assert_eq!(schema::version(&connection).unwrap(), 2);
         let mode: String = connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
@@ -407,20 +407,20 @@ mod tests {
         let path = dir.file("newer");
         drop(Storage::open(&path, Settings::default()).unwrap());
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection.pragma_update(None, "user_version", 3).unwrap();
         drop(connection);
 
         let error = Storage::open(&path, Settings::default()).unwrap_err();
         assert!(matches!(
             error,
             StorageError::NewerSchema {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             }
         ));
         assert_eq!(
             error.to_string(),
-            "database schema version 2 is newer than the supported version 1"
+            "database schema version 3 is newer than the supported version 2"
         );
     }
 
@@ -531,7 +531,7 @@ mod tests {
             .run(|storage| schema::version(&storage.connection()))
             .await
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let error = storage
             .run(|_| -> Result<(), StorageError> { panic!("boom") })
             .await

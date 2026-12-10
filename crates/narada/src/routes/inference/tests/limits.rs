@@ -11,7 +11,11 @@ use crate::{
     },
     limits::{Limits, Period, Scope},
     metering::pricing::{Price, PriceEntry},
-    routing::plan::DeploymentSpec,
+    routing::{
+        plan::{AliasSpec, DeploymentSpec},
+        rules::Rule,
+        strategy::Strategy,
+    },
 };
 
 const KEY_A: &str = "placeholder-virtual-key-a";
@@ -105,14 +109,8 @@ impl Gateway {
     }
 
     fn with_aliases(limits: Vec<(Scope, Limits)>, deployments: &[&str]) -> Self {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.set_nonblocking(true).unwrap();
-        let address = probe.local_addr().unwrap();
-        let upstream = TcpListener::from_std(probe.try_clone().unwrap()).unwrap();
-        let aliases = if deployments.is_empty() {
-            Vec::new()
-        } else {
-            let deployments = deployments
+        let alias = (!deployments.is_empty()).then(|| {
+            let deployments: Vec<DeploymentSpec> = deployments
                 .iter()
                 .enumerate()
                 .map(|(priority, model)| DeploymentSpec {
@@ -120,10 +118,23 @@ impl Gateway {
                     model: (*model).to_owned(),
                     priority: u8::try_from(priority).unwrap(),
                     weight: 1,
+                    tags: Vec::new(),
                 })
                 .collect();
-            vec![(ALIAS.to_owned(), deployments)]
-        };
+            AliasSpec::from(deployments)
+        });
+        Self::with_alias(limits, alias)
+    }
+
+    fn with_alias(limits: Vec<(Scope, Limits)>, alias: Option<AliasSpec>) -> Self {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.set_nonblocking(true).unwrap();
+        let address = probe.local_addr().unwrap();
+        let upstream = TcpListener::from_std(probe.try_clone().unwrap()).unwrap();
+        let aliases: Vec<_> = alias
+            .into_iter()
+            .map(|alias| (ALIAS.to_owned(), alias))
+            .collect();
         let meter = Arc::new(Meter {
             prices: Arc::new(PriceTable::new(vec![
                 price(Provider::OpenAi, "gpt-test*", 1_000_000, 2_000_000),
@@ -775,4 +786,96 @@ async fn limited_requests_log_the_level_and_limit_without_values_or_bodies() {
     ] {
         assert!(!text.contains(absent), "{text}");
     }
+}
+
+#[tokio::test]
+async fn tenant_rules_route_by_organization_and_fail_before_admission() {
+    let deployment = |model: &str, tags: &[&str]| DeploymentSpec {
+        provider: Provider::OpenAi,
+        model: model.to_owned(),
+        priority: 0,
+        weight: 1,
+        tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+    };
+    let rule = |organizations: Option<&str>, teams: Option<&str>, tags: &[&str]| Rule {
+        organizations: organizations.map(|id| vec![id.to_owned()]),
+        teams: teams.map(|id| vec![id.to_owned()]),
+        key_ids: None,
+        header: None,
+        require_tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+    };
+    let gateway = Gateway::with_alias(
+        vec![
+            (key("key-c"), requests_per_minute(1)),
+            (key("key-d"), requests_per_minute(1)),
+        ],
+        Some(AliasSpec {
+            deployments: vec![
+                deployment("gpt-test-cheap", &[]),
+                deployment("gpt-test-premium", &["premium"]),
+            ],
+            strategy: Strategy::Cost,
+            rules: vec![
+                rule(Some("acme"), Some("billing"), &["premium"]),
+                rule(Some("globex"), None, &["missing"]),
+            ],
+        }),
+    );
+    let body = |stream| {
+        let mut body = payload(Provider::OpenAi, stream);
+        body["model"] = json!(ALIAS);
+        body
+    };
+
+    // The rule for globex has no deployment: no admission, so the key's
+    // one request per minute stays available. Nothing is contacted.
+    for _ in 0..2 {
+        let response = timeout(
+            DEADLINE,
+            gateway
+                .router
+                .clone()
+                .oneshot(keyed(Provider::OpenAi, KEY_D, &body(false))),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_error_body(&bytes, Provider::OpenAi, GatewayError::NoDeployment);
+        gateway.assert_not_contacted();
+    }
+
+    // acme/billing is restricted to the premium deployment.
+    let status = timeout(DEADLINE, async {
+        let (response, received) = tokio::join!(
+            gateway
+                .router
+                .clone()
+                .oneshot(keyed(Provider::OpenAi, KEY_C, &body(false))),
+            async {
+                let (mut stream, head) = accept_request(&gateway.upstream).await;
+                let upload = read_upload(&mut stream, &parse_headers(&head)).await;
+                let content = usage(Provider::OpenAi, 1, 1);
+                stream
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Connection: close\r\nContent-Length: {}\r\n\r\n{content}",
+                            content.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&upload).unwrap()
+            },
+        );
+        assert_eq!(received["model"], "gpt-test-premium");
+        response.unwrap().status()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
 }

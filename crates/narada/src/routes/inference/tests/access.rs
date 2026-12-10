@@ -151,7 +151,7 @@ fn tenancy() -> Vec<VirtualKey> {
 
 fn no_aliases() -> AliasTable {
     AliasTable::new(
-        Vec::new(),
+        Vec::<(String, crate::routing::plan::AliasSpec)>::new(),
         BreakerSettings {
             failure_threshold: 5,
             cooldown: Duration::from_secs(30),
@@ -409,6 +409,7 @@ async fn allowed_models_reach_the_provider_without_client_credentials() {
                 model: "deployment-model".to_owned(),
                 priority: 0,
                 weight: 1,
+                tags: Vec::new(),
             }],
         )],
         BreakerSettings {

@@ -28,6 +28,7 @@ use crate::{
     },
     observability::{metrics::Metrics, tracing as traces},
     providers::capabilities::{Operation, Provider},
+    routing::stats::InFlight,
 };
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
@@ -50,6 +51,8 @@ pub(crate) type CompletionHook =
 pub(super) struct RoutedAttempt {
     pub(super) alias: Arc<str>,
     pub(super) deployment_model: Arc<str>,
+    /// The zero-based index of the applied routing rule.
+    pub(super) rule: Option<u32>,
 }
 
 /// Everything a usage event needs that is known before the upstream answers.
@@ -72,6 +75,9 @@ pub(super) struct Attempt {
     /// The attempt's trace span, set when it is sent; it ends with the
     /// usage event.
     pub(super) span: tracing::Span,
+    /// Counts a routed attempt in flight on its deployment until the
+    /// attempt ends, and takes its response-header latency sample.
+    pub(super) load: Option<InFlight>,
 }
 
 impl Attempt {
@@ -96,6 +102,7 @@ impl Attempt {
             strip_usage: false,
             hook: None,
             span: tracing::Span::none(),
+            load: None,
         }
     }
 
@@ -313,6 +320,7 @@ impl Draft {
                 .routed
                 .as_ref()
                 .map(|routed| Arc::clone(&routed.deployment_model)),
+            rule: attempt.routed.as_ref().and_then(|routed| routed.rule),
             model: extracted.model,
             status,
             stream,

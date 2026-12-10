@@ -429,6 +429,7 @@ mod tests {
             mode: "native",
             alias: None,
             deployment_model: None,
+            rule: None,
             model: Some("model-sentinel".to_owned()),
             status: 200,
             stream: false,

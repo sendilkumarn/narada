@@ -20,7 +20,7 @@ use axum::{
     Extension, Router,
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
-    http::header,
+    http::{HeaderMap, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -47,6 +47,7 @@ use crate::{
         Adapter,
         capabilities::{Operation, Provider},
     },
+    routing::{plan::NoDeployment, rules::Requester},
     translate::{
         self, anthropic,
         error::{TranslationError, TranslationErrorCode},
@@ -177,7 +178,14 @@ impl Inference {
 
     /// Estimates a buffered request (section 4), pricing it with every
     /// (provider, model) that could serve it at the current time.
-    fn estimate(&self, snapshot: &Snapshot, operation: Operation, body: &[u8]) -> Estimate {
+    /// Aliased requests price the deployments the applied `rule` admits.
+    fn estimate(
+        &self,
+        snapshot: &Snapshot,
+        operation: Operation,
+        body: &[u8],
+        rule: Option<usize>,
+    ) -> Estimate {
         let request = estimate::request(body, operation, self.default_output_tokens);
         let Some(model) = request.model.as_deref() else {
             return estimate::estimate(request.tokens, []);
@@ -191,7 +199,9 @@ impl Inference {
         if aliases.contains(model) {
             return estimate::estimate(
                 request.tokens,
-                aliases.eligible_models(model, operation).filter_map(price),
+                aliases
+                    .eligible_models(model, rule, operation)
+                    .filter_map(price),
             );
         }
         let translated = (operation == Operation::ChatCompletions
@@ -402,8 +412,22 @@ async fn buffered(
         return GatewayError::ModelNotPermitted.into_response();
     }
 
+    // Routing rules apply before admission, so that a request no deployment
+    // can serve reserves nothing.
+    let alias = model.filter(|model| snapshot.aliases().contains(model));
+    let rule = match &alias {
+        Some(alias) => match snapshot
+            .aliases()
+            .select(alias, &requester(&principal, &parts.headers))
+        {
+            Ok(rule) => rule,
+            Err(NoDeployment) => return GatewayError::NoDeployment.into_response(),
+        },
+        None => None,
+    };
+
     let estimate = if snapshot.limiter().needs_estimate() {
-        inference.estimate(&snapshot, state.operation, &body)
+        inference.estimate(&snapshot, state.operation, &body, rule)
     } else {
         Estimate::default()
     };
@@ -419,7 +443,7 @@ async fn buffered(
     };
     let meter = inference.meter(&snapshot);
 
-    if let Some(alias) = model.filter(|model| snapshot.aliases().contains(model)) {
+    if let Some(alias) = alias {
         if exceeded.0.load(Ordering::Acquire) {
             admitted.not_sent();
             return GatewayError::RequestBodyTooLarge.into_response();
@@ -432,7 +456,7 @@ async fn buffered(
             meter,
         };
         let response = state
-            .route_alias(alias, parts.headers, body, &caller, &exceeded)
+            .route_alias(alias, rule, parts.headers, body, &caller, &exceeded)
             .await;
         return caller.admitted.hold(response);
     }
@@ -524,6 +548,18 @@ struct Caller {
     /// The snapshot read at the request's start.
     snapshot: Arc<Snapshot>,
     meter: Meter,
+}
+
+/// What routing rules match about a request: the virtual key's tenancy and
+/// id (none for static keys) and the request headers.
+fn requester<'a>(principal: &'a Principal, headers: &'a HeaderMap) -> Requester<'a> {
+    let organization = principal.organization();
+    Requester {
+        organization,
+        team: principal.team(),
+        key_id: organization.map(|_| principal.key_id()),
+        headers,
+    }
 }
 
 /// The provider that serves `operation` natively.
@@ -664,6 +700,11 @@ async fn send_upstream(
     let started = Instant::now();
     let result = transport.send(request).await;
     let elapsed = started.elapsed();
+    if result.is_ok()
+        && let Some(load) = &attempt.load
+    {
+        load.record_latency(elapsed);
+    }
     let upstream_duration_ms = elapsed.as_secs_f64() * 1_000.0;
     let attempt_result = match &result {
         Ok(upstream) => AttemptResult::Status(upstream.status().as_u16()),
@@ -839,7 +880,7 @@ mod tests {
             limit,
             header_timeout,
             AliasTable::new(
-                Vec::new(),
+                Vec::<(String, crate::routing::plan::AliasSpec)>::new(),
                 BreakerSettings {
                     failure_threshold: 5,
                     cooldown: Duration::from_secs(30),
@@ -971,7 +1012,9 @@ mod tests {
                 StatusCode::BAD_GATEWAY
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::NoAvailableDeployment | GatewayError::NoDeployment => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
             GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
                 StatusCode::FORBIDDEN
@@ -1032,6 +1075,11 @@ mod tests {
                 "no_available_deployment",
                 "overloaded_error",
                 "No deployment is currently available",
+            ),
+            NoDeployment => (
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
             ),
             ModelNotOnRoute => (
                 "model_not_supported",

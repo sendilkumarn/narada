@@ -328,6 +328,7 @@ same status code and message as the `narada` envelope. `401` responses include
 | `upstream_unavailable` | 502 | `api_error` |
 | `upstream_error` | 502 | `api_error` |
 | `no_available_deployment` | 503 | `overloaded_error` |
+| `no_deployment` | 503 | `overloaded_error` |
 | `upstream_timeout` | 504 | `timeout_error` |
 
 ## Translation
@@ -521,9 +522,10 @@ deployments:
 1. Exclude deployments whose circuit breaker is **open**. A **half-open**
    deployment stays in the plan; when its turn comes, the attempt is made only
    if this request wins the single probe permit, and is skipped otherwise.
-2. Group remaining deployments by `priority` ascending. Within each priority
-   group, order deployments by weighted random sampling without replacement
-   using `weight`.
+2. Order the remaining deployments by the alias `strategy` (see
+   [Routing strategies](#routing-strategies)). The default, `priority`, groups
+   them by `priority` ascending and orders each group by weighted random
+   sampling without replacement using `weight`.
 3. Try deployments in plan order. If the plan is exhausted before
    `routing.max_attempts` attempts have been made, cycle from the first
    deployment until `routing.max_attempts` total attempts are reached.
@@ -577,6 +579,85 @@ routed requests, it adds `alias`, `deployment_model`, and `attempt` (1-based).
 Circuit breaker transitions log `warn` (`"Deployment circuit opened"`) and
 `info` (`"Deployment circuit closed"`) with `provider` and `deployment_model`.
 Unmatched client `model` values, request bodies, and API keys are never logged.
+
+### Routing strategies
+
+An alias may set `strategy` (default `priority`). Every strategy skips
+deployments with open breakers, retries follow the computed order, and
+`routing.max_attempts` applies unchanged.
+
+| Strategy | Order of deployments for one request |
+| --- | --- |
+| `priority` | Priority tiers, weighted random within a tier |
+| `least_latency` | Ascending exponentially weighted moving average (α = 0.2) of upstream response-header latency; deployments without a sample first, in configuration order; ties by priority |
+| `least_in_flight` | Ascending attempts in flight; ties by priority, then weighted random |
+| `cost` | Ascending estimated cost of this request (the [estimate](#estimates) priced with each deployment's current price entry); unpriced deployments last; ties by priority |
+
+Latency and in-flight statistics are kept per node, per (`provider`,
+`model`), in memory. Like breakers, they are shared by aliases and kept across
+management changes while an alias keeps a deployment of that provider and
+model; they reset on restart and are not shared between cluster nodes. A
+latency sample is taken whenever response headers arrive, whatever the
+status. An attempt counts as in flight from when it is sent until its usage
+event is emitted.
+
+```toml
+[[models]]
+name = "fast"
+strategy = "least_latency"   # priority | least_latency | least_in_flight | cost
+
+[[models.deployments]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+tags = ["eu", "premium"]     # up to 16; 1–32 characters from a–z, 0–9, '-', '_'
+
+[[models.deployments]]
+provider = "openai"
+model = "gpt-5-mini"
+tags = ["us"]
+
+# Rules are evaluated in order; the first whose conditions all match applies.
+[[models.rules]]
+when = { organization = ["acme"], team = ["search"] }
+require_tags = ["eu"]
+
+[[models.rules]]
+when = { header = { name = "x-narada-route-tier", values = ["premium"] } }
+require_tags = ["premium"]
+```
+
+#### Tags and routing rules
+
+- `tags` on a deployment: at most 16 unique tags, each 1–32 characters from
+  `a–z`, `0–9`, `-`, and `_`.
+- `rules` on an alias: at most 32, evaluated in order; the first rule whose
+  conditions all match applies. `when` sets at least one of `organization`,
+  `team`, `key_id` (each a list of 1–1000 ids, matched against the virtual
+  key's organization, team, and id; static keys match none of them) and
+  `header` (`{ name, values }`: `name` is `x-narada-route-` followed by 1–48
+  characters from `a–z`, `0–9`, and `-`; `values` is a list of 1–32 exact,
+  case-sensitive values of 1–256 visible ASCII characters; any value of the
+  request header may match). `require_tags` lists 1–16 tags.
+- The applied rule restricts the alias to the deployments carrying all of its
+  `require_tags`, ordered by the alias strategy. When no rule matches, the
+  alias is unrestricted.
+- When a rule matches but no deployment of the alias carries its tags, Narada
+  responds `503` with code `no_deployment` (message `"No deployment matches
+  the routing rules"`; Anthropic dialect type `overloaded_error`) before
+  admission, so no limit is consumed and no upstream is contacted. Token and
+  cost estimates of aliased requests price only the deployments the applied
+  rule admits.
+- Headers starting with `x-narada-` are never forwarded upstream, on any
+  path, and their values are never logged, put in spans, or used as metric
+  labels.
+- Usage events of routed attempts carry `rule`: the zero-based index of the
+  applied rule, or `null`. Stored usage events keep it in the `rule` column.
+
+`strategy`, `tags`, and `rules` are part of the alias in TOML, the database,
+and the management API, where responses always include `strategy` and `rules`.
+Invalid values are rejected with the path of the field, such as
+`models[0].rules[1].when.header.name`. The dashboard shows them read-only and
+keeps them when an alias is edited there.
 
 ## Virtual keys
 
@@ -817,7 +898,7 @@ example when the client disconnects).
  "request_id":"…","attempt_id":"…","attempt":1,
  "key_id":"search-prod","organization":"acme","team":"search",
  "route":"chat_completions","provider":"anthropic","mode":"translated",
- "alias":"fast","deployment_model":"claude-haiku-5-5","model":"claude-haiku-5-5",
+ "alias":"fast","deployment_model":"claude-haiku-5-5","rule":null,"model":"claude-haiku-5-5",
  "status":200,"stream":true,"outcome":"completed",
  "usage":{"input_tokens":12,"output_tokens":40,"cache_read_tokens":0,"cache_write_tokens":0},
  "cost_usd":"0.000215","pricing_version":"2026-01-01T00:00:00Z"}
@@ -830,7 +911,7 @@ example when the client disconnects).
 | `request_id`, `attempt_id`, `attempt` | The request's UUID, the attempt's UUID, and the 1-based attempt number (direct requests have one attempt, numbered 1) |
 | `key_id`, `organization`, `team` | The authenticated principal; `organization` and `team` are `null` for static keys, whose `key_id` is `"static"` |
 | `route`, `provider`, `mode` | The inference route, the upstream provider, and `native` or `translated` |
-| `alias`, `deployment_model` | Present only on routed attempts |
+| `alias`, `deployment_model`, `rule` | Present only on routed attempts; `rule` is the zero-based index of the applied [routing rule](#tags-and-routing-rules), or `null` |
 | `model` | The model the provider reported, or `null` |
 | `status`, `stream` | The upstream status and whether the request streamed |
 | `outcome` | `completed` when the body ended normally; `incomplete` for an upstream body error, a client disconnect, or a retryable response that routing discarded unread. Partial stream usage is still reported |

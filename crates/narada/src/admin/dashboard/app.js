@@ -728,6 +728,18 @@
 
   /* ---- Model aliases ---- */
 
+  /* A routing rule as plain text: its conditions and required tags. */
+  function describeRule(rule) {
+    const when = rule.when || {};
+    const parts = [];
+    for (const [field, label] of [['organization', 'organization'], ['team', 'team'], ['key_id', 'key']]) {
+      if (Array.isArray(when[field])) parts.push(label + ' in ' + when[field].join(', '));
+    }
+    if (when.header) parts.push(when.header.name + ' in ' + (when.header.values || []).join(', '));
+    return (parts.length ? parts.join(' and ') : 'always') + ' \u2192 tags ' +
+      (rule.require_tags || []).join(', ');
+  }
+
   async function models() {
     const data = await api('GET', '/models');
     const editorSlot = h('div');
@@ -738,7 +750,9 @@
       const priority = textInput(deployment.priority === undefined ? 0 : deployment.priority, { inputMode: 'numeric' });
       const weight = textInput(deployment.weight === undefined ? 1 : deployment.weight, { inputMode: 'numeric' });
       const row = h('div', { class: 'fields' });
-      const entry = { provider, model, priority, weight, row };
+      /* Tags are shown and kept, not edited here. */
+      const tags = Array.isArray(deployment.tags) ? deployment.tags : [];
+      const entry = { provider, model, priority, weight, tags, row };
       append(row, [
         field('Provider', provider), field('Model', model),
         field('Priority', priority), field('Weight', weight),
@@ -774,19 +788,25 @@
             for (const [label, input] of [['Priority', entry.priority], ['Weight', entry.weight]]) {
               if (!/^-?\d+$/.test(input.value.trim())) throw new InputError(label + ' must be a whole number.');
             }
-            return {
+            const deployment = {
               provider: entry.provider.value,
               model: entry.model.value.trim(),
               priority: Number(entry.priority.value.trim()),
               weight: Number(entry.weight.value.trim())
             };
+            if (entry.tags.length) deployment.tags = entry.tags;
+            return deployment;
           });
           return { name: name.value.trim(), deployments };
         }
       };
       return formPanel(alias ? 'Edit alias ' + alias.name : 'Create or replace alias', controls, 'Save',
         async (body) => {
-          await api('PUT', '/models' + segment(body.name), { deployments: body.deployments });
+          /* The strategy and rules are managed through the API and kept. */
+          const update = { deployments: body.deployments };
+          if (alias && alias.strategy) update.strategy = alias.strategy;
+          if (alias && Array.isArray(alias.rules)) update.rules = alias.rules;
+          await api('PUT', '/models' + segment(body.name), update);
           say('Alias ' + body.name + ' saved.', 'ok');
           await render();
         });
@@ -796,7 +816,13 @@
       ['Name', (row) => h('code', { text: row.name })],
       ['Deployments', (row) => h('ul', null, (row.deployments || []).map((deployment) =>
         h('li', { text: deployment.provider + ' / ' + deployment.model +
-          ' (priority ' + deployment.priority + ', weight ' + deployment.weight + ')' })))],
+          ' (priority ' + deployment.priority + ', weight ' + deployment.weight +
+          (deployment.tags && deployment.tags.length ? ', tags ' + deployment.tags.join(', ') : '') +
+          ')' })))],
+      ['Strategy', (row) => row.strategy || 'priority'],
+      ['Rules', (row) => (row.rules && row.rules.length)
+        ? h('ol', null, row.rules.map((rule) => h('li', { text: describeRule(rule) })))
+        : 'None'],
       ['Updated', (row) => row.updated_at],
       ['Actions', (row) => h('div', { class: 'actions' }, [
         button('Edit', () => {

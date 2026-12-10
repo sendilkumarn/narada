@@ -87,6 +87,17 @@ trace export. The implemented modules preserve clear boundaries:
     permits and Tokio-clock cooldowns.
   - `routing::outcome`: Classification of transport errors and upstream status
     codes as retryable or final before response headers are sent.
+  - `routing::strategy`, `routing::stats`, `routing::rules` (Milestone 12):
+    the alias `strategy` (`priority`, `least_latency`, `least_in_flight`,
+    `cost`) that `routing::plan` applies when ordering a request's
+    deployments; per-node, per-(`provider`, `model`) statistics (a lock-free
+    latency EWMA with α = 0.2 and an in-flight counter whose guard each routed
+    attempt holds until its usage event); and deployment tags with alias
+    rules matched on the principal's organization, team, key id, or an
+    `x-narada-route-*` header. The first matching rule restricts the plan and
+    the estimate to deployments carrying its tags; a match with no such
+    deployment fails `503 no_deployment` before admission.
+    `providers` never forwards `x-narada-*` headers upstream.
 - `routes::inference`: Capability-driven route mounting that wires
   authentication, provider adapters, transports, error dialects, translation,
   and routing. When a route needs to inspect `model` (on
@@ -214,8 +225,9 @@ atomically. Each inference request reads one snapshot at its start and uses it
 throughout, so authentication, routing, and limits never wait on the database
 and a request never sees a half-applied change.
 
-Across swaps, circuit breaker state is kept for each deployment whose alias,
-provider, and model are unchanged. Limit state is kept for each scope whose
+Across swaps, circuit breaker state and routing statistics (latency average
+and in-flight attempts) are kept for each deployment whose alias, provider,
+and model are unchanged. Limit state is kept for each scope whose
 limits are unchanged; a changed scope starts with full buckets and recomputes
 budget and quota spend from stored usage, and removed scopes are dropped, while
 requests in flight settle on the state they were admitted with. A deleted,
