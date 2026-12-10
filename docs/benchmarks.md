@@ -73,7 +73,7 @@ each provider's format, so metering parses real usage and computes cost.
 The suite starts Narada with a cleared environment, placeholder provider and
 gateway keys, provider base URLs pointing at the mock, `logging.level = info`
 (JSON logs go to a temporary file), and
-`pool_max_idle_per_host = max(32, concurrency)`. It waits for `GET /ready`,
+`pool_max_idle_per_host` set to the concurrency, clamped to 32–1024. It waits for `GET /ready`,
 runs the scenarios, then sends SIGTERM and kills Narada if it has not exited
 within 10 seconds. Each run records how Narada exited.
 

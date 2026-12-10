@@ -1885,6 +1885,7 @@ mod tests {
             "NARADA_GATEWAY_API_KEYS",
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
+            "NARADA_TELEMETRY_OTLP_HEADERS",
         ];
         let default_names = [
             "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
@@ -1911,12 +1912,16 @@ mod tests {
             "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
             "NARADA_ADMIN_HOST",
             "NARADA_ADMIN_PORT",
+            "NARADA_ADMIN_METRICS_PUBLIC",
+            "NARADA_TELEMETRY_SERVICE_NAME",
+            "NARADA_TELEMETRY_SAMPLE_RATIO",
         ];
         let example_names = [
             "NARADA_METERING_USAGE_LOG_PATH",
             "NARADA_STORAGE_SQLITE_PATH",
             "NARADA_STORAGE_USAGE_RETENTION_DAYS",
             "NARADA_ADMIN_KEYS",
+            "NARADA_TELEMETRY_OTLP_ENDPOINT",
         ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
         let mut expected = [

@@ -119,8 +119,8 @@ and store them as carefully as other operational data. Do not edit the database
 while Narada runs; Narada does not support it, and changes made behind its back
 are neither validated nor audited.
 
-The admin listener binds to `127.0.0.1:9090` by default and runs only when
-admin keys are configured. Do not expose it publicly. It serves plain HTTP, so
+The admin listener binds to `127.0.0.1:9090` by default and runs whenever
+admin keys are configured, with or without storage. Do not expose it publicly. It serves plain HTTP, so
 if it must be reachable remotely, put a TLS-terminating reverse proxy in front
 of it and restrict who can connect. Admin keys are stored only as SHA-256
 hashes and are separate from gateway keys: gateway keys are never accepted on
@@ -132,7 +132,8 @@ aliases, so protect it like a root credential.
 Every management change and import appends an audit row with the actor, action,
 target, and the names of changed fields. The audit log never records values,
 key material, or hashes, and Narada never deletes audit rows. Generated keys
-are returned once, with `cache-control: no-store`; make sure clients and
+are returned once, and every admin response carries `cache-control: no-store`
+and `x-content-type-options: nosniff`; make sure clients and
 proxies do not log response bodies. Admin errors never echo input values or
 reveal database details. Identifiers appear in audit rows and logs, so do not
 place secrets in them.
@@ -160,3 +161,127 @@ usage that exceeds its estimate. Static keys bypass every limit.
 Rejections log only the request ID, key ID, the level that rejected, and the
 limit code. Configured limit values and counters are not logged at `info`, and
 limit responses do not reveal them.
+
+## Threat model
+
+This section states what Narada's hardening is meant to withstand, and what it
+is not. Narada is still for development and evaluation; see
+[Current limitations](#current-limitations).
+
+### Listeners and exposure
+
+Narada runs two HTTP listeners, both on loopback by default and both plain
+HTTP without TLS.
+
+- **Inference listener** (`server.host`, port 4000): serves health, readiness,
+  version, and the inference routes. Inference routes need a gateway key. If
+  clients must reach it over a network, put a TLS-terminating reverse proxy in
+  front and restrict who can connect.
+- **Admin listener** (`admin.host`, port 9090): runs only when admin keys are
+  configured. It serves the management API, `GET /admin/v1/status`,
+  `/metrics`, and the dashboard. Everything except the dashboard's static
+  assets needs an admin key, and with `admin.metrics_public` set, `/metrics`
+  also needs none. Do not expose it publicly. Treat an admin key as a root
+  credential for every tenant. Metrics reveal traffic volume, error rates, and
+  spend by provider, so enable `metrics_public` only on a trusted network.
+
+Gateway keys are never accepted on the admin listener, and admin keys never
+authenticate inference. Neither listener trusts proxy headers: logs and
+throttling use the TCP peer address.
+
+### Timeouts and connection limits
+
+Both listeners bound slow and idle clients. `server.header_read_timeout_seconds`
+(default 30) limits how long a client may take to send request headers and
+closes idle keep-alive connections. `server.request_body_timeout_seconds`
+(default 60) limits a request body, failing it with `408 request_timeout`.
+`server.max_connections` (default 10000, per listener) caps concurrent
+connections; the rest wait in the operating system's backlog, which bounds
+memory and tasks but means a flood of idle connections can still delay new
+clients until timeouts reclaim them. Body size is limited by
+`server.max_request_body_bytes` (admin: 1 MiB), and shutdown is bounded by
+`server.shutdown_timeout_seconds`. These settings reduce slow-client and
+file-descriptor exhaustion risks. They are not a substitute for a reverse
+proxy or network controls against volumetric attacks.
+
+### Admin throttling
+
+After 10 failed authentications from one IP address in a 60-second window, the
+admin listener answers every request from that address with `429 rate_limited`
+and `retry-after` until the window ends, which slows online guessing of admin
+keys. Admin keys are 256-bit random values, so guessing is not a practical
+attack, and the throttle is a second line of defense. Only requests that carry
+an `Authorization` header count, at most 10000 addresses are tracked, and state
+resets on restart. Behind a reverse proxy, every client shares the proxy's
+address, so one client's failures can throttle the others; enforce per-client
+limits at the proxy. The inference listener does not throttle failed
+authentication.
+
+### Storage
+
+See [Storage and the management API](#storage-and-the-management-api). The
+SQLite file and its backups hold hashes and metadata, not key material,
+provider credentials, or prompts. Protect their files and directories. A user
+who can read the database learns tenant structure, key hashes, and usage; a
+user who can write it can change authorization, so only Narada should.
+
+### Telemetry
+
+Metrics and traces are operator choices. Metrics are served only on the admin
+listener, are aggregated, and have no tenant, model, or request-derived labels.
+Trace export is off unless `telemetry.otlp_endpoint` is set. Spans carry the
+route template, method, status, request and attempt identifiers, key,
+organization, and team identifiers, provider, deployment names from
+configuration, result, token counts, and cost. They never carry prompts,
+completions, request or response bodies, URLs or query strings, header values,
+key material, provider credentials, or the model strings clients send.
+Identifiers come from configuration, so do not put secrets in them, and
+remember that exported identifiers and spend reach whoever operates the
+collector.
+
+`telemetry.otlp_headers` usually holds a collector credential. It is a secret:
+set it through `NARADA_TELEMETRY_OTLP_HEADERS` rather than a file, and Narada
+keeps it out of logs, errors, and debug output. Use an `https://` endpoint for
+any collector that is not local; a plain `http://` endpoint sends the headers
+and spans unencrypted. Narada honors an incoming W3C `traceparent` for parent
+and sampling decisions but never forwards it to providers. The export queue is
+bounded; under pressure, spans are dropped rather than delaying requests.
+
+### Dashboard
+
+The dashboard is static assets served by the admin listener, and it calls the
+management API from the operator's browser. It keeps the admin key in the
+browser tab's `sessionStorage`, so the key is readable by scripts running in
+that origin and by anyone with access to the browser profile while the tab is
+open. Signing out or closing the tab clears it. To limit script injection, the
+assets are served with a strict content security policy (`default-src 'none'`,
+scripts, styles, images, and connections only from the same origin, no forms,
+frames, or base URL changes), `referrer-policy: no-referrer`, `nosniff`, and
+`no-store`, and the page builds its content without inserting untrusted markup.
+Serve it only to trusted operators on trusted machines. When it is reachable
+remotely, put TLS in front of the admin listener, because the key is sent as a
+bearer token on every call. Do not open the dashboard on a shared or
+unmanaged browser.
+
+### Out of scope
+
+Narada does not protect against, or provide:
+
+- TLS termination, certificate management, or mutual TLS.
+- Defense against volumetric denial of service, or per-client rate limiting of
+  unauthenticated traffic on the inference listener.
+- Compromise of the host, the process, its environment, or its files by a
+  local attacker, including reading provider credentials from memory or the
+  environment.
+- Multi-tenant isolation beyond key, team, and organization policy, such as
+  separate processes or sandboxing per tenant.
+- Prompt-injection, content moderation, or data-loss prevention for model
+  inputs and outputs.
+- Protection of data once it reaches a model provider or a telemetry
+  collector.
+- Coordinated limits, throttling, or breaker state across replicas, which are
+  planned for Milestone 11.
+- Tamper-proof audit or usage records; they are operational data, not billing
+  or compliance evidence.
+- Hardening of the dependencies' own defects beyond the `cargo deny` advisory
+  and license checks.
