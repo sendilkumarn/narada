@@ -22,9 +22,7 @@ use axum::{
 use tower_http::limit::RequestBodyLimitLayer;
 use uuid::Uuid;
 
-use crate::error::GatewayError;
-
-use crate::REQUEST_ID_HEADER;
+use crate::{REQUEST_ID_HEADER, access::principal::Principal, error::GatewayError};
 
 #[derive(Clone, Default)]
 pub(crate) struct Readiness(Arc<AtomicBool>);
@@ -116,12 +114,17 @@ async fn observe_request(mut request: Request, next: Next) -> Response {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
 
+    // Identifiers are configuration, not secrets; the principal holds no key material.
+    let principal = response.extensions().get::<Principal>();
     tracing::info!(
         %request_id,
         method,
         route = route.as_ref().map(MatchedPath::as_str).unwrap_or_default(),
         status = response.status().as_u16(),
         duration_ms = started.elapsed().as_secs_f64() * 1_000.0,
+        key_id = principal.map(Principal::key_id),
+        organization = principal.and_then(Principal::organization),
+        team = principal.and_then(Principal::team),
         "HTTP request completed",
     );
     response

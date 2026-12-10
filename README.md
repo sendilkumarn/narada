@@ -3,13 +3,15 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 5).** Narada provides native OpenAI
+> **Status: early development (Milestone 6).** Narada provides native OpenAI
 > Chat Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic
 > protocol translation, and model routing with aliases, weighted and priority
 > selection, retries, fallbacks, and circuit breakers over per-provider pooled
-> upstream transports with static gateway API keys. It is not production-ready;
-> usage metering and per-key policy are not implemented yet. See the
-> [roadmap](ROADMAP.md).
+> upstream transports. Gateway access uses virtual API keys that belong to
+> teams in organizations, with key expiry, rotation through overlapping keys,
+> and route and model permissions, alongside static gateway API keys. It is not
+> production-ready; usage metering, rate limits, and budgets are not
+> implemented yet. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -17,11 +19,12 @@ secure inference, and centralized AI governance. Planned integrations span
 hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
 
 Narada provides an HTTP server, typed configuration, structured logs, request
-IDs, body limits, health checks, bounded graceful shutdown, static gateway
-authentication, provider-specific error dialects, native OpenAI Chat
+IDs, body limits, health checks, bounded graceful shutdown, gateway
+authentication with static and virtual keys, route and model permissions,
+provider-specific error dialects, native OpenAI Chat
 Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
 translation, and model routing with aliases, retries, fallbacks, and circuit
-breakers. Rate limits, usage metering, and per-key policy are planned. Use this
+breakers. Rate limits, usage metering, and budgets are planned. Use this
 build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
@@ -65,7 +68,7 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `server.max_request_body_bytes` | `NARADA_SERVER_MAX_REQUEST_BODY_BYTES` | `1048576` | Positive integer representable as a byte count on the target |
 | `logging.level` | `NARADA_LOGGING_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `logging.format` | `NARADA_LOGGING_FORMAT` | `json` | `json`, `text` |
-| — (environment-only) | `NARADA_GATEWAY_API_KEYS` | unset | Comma-separated unique keys; each 16–256 visible ASCII characters (`0x21`–`0x7E`) other than `,` |
+| — (environment-only) | `NARADA_GATEWAY_API_KEYS` | unset | Comma-separated unique static keys; each 16–256 visible ASCII characters (`0x21`–`0x7E`) other than `,` |
 | `providers.openai.base_url` | `NARADA_OPENAI_BASE_URL` | `https://api.openai.com/v1` | Absolute `http` or `https` URL with a host, without user info, query, or fragment (trailing `/` removed) |
 | — (environment-only) | `NARADA_OPENAI_API_KEY` | unset | 1–1024 visible ASCII characters |
 | `providers.openai.connect_timeout_seconds` | `NARADA_OPENAI_CONNECT_TIMEOUT_SECONDS` | `10` | Integer 1–300 seconds |
@@ -89,7 +92,9 @@ Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
 
 Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
 `NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
-TOML fails as an unknown field.
+TOML fails as an unknown field. Organizations, teams, and virtual keys are
+configured in TOML only and hold SHA-256 hashes, not key material (see
+[Virtual keys](#virtual-keys)).
 
 > [!WARNING]
 > Setting a provider's `base_url` (`providers.openai.base_url`,
@@ -135,13 +140,15 @@ configured deadline emits a warning and ends with a successful exit.
 ## Chat Completions
 
 `POST /v1/chat/completions` is mounted when OpenAI or Anthropic is enabled.
-Each provider is enabled independently: OpenAI is enabled when both
-`NARADA_GATEWAY_API_KEYS` and `NARADA_OPENAI_API_KEY` are set, and Anthropic is
-enabled when both `NARADA_GATEWAY_API_KEYS` and `NARADA_ANTHROPIC_API_KEY` are
-set. When neither provider is enabled, `/v1/chat/completions` is not mounted
+Each provider is enabled independently: OpenAI is enabled when
+`NARADA_OPENAI_API_KEY` is set and at least one gateway key exists, and
+Anthropic is enabled when `NARADA_ANTHROPIC_API_KEY` is set and at least one
+gateway key exists. A gateway key is either a static key from
+`NARADA_GATEWAY_API_KEYS` or a configured virtual key (enabled or not). When neither provider is enabled, `/v1/chat/completions` is not mounted
 and returns `404` with `not_found`. At startup, Narada logs an `info` event
 `"Inference provider configured"` for each provider with `provider`, `enabled`,
-and (when disabled) `missing_settings`.
+and (when disabled) `missing_settings`. `missing_settings` names
+`NARADA_GATEWAY_API_KEYS` only when neither static nor virtual keys exist.
 
 Requests for OpenAI models forward to `{base_url}/chat/completions` as a native
 OpenAI passthrough. When Anthropic is also enabled, requests whose `model`
@@ -150,8 +157,8 @@ starts with `anthropic/` are translated to Anthropic Messages (see
 provider internally and enforced on translated requests; native passthrough
 does not parse or validate request bodies.
 
-Clients authenticate with `Authorization: Bearer <gateway key>`. The examples
-read one of the configured gateway keys from a client-side `GATEWAY_KEY`
+Clients authenticate with `Authorization: Bearer <gateway key>`, where the
+gateway key is a static or virtual key. The examples read one of the configured gateway keys from a client-side `GATEWAY_KEY`
 variable.
 
 Non-streaming request:
@@ -194,7 +201,8 @@ envelope (`error.code` and `error.message`):
 
 | Condition | Status | Code |
 | --- | --- | --- |
-| Missing, malformed, or unknown gateway API key (includes `WWW-Authenticate: Bearer`) | 401 | `unauthorized` |
+| Missing, malformed, unknown, expired, or disabled gateway API key (includes `WWW-Authenticate: Bearer`) | 401 | `unauthorized` |
+| Key not permitted to use the route or model | 403 | `permission_denied` |
 | Upstream connection or TLS failure | 502 | `upstream_unavailable` |
 | Upstream protocol error before response headers | 502 | `upstream_error` |
 | No response headers within `response_header_timeout_seconds` | 504 | `upstream_timeout` |
@@ -205,8 +213,8 @@ the client response stream with an error instead of appending a JSON body.
 ## Messages
 
 `POST /v1/messages` forwards requests to `{base_url}/v1/messages` as a native
-Anthropic passthrough. Anthropic is enabled independently when both
-`NARADA_GATEWAY_API_KEYS` and `NARADA_ANTHROPIC_API_KEY` are set. When
+Anthropic passthrough. Anthropic is enabled independently when `NARADA_ANTHROPIC_API_KEY` is set and
+at least one gateway key (static or virtual) exists. When
 disabled, `/v1/messages` is not mounted and returns `404` with `not_found` in
 the Narada error envelope.
 
@@ -277,6 +285,7 @@ same status code and message as the `narada` envelope. `401` responses include
 | Gateway error | Status | Anthropic `error.type` |
 | --- | --- | --- |
 | `unauthorized` | 401 | `authentication_error` |
+| `permission_denied` | 403 | `permission_error` |
 | `method_not_allowed` | 405 | `invalid_request_error` |
 | `request_body_too_large` | 413 | `request_too_large` |
 | `upstream_unavailable` | 502 | `api_error` |
@@ -531,6 +540,143 @@ routed requests, it adds `alias`, `deployment_model`, and `attempt` (1-based).
 Circuit breaker transitions log `warn` (`"Deployment circuit opened"`) and
 `info` (`"Deployment circuit closed"`) with `provider` and `deployment_model`.
 Unmatched client `model` values, request bodies, and API keys are never logged.
+
+## Virtual keys
+
+Operators can define organizations, teams, and virtual API keys in TOML.
+Each key belongs to one team in one organization. Tenancy is configured in
+TOML only; there is no environment variable form. Narada stores only the
+SHA-256 hash of each key. Changes require a restart; there is no hot reload.
+
+```toml
+[[organizations]]
+id = "acme"
+# routes = ["chat_completions", "messages"]
+# models = ["fast", "anthropic/*", "gpt-5*"]
+
+[[organizations.teams]]
+id = "search"
+models = ["fast"]
+
+[[organizations.teams.keys]]
+id = "search-prod-2026-12"
+sha256 = "<64 lowercase hex characters>"
+# expires_at = 2027-03-01T00:00:00Z
+# disabled = false
+```
+
+Validation rules (startup fails with a path-named error that never contains a
+value, for example `invalid organizations[0].teams[1].keys[0].sha256; expected
+64 lowercase hexadecimal characters`):
+
+- `organizations`: 0–1000 entries. `id`: 1–64 characters from `a–z`, `0–9`,
+  `-`, and `_`, unique among organizations.
+- `teams`: 0–1000 per organization. `id`: same characters, unique within its
+  organization.
+- `keys`: 0–1000 per team. `id`: 1–128 characters from `a–z`, `0–9`, `-`, `_`,
+  and `.`, unique across the whole configuration. It is the key's public
+  identifier and appears in logs. `sha256`: exactly 64 lowercase hexadecimal
+  characters, unique across the whole configuration. `expires_at`: optional
+  TOML offset date-time; a local date-time without an offset is rejected.
+  `disabled`: optional boolean, default `false`.
+- `routes`: optional, 1–2 unique entries from `chat_completions` and
+  `messages`.
+- `models`: optional, 1–64 unique patterns. A pattern is 1–256 visible ASCII
+  characters. `*` may appear only as the last character and matches any suffix;
+  `*` alone matches every model. There are no other wildcards.
+- Unknown fields are rejected at every level.
+
+### Generating and hashing keys
+
+`narada keys generate` prints a new key on the first line and its SHA-256 on
+the second line, and writes nothing else to standard output. The key is `nk_`
+followed by 64 lowercase hexadecimal characters from 32 bytes of the operating
+system's random source. `narada keys hash` reads one key from standard input
+(one trailing newline is ignored), validates it like a static key (16–256
+visible ASCII characters), and prints its SHA-256. Invalid input exits
+non-zero with a message that does not contain the input. Neither command loads
+the server configuration.
+
+```sh
+narada keys generate
+# nk_<64 lowercase hex characters>
+# <64 lowercase hex characters>
+
+printf '%s\n' "$KEY" | narada keys hash
+# <64 lowercase hex characters>
+```
+
+Give the key to the client and put only the second line in `sha256`. The
+`sha256` is the digest of the full key string exactly as the client sends it.
+Any key that `Authorization: Bearer` or `x-api-key` can carry may be a virtual
+key; the `nk_` prefix is a convention. Prefer generated keys, which have
+256 bits of randomness.
+
+### Rotation
+
+Narada rotates keys through overlapping keys:
+
+1. Add the new key to the team next to the old one and restart.
+2. Move clients to the new key.
+3. Set `expires_at` or `disabled = true` on the old key, or remove it, and
+   restart.
+
+A key whose `expires_at` is at or before the current time, or that is
+disabled, does not authenticate.
+
+### Static keys
+
+Keys from `NARADA_GATEWAY_API_KEYS` keep their format and behavior and remain
+unrestricted. They have the principal `key_id` `static` with no organization or
+team. Inference providers require at least one static key or at least one
+virtual key.
+
+### Permissions
+
+A request is allowed only if every level (organization, team, key) that sets
+`routes` lists the route, and every level that sets `models` has a pattern that
+matches the request's model. A level that does not set a list does not
+restrict. Policies therefore intersect: a team or key can narrow its
+organization's permissions but never widen them.
+
+- `/v1/chat/completions` is the route `chat_completions` and `/v1/messages` is
+  `messages`. Route checks happen before the body is read.
+- Model checks use the client's top-level `model` string exactly as sent (an
+  alias, an `anthropic/<model>` name, or a native model), before alias
+  resolution or translation. Alias names, not their deployment models, are what
+  patterns match. When any level of the key's policy sets `models`, a request
+  whose body is not a JSON object or has no top-level string `model` is denied.
+- Denied requests never contact a provider.
+
+### Authentication and permission errors
+
+An unknown, expired, or disabled key returns the existing `401 unauthorized`
+with the existing message in the route's error dialect; the client cannot
+distinguish the three. Credentials are stripped before forwarding, as for
+static keys. A permission denial returns `403` with gateway error code
+`permission_denied` and the message `"API key is not permitted to use this
+route"` or `"API key is not permitted to use this model"`. On `/v1/messages`
+the error type is `permission_error`.
+
+### Buffering
+
+A route buffers the request body, bounded by `server.max_request_body_bytes`,
+when its routing rules require it (see [Buffering and body
+rewriting](#buffering-and-body-rewriting)) or when any configured
+organization, team, or key sets `models`. Otherwise it keeps streaming request
+bodies unbuffered. The model check uses the buffered body, and the body is not
+parsed twice when routing also needs it.
+
+### Access logs
+
+The `HTTP request completed` event adds `key_id`, `organization`, and `team` when
+the request authenticated with a key; static keys log `key_id` `static` with
+no organization or team. Identifiers come from configuration and are not
+secrets. A permission denial logs an `info` event `"Request denied"` with
+`request_id`, `key_id`, and `reason` (`route` or `model`); the model value is
+never logged. Startup logs an `info` event `"Virtual keys configured"` with
+the counts of organizations, teams, keys, and expired or disabled keys. Key
+material and key hashes are never logged.
 
 ## Docker
 

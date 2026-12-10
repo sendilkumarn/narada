@@ -1,4 +1,4 @@
-use std::{fmt, hint::black_box, sync::Arc};
+use std::{fmt, hint::black_box, sync::Arc, time::SystemTime};
 
 use axum::{
     extract::{Request, State},
@@ -6,8 +6,13 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use uuid::Uuid;
 
-use crate::error::GatewayError;
+use crate::{
+    access::{keys::KeyStore, principal::Principal},
+    error::GatewayError,
+    providers::capabilities::Operation,
+};
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
@@ -51,6 +56,59 @@ impl fmt::Debug for GatewayKeys {
     }
 }
 
+/// Static and virtual gateway keys and the clock used for key expiry.
+/// Cheap to clone (`Arc` inside). `Debug` is redacted.
+#[derive(Clone)]
+pub(crate) struct Authenticator {
+    static_keys: GatewayKeys,
+    virtual_keys: Arc<KeyStore>,
+    clock: fn() -> SystemTime,
+}
+
+impl Authenticator {
+    pub(crate) fn new(static_keys: GatewayKeys, virtual_keys: KeyStore) -> Self {
+        Self {
+            static_keys,
+            virtual_keys: Arc::new(virtual_keys),
+            clock: SystemTime::now,
+        }
+    }
+
+    /// Replaces the clock that decides key expiry.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: fn() -> SystemTime) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Whether any virtual key's effective policy restricts models.
+    pub(crate) fn restricts_models(&self) -> bool {
+        self.virtual_keys.restricts_models()
+    }
+
+    /// Returns the principal of `token`. Both the virtual key lookup and the
+    /// constant-time comparison against every static key always run; a
+    /// static key is used only when no active virtual key matches.
+    fn authenticate(&self, token: &[u8]) -> Option<Principal> {
+        let virtual_key = self.virtual_keys.authenticate(token, (self.clock)());
+        let static_key = self.static_keys.verify(token);
+        match (virtual_key, static_key) {
+            (Some(principal), _) => Some(principal),
+            (None, true) => Some(Principal::static_key()),
+            (None, false) => None,
+        }
+    }
+}
+
+impl fmt::Debug for Authenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Authenticator")
+            .field("static_keys", &self.static_keys)
+            .field("virtual_keys", &self.virtual_keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CredentialHeaders {
     /// `Authorization: Bearer <key>` only (OpenAI route).
@@ -61,33 +119,62 @@ pub(crate) enum CredentialHeaders {
 
 #[derive(Clone, Debug)]
 pub(crate) struct GatewayAuth {
-    keys: GatewayKeys,
+    authenticator: Authenticator,
     accepted: CredentialHeaders,
+    operation: Operation,
 }
 
 impl GatewayAuth {
-    pub(crate) fn new(keys: GatewayKeys, accepted: CredentialHeaders) -> Self {
-        Self { keys, accepted }
+    pub(crate) fn new(
+        authenticator: Authenticator,
+        accepted: CredentialHeaders,
+        operation: Operation,
+    ) -> Self {
+        Self {
+            authenticator,
+            accepted,
+            operation,
+        }
     }
 }
 
 /// Axum middleware for `middleware::from_fn_with_state(auth, require_gateway_key)`.
+///
+/// Authenticates the request, checks the route against the principal's
+/// policy before the body is read, strips the gateway credentials, and
+/// carries the principal as a request and a response extension.
 pub(crate) async fn require_gateway_key(
     State(auth): State<GatewayAuth>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = extract_token(request.headers(), auth.accepted) else {
+    let Some(principal) = extract_token(request.headers(), auth.accepted)
+        .and_then(|token| auth.authenticator.authenticate(token.as_bytes()))
+    else {
         return GatewayError::Unauthorized.into_response();
     };
 
-    if !auth.keys.verify(token.as_bytes()) {
-        return GatewayError::Unauthorized.into_response();
-    }
+    let mut response = if principal.policy().allows_route(auth.operation) {
+        request.headers_mut().remove(header::AUTHORIZATION);
+        request.headers_mut().remove(&X_API_KEY);
+        request.extensions_mut().insert(principal.clone());
+        next.run(request).await
+    } else {
+        log_denied(request.extensions().get::<Uuid>(), &principal, "route");
+        GatewayError::RouteNotPermitted.into_response()
+    };
+    response.extensions_mut().insert(principal);
+    response
+}
 
-    request.headers_mut().remove(header::AUTHORIZATION);
-    request.headers_mut().remove(&X_API_KEY);
-    next.run(request).await
+/// Logs an authorization denial. The denied value itself is never logged.
+pub(crate) fn log_denied(request_id: Option<&Uuid>, principal: &Principal, reason: &'static str) {
+    tracing::info!(
+        request_id = request_id.map(tracing::field::display),
+        key_id = principal.key_id(),
+        reason,
+        "Request denied",
+    );
 }
 
 fn extract_token(headers: &HeaderMap, accepted: CredentialHeaders) -> Option<&str> {
@@ -157,7 +244,10 @@ fn constant_time_eq(expected: &[u8], presented: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
 
     use axum::{
         Router,
@@ -170,6 +260,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::access::{
+        keys::{VirtualKey, digest, to_hex},
+        policy::{Policy, Rules},
+    };
 
     const FIRST_KEY: &str = "placeholder-gateway-key-0001";
     const SECOND_KEY: &str = "placeholder-gateway-key-0002";
@@ -179,7 +273,11 @@ mod tests {
         accepted: CredentialHeaders,
         hits: Arc<AtomicUsize>,
     ) -> Router {
-        let auth = GatewayAuth::new(keys, accepted);
+        let auth = GatewayAuth::new(
+            Authenticator::new(keys, KeyStore::default()),
+            accepted,
+            Operation::ChatCompletions,
+        );
         Router::new()
             .route(
                 "/v1/inference",
@@ -528,10 +626,184 @@ mod tests {
         assert!(!rendered.contains(SECOND_KEY));
         assert!(rendered.contains("GatewayKeys"));
 
-        let auth = GatewayAuth::new(keys, CredentialHeaders::BearerOrApiKey);
+        let virtual_keys = KeyStore::new(vec![virtual_key("search-prod", VIRTUAL_KEY)]);
+        let auth = GatewayAuth::new(
+            Authenticator::new(keys, virtual_keys),
+            CredentialHeaders::BearerOrApiKey,
+            Operation::Messages,
+        );
         let rendered_auth = format!("{auth:?}");
         assert!(!rendered_auth.contains(FIRST_KEY));
         assert!(!rendered_auth.contains(SECOND_KEY));
+        assert!(!rendered_auth.contains(VIRTUAL_KEY));
+        assert!(!rendered_auth.contains(&to_hex(&digest(VIRTUAL_KEY.as_bytes()))));
         assert!(rendered_auth.contains("GatewayAuth"));
+    }
+
+    const VIRTUAL_KEY: &str = "placeholder-virtual-key-0001";
+    const EXPIRY_SECONDS: u64 = 1_000;
+
+    fn at(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn before_expiry() -> SystemTime {
+        at(EXPIRY_SECONDS) - Duration::from_nanos(1)
+    }
+
+    fn at_expiry() -> SystemTime {
+        at(EXPIRY_SECONDS)
+    }
+
+    fn virtual_key(id: &str, token: &str) -> VirtualKey {
+        VirtualKey {
+            id: id.to_owned(),
+            organization: "acme".to_owned(),
+            team: "search".to_owned(),
+            digest: digest(token.as_bytes()),
+            expires_at: None,
+            disabled: false,
+            policy: Policy::unrestricted(),
+        }
+    }
+
+    #[test]
+    fn virtual_keys_win_and_static_keys_still_authenticate() {
+        let mut restricted = virtual_key("search-prod", VIRTUAL_KEY);
+        restricted.policy = Policy::new(vec![Rules {
+            routes: Some(vec![Operation::Messages]),
+            models: None,
+        }]);
+        // A static key with the same value as a virtual key resolves to the
+        // virtual key, so its restrictions apply.
+        let authenticator = Authenticator::new(
+            GatewayKeys::new([FIRST_KEY, VIRTUAL_KEY]),
+            KeyStore::new(vec![restricted]),
+        );
+        assert!(!authenticator.restricts_models());
+
+        let principal = authenticator.authenticate(VIRTUAL_KEY.as_bytes()).unwrap();
+        assert_eq!(principal.key_id(), "search-prod");
+        assert_eq!(principal.organization(), Some("acme"));
+        assert_eq!(principal.team(), Some("search"));
+        assert!(!principal.policy().allows_route(Operation::ChatCompletions));
+
+        let principal = authenticator.authenticate(FIRST_KEY.as_bytes()).unwrap();
+        assert_eq!(principal.key_id(), "static");
+        assert_eq!(principal.organization(), None);
+        assert!(principal.policy().allows_route(Operation::ChatCompletions));
+
+        assert!(authenticator.authenticate(SECOND_KEY.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn expired_and_disabled_virtual_keys_do_not_authenticate() {
+        let mut expiring = virtual_key("expiring", VIRTUAL_KEY);
+        expiring.expires_at = Some(at(EXPIRY_SECONDS));
+        let mut disabled = virtual_key("disabled", SECOND_KEY);
+        disabled.disabled = true;
+        let authenticator = Authenticator::new(
+            GatewayKeys::new([FIRST_KEY]),
+            KeyStore::new(vec![expiring, disabled]),
+        );
+
+        let before = authenticator.clone().with_clock(before_expiry);
+        assert_eq!(
+            before
+                .authenticate(VIRTUAL_KEY.as_bytes())
+                .unwrap()
+                .key_id(),
+            "expiring"
+        );
+        assert!(before.authenticate(SECOND_KEY.as_bytes()).is_none());
+        let expired = authenticator.with_clock(at_expiry);
+        assert!(expired.authenticate(VIRTUAL_KEY.as_bytes()).is_none());
+        assert!(expired.authenticate(SECOND_KEY.as_bytes()).is_none());
+        assert!(expired.authenticate(FIRST_KEY.as_bytes()).is_some());
+    }
+
+    #[tokio::test]
+    async fn route_denials_return_403_and_carry_the_principal() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut messages_only = virtual_key("messages-only", VIRTUAL_KEY);
+        messages_only.policy = Policy::new(vec![
+            Rules::default(),
+            Rules {
+                routes: Some(vec![Operation::Messages]),
+                models: None,
+            },
+        ]);
+        let authenticator = Authenticator::new(
+            GatewayKeys::new([FIRST_KEY]),
+            KeyStore::new(vec![messages_only]),
+        );
+        let app = |operation| {
+            let hits = Arc::clone(&hits);
+            Router::new()
+                .route(
+                    "/v1/inference",
+                    post(move |request: Request| {
+                        let hits = Arc::clone(&hits);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            let principal = request.extensions().get::<Principal>().unwrap();
+                            principal.key_id().to_owned()
+                        }
+                    }),
+                )
+                .route_layer(middleware::from_fn_with_state(
+                    GatewayAuth::new(
+                        authenticator.clone(),
+                        CredentialHeaders::BearerOrApiKey,
+                        operation,
+                    ),
+                    require_gateway_key,
+                ))
+        };
+        let request = |key: &str| {
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/inference")
+                .header("x-api-key", key)
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let denied = app(Operation::ChatCompletions)
+            .oneshot(request(VIRTUAL_KEY))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            denied.extensions().get::<GatewayError>(),
+            Some(&GatewayError::RouteNotPermitted)
+        );
+        assert_eq!(
+            denied.extensions().get::<Principal>().unwrap().key_id(),
+            "messages-only"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        for (operation, key, key_id) in [
+            (Operation::Messages, VIRTUAL_KEY, "messages-only"),
+            (Operation::ChatCompletions, FIRST_KEY, "static"),
+        ] {
+            let response = app(operation).oneshot(request(key)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.extensions().get::<Principal>().unwrap().key_id(),
+                key_id
+            );
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            assert_eq!(body, key_id.as_bytes());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let unknown = app(Operation::Messages)
+            .oneshot(request(SECOND_KEY))
+            .await
+            .unwrap();
+        assert!(unknown.extensions().get::<Principal>().is_none());
+        assert_unauthorized(unknown).await;
     }
 }

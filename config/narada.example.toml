@@ -44,3 +44,28 @@ breaker_cooldown_seconds = 30
 # provider = "openai"
 # model = "gpt-5-mini"
 # priority = 1
+
+# Virtual keys are configured in TOML only. Store each key's lowercase hex
+# SHA-256 from `narada keys generate` or `narada keys hash`, never the key.
+# Organizations, teams, and keys may each set `routes` and `models`
+# allowlists; a request must satisfy every level that sets one.
+# Rotate by adding a new key, restarting, moving clients, and then expiring,
+# disabling, or removing the old key. The hashes below are placeholders.
+# [[organizations]]
+# id = "acme"
+# routes = ["chat_completions", "messages"]
+#
+# [[organizations.teams]]
+# id = "search"
+# models = ["fast", "anthropic/*", "gpt-5*"] # `*` may only end a pattern.
+#
+# [[organizations.teams.keys]]
+# id = "search-prod-2027-03"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+#
+# [[organizations.teams.keys]]
+# id = "search-prod-2026-12"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000002"
+# expires_at = 2027-03-01T00:00:00Z # An offset date-time is required.
+# disabled = false
+# routes = ["chat_completions"]

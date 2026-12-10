@@ -26,7 +26,10 @@ use uuid::Uuid;
 
 use crate::{
     REQUEST_ID_HEADER,
-    auth::{CredentialHeaders, GatewayAuth, GatewayKeys, require_gateway_key},
+    access::{keys::KeyStore, principal::Principal},
+    auth::{
+        Authenticator, CredentialHeaders, GatewayAuth, GatewayKeys, log_denied, require_gateway_key,
+    },
     error::{ErrorDialect, GatewayError, apply_dialect},
     providers::{
         Adapter,
@@ -42,7 +45,7 @@ use crate::{
 };
 
 pub(crate) struct Inference {
-    keys: GatewayKeys,
+    authenticator: Authenticator,
     providers: Vec<(Adapter, Transport)>,
     default_max_tokens: u32,
     aliases: AliasTable,
@@ -51,19 +54,27 @@ pub(crate) struct Inference {
 
 impl Inference {
     pub(crate) fn new(
-        keys: GatewayKeys,
+        static_keys: GatewayKeys,
+        virtual_keys: KeyStore,
         providers: Vec<(Adapter, Transport)>,
         default_max_tokens: u32,
         aliases: AliasTable,
         max_attempts: u32,
     ) -> Self {
         Self {
-            keys,
+            authenticator: Authenticator::new(static_keys, virtual_keys),
             providers,
             default_max_tokens,
             aliases,
             max_attempts,
         }
+    }
+
+    /// Replaces the clock that decides virtual key expiry.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: fn() -> std::time::SystemTime) -> Self {
+        self.authenticator = self.authenticator.with_clock(clock);
+        self
     }
 
     fn provider(&self, provider: Provider) -> Option<&(Adapter, Transport)> {
@@ -75,8 +86,10 @@ impl Inference {
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
         let inference = Arc::new(self);
         let anthropic_enabled = inference.provider(Provider::Anthropic).is_some();
+        // Model allowlists are checked against the buffered body.
+        let restricts_models = inference.authenticator.restricts_models();
         for operation in [Operation::ChatCompletions, Operation::Messages] {
-            let (credentials, dialect, buffer) = match operation {
+            let (credentials, dialect, routes_require_buffer) = match operation {
                 Operation::ChatCompletions => (
                     CredentialHeaders::Bearer,
                     ErrorDialect::Narada,
@@ -94,6 +107,7 @@ impl Inference {
                     .capabilities()
                     .supports_operation(operation)
             });
+            let buffer = routes_require_buffer || (restricts_models && native.is_some());
             let route = if buffer {
                 post(buffered).with_state(BufferedInference {
                     inference: Arc::clone(&inference),
@@ -106,7 +120,7 @@ impl Inference {
                 continue;
             };
             let auth = middleware::from_fn_with_state(
-                GatewayAuth::new(inference.keys.clone(), credentials),
+                GatewayAuth::new(inference.authenticator.clone(), credentials, operation),
                 require_gateway_key,
             );
             let router = with_inference_limits(
@@ -167,11 +181,24 @@ async fn buffered(
         }
     };
 
+    // Authentication inserts the principal before any inference handler
+    // runs. Without one the handler was reached unauthenticated, so fail
+    // closed rather than skip the model check.
+    let Some(principal) = parts.extensions.get::<Principal>() else {
+        return GatewayError::Unauthorized.into_response();
+    };
     let inference = &state.inference;
-    if !inference.aliases.is_empty()
-        && let Some(alias) = alias_model(&body)
-        && inference.aliases.contains(&alias)
-    {
+    let policy = principal.policy();
+    // The client's model as sent, parsed once for the policy and alias routing.
+    let model = (policy.restricts_models() || !inference.aliases.is_empty())
+        .then(|| alias_model(&body))
+        .flatten();
+    if !policy.allows_model(model.as_deref()) {
+        log_denied(Some(&request_id), principal, "model");
+        return GatewayError::ModelNotPermitted.into_response();
+    }
+
+    if let Some(alias) = model.filter(|model| inference.aliases.contains(model)) {
         if exceeded.0.load(Ordering::Acquire) {
             return GatewayError::RequestBodyTooLarge.into_response();
         }
@@ -409,6 +436,7 @@ impl HttpBody for TrackedUpload {
 
 #[cfg(test)]
 mod tests {
+    mod access;
     mod routed;
 
     use std::{net::SocketAddr, time::Duration};
@@ -473,7 +501,25 @@ mod tests {
         aliases: AliasTable,
         max_attempts: u32,
     ) -> Router {
-        let providers = providers
+        routes::router(
+            Readiness::default(),
+            limit,
+            Some(Inference::new(
+                GatewayKeys::new([GATEWAY_KEY]),
+                KeyStore::default(),
+                upstreams(providers, header_timeout),
+                123,
+                aliases,
+                max_attempts,
+            )),
+        )
+    }
+
+    fn upstreams(
+        providers: &[(Provider, SocketAddr)],
+        header_timeout: Duration,
+    ) -> Vec<(Adapter, Transport)> {
+        providers
             .iter()
             .map(|(provider, address)| {
                 let adapter = match provider {
@@ -493,18 +539,7 @@ mod tests {
                 .unwrap();
                 (adapter, transport)
             })
-            .collect();
-        routes::router(
-            Readiness::default(),
-            limit,
-            Some(Inference::new(
-                GatewayKeys::new([GATEWAY_KEY]),
-                providers,
-                123,
-                aliases,
-                max_attempts,
-            )),
-        )
+            .collect()
     }
 
     fn app(
@@ -571,6 +606,9 @@ mod tests {
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
+            GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
+                StatusCode::FORBIDDEN
+            }
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -623,6 +661,16 @@ mod tests {
                 "model_not_supported",
                 "invalid_request_error",
                 "Model is not supported on this route",
+            ),
+            RouteNotPermitted => (
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this route",
+            ),
+            ModelNotPermitted => (
+                "permission_denied",
+                "permission_error",
+                "API key is not permitted to use this model",
             ),
         };
         let expected = match provider {

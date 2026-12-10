@@ -1,5 +1,6 @@
 //! Narada's executable and management HTTP endpoints.
 
+mod access;
 mod auth;
 mod cli;
 mod config;
@@ -42,5 +43,6 @@ pub fn run() -> Result<()> {
             drop(runtime);
             result
         }
+        cli::Command::Keys(command) => command.run(),
     }
 }

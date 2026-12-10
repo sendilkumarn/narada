@@ -29,13 +29,13 @@ of version 0.1.0.
 - Streaming event translation and tool calling
 - Capability validation
 
-## Milestone 5 — Routing and resilience (implemented, in review)
+## Milestone 5 — Routing and resilience (implemented)
 
 - Model aliases and provider deployments
 - Priority and weighted routing
 - Retries, fallbacks, and circuit breakers
 
-## Milestone 6 — Authentication and authorization
+## Milestone 6 — Authentication and authorization (implemented, in review)
 
 - Virtual API keys and key rotation
 - Permissions and model access restrictions

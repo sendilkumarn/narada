@@ -35,14 +35,31 @@ Narada is for development and evaluation. It binds to loopback by default and
 serves clients over plain HTTP without TLS termination. Keep the service on a
 trusted local interface or behind a TLS-terminating reverse proxy.
 
-Gateway authentication uses static shared keys loaded from
-`NARADA_GATEWAY_API_KEYS`. The OpenAI route accepts `Authorization: Bearer`
-only; the Anthropic route accepts `x-api-key` or `Authorization: Bearer` (with
-exactly one credential header present). There is no per-key policy, tenant
-isolation, rate limiting, usage metering, or key storage. Both gateway keys and
-the configured provider keys (`NARADA_OPENAI_API_KEY` and
+Gateway authentication accepts static shared keys loaded from
+`NARADA_GATEWAY_API_KEYS` and virtual keys defined in TOML. The OpenAI route
+accepts `Authorization: Bearer` only; the Anthropic route accepts `x-api-key`
+or `Authorization: Bearer` (with exactly one credential header present). Static
+keys are unrestricted. Virtual keys belong to teams in organizations and carry
+route and model permissions. There is no rate limiting, budget enforcement,
+usage metering, or persistent key storage. Static gateway keys and the
+configured provider keys (`NARADA_OPENAI_API_KEY` and
 `NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
 omitted from logs, errors, and debug output.
+
+Virtual keys are stored in configuration only as SHA-256 hashes, and Narada
+never holds their key material. The hash is unsalted, which is acceptable
+because keys are random and high-entropy: a salt and a slow hash defend
+guessable secrets, not 256-bit random values that cannot be searched. Operators
+must use keys from `narada keys generate` or another source with equivalent
+entropy, never human-chosen passwords, because a weak key can be recovered from
+its hash by guessing. Unknown, expired, and disabled virtual keys receive the
+same `401` response, so a client cannot learn whether a key once existed.
+Rotation and revocation need a restart, because Narada has no hot reload: add
+the new key, restart, move clients, then expire, disable, or remove the old key
+and restart. Key material, key hashes, and model values on denied requests are
+never logged. Key identifiers (`key_id`), organization and team identifiers,
+and the reason for a permission denial are logged, so do not place secrets in
+them.
 
 Provider-level capability flags are declared statically and enforced on
 translated requests; native passthrough routes do not parse or validate request
