@@ -938,3 +938,175 @@ model = "private-deployment-sentinel"
     assert!(!stderr.contains(GATEWAY_KEY), "{stderr}");
     assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
 }
+
+const VIRTUAL_KEY: &str = "placeholder-virtual-key-sentinel";
+
+/// The SHA-256 of `key`, as printed by `narada keys hash`.
+fn key_hash(key: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_narada"))
+        .args(["keys", "hash"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{key}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let hash = String::from_utf8(output.stdout)
+        .unwrap()
+        .trim_end()
+        .to_owned();
+    assert_eq!(hash.len(), 64, "{hash}");
+    hash
+}
+
+fn chat_request(key: &str, model: &str) -> Vec<u8> {
+    let body = format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hello"}}]}}"#);
+    format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {key}\r\n\
+         Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+    .into_bytes()
+}
+
+#[test]
+fn serves_a_virtual_key_and_denies_other_models_and_keys() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hash = key_hash(VIRTUAL_KEY);
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.openai]
+base_url = "http://{}/v1"
+
+[[organizations]]
+id = "acme"
+models = ["allowed-*"]
+
+[[organizations.teams]]
+id = "search"
+routes = ["chat_completions"]
+
+[[organizations.teams.keys]]
+id = "search-prod-2026-12"
+sha256 = "{hash}"
+expires_at = 2999-01-01T00:00:00Z
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    // No static gateway keys: the virtual key alone enables the provider.
+    let server =
+        Server::start_with_config(&[("NARADA_OPENAI_API_KEY", OPENAI_KEY)], Some(&config.0));
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        assert!(head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("authorization: Bearer {OPENAI_KEY}\r\n")));
+        assert!(!head.contains(VIRTUAL_KEY));
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["model"], "allowed-model");
+        let body = r#"{"served":true}"#;
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+        upstream
+    });
+
+    let allowed = server.send(&chat_request(VIRTUAL_KEY, "allowed-model"));
+    assert_eq!(allowed.status, 200);
+    assert_eq!(allowed.json(), serde_json::json!({"served": true}));
+    let upstream = mock.join().unwrap();
+
+    let denied = server.send(&chat_request(VIRTUAL_KEY, "denied-model-sentinel"));
+    assert_eq!(denied.status, 403);
+    assert_eq!(
+        denied.json(),
+        serde_json::json!({"error": {
+            "code": "permission_denied",
+            "message": "API key is not permitted to use this model",
+        }})
+    );
+    let denied_id = denied.request_id().to_owned();
+
+    let unknown = server.send(&chat_request(
+        "placeholder-unknown-key-sentinel",
+        "allowed-model",
+    ));
+    assert_eq!(unknown.status, 401);
+    assert_eq!(unknown.json()["error"]["code"], "unauthorized");
+
+    // Only the allowed request reached the provider.
+    upstream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{log:?}");
+    let events = json_lines(&log);
+    let configured = provider_configured(&events);
+    let openai: Vec<_> = configured
+        .iter()
+        .filter(|event| event["fields"]["provider"] == "openai")
+        .collect();
+    assert_eq!(openai.len(), 1);
+    assert_eq!(openai[0]["fields"]["enabled"], true);
+    let virtual_keys = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Virtual keys configured")
+        .unwrap();
+    assert_eq!(virtual_keys["level"], "INFO");
+    assert_eq!(virtual_keys["fields"]["organizations"], 1);
+    assert_eq!(virtual_keys["fields"]["teams"], 1);
+    assert_eq!(virtual_keys["fields"]["keys"], 1);
+    assert_eq!(virtual_keys["fields"]["inactive_keys"], 0);
+
+    let completed = completed_requests(&events);
+    assert_eq!(completed.len(), 3, "{log:?}");
+    for (fields, status) in completed[..2].iter().zip([200, 403]) {
+        assert_eq!(fields["status"], status);
+        assert_eq!(fields["key_id"], "search-prod-2026-12");
+        assert_eq!(fields["organization"], "acme");
+        assert_eq!(fields["team"], "search");
+    }
+    assert_eq!(completed[2]["status"], 401);
+    assert!(completed[2].get("key_id").is_none());
+    let denial = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Request denied")
+        .unwrap();
+    assert_eq!(denial["fields"]["request_id"], denied_id);
+    assert_eq!(denial["fields"]["reason"], "model");
+
+    let log = log.join("\n");
+    for secret in [
+        VIRTUAL_KEY,
+        hash.as_str(),
+        OPENAI_KEY,
+        "denied-model-sentinel",
+    ] {
+        assert!(!log.contains(secret), "{log}");
+    }
+}

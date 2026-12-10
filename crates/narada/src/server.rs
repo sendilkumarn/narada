@@ -3,7 +3,7 @@ use std::{
     future::{Future, IntoFuture},
     io,
     pin::pin,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -11,9 +11,18 @@ use axum::{Router, serve::Listener};
 use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{
+    access::{
+        keys::{self, KeyStore, VirtualKey},
+        policy::{ModelPattern, Policy, Rules},
+    },
     auth::GatewayKeys,
-    config::{Config, DeploymentProvider, ProviderEnablement, Secret},
-    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
+    config::{Config, DeploymentProvider, ProviderEnablement, RouteName, Secret},
+    providers::{
+        Adapter,
+        anthropic::Anthropic,
+        capabilities::{Operation, Provider},
+        openai::OpenAi,
+    },
     routes::{self, Inference, Readiness},
     routing::{
         breaker::BreakerSettings,
@@ -99,16 +108,97 @@ fn configure_inference(config: &Config) -> Result<Option<Inference>> {
         );
         providers.push((adapter, transport));
     }
-    let keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
+    let static_keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
+    let virtual_keys = configure_virtual_keys(config)?;
     Ok((!providers.is_empty()).then(|| {
         Inference::new(
-            keys,
+            static_keys,
+            virtual_keys,
             providers,
             config.translation.default_max_tokens(),
             aliases,
             config.routing.max_attempts(),
         )
     }))
+}
+
+/// Builds the virtual key store. Each key's policy holds its organization,
+/// team, and key allowlists, in that order.
+fn configure_virtual_keys(config: &Config) -> Result<KeyStore> {
+    let organizations = config.organizations();
+    let mut teams = 0;
+    let mut keys = Vec::new();
+    for organization in organizations {
+        let organization_rules =
+            rules(organization.routes(), organization.models()).with_context(|| {
+                format!("invalid allowlist of organization {:?}", organization.id())
+            })?;
+        teams += organization.teams().len();
+        for team in organization.teams() {
+            let team_rules = rules(team.routes(), team.models()).with_context(|| {
+                format!(
+                    "invalid allowlist of team {:?} in organization {:?}",
+                    team.id(),
+                    organization.id()
+                )
+            })?;
+            for key in team.keys() {
+                let key_rules = rules(key.routes(), key.models())
+                    .with_context(|| format!("invalid allowlist of virtual key {:?}", key.id()))?;
+                // Never include the hash in an error; it is derived from key material.
+                let digest = keys::parse_hex(key.sha256())
+                    .with_context(|| format!("invalid sha256 of virtual key {:?}", key.id()))?;
+                keys.push(VirtualKey {
+                    id: key.id().to_owned(),
+                    organization: organization.id().to_owned(),
+                    team: team.id().to_owned(),
+                    digest,
+                    expires_at: key.expires_at(),
+                    disabled: key.disabled(),
+                    policy: Policy::new(vec![
+                        organization_rules.clone(),
+                        team_rules.clone(),
+                        key_rules,
+                    ]),
+                });
+            }
+        }
+    }
+
+    let store = KeyStore::new(keys);
+    if !store.is_empty() {
+        tracing::info!(
+            organizations = organizations.len(),
+            teams,
+            keys = store.len(),
+            inactive_keys = store.inactive_at(SystemTime::now()),
+            "Virtual keys configured"
+        );
+    }
+    Ok(store)
+}
+
+/// Converts one level's validated allowlists. Errors never hold a value.
+fn rules(routes: Option<&[RouteName]>, models: Option<&[String]>) -> Result<Rules> {
+    let routes = routes.map(|routes| {
+        routes
+            .iter()
+            .map(|route| match route {
+                RouteName::ChatCompletions => Operation::ChatCompletions,
+                RouteName::Messages => Operation::Messages,
+            })
+            .collect()
+    });
+    let models = models
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| ModelPattern::parse(model))
+                .collect::<Option<Vec<_>>>()
+                .context("invalid model pattern")
+        })
+        .transpose()?;
+    Ok(Rules { routes, models })
 }
 
 fn configure_aliases(config: &Config) -> Result<AliasTable> {

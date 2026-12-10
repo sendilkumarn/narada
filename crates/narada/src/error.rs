@@ -18,9 +18,7 @@ pub(crate) enum GatewayError {
     UpstreamError,
     NoAvailableDeployment,
     ModelNotOnRoute,
-    #[allow(dead_code)] // Wired into authentication in a later commit.
     RouteNotPermitted,
-    #[allow(dead_code)] // Wired into authentication in a later commit.
     ModelNotPermitted,
 }
 
@@ -174,17 +172,21 @@ impl IntoResponse for GatewayError {
 /// Axum middleware for `middleware::from_fn_with_state(dialect, apply_dialect)`:
 /// re-renders any response that carries a `GatewayError` extension in `dialect`.
 /// Responses without the extension (e.g. native upstream responses) are
-/// returned untouched.
+/// returned untouched. A re-rendered response keeps the original's
+/// extensions, such as the request principal.
 pub(crate) async fn apply_dialect(
     State(dialect): State<ErrorDialect>,
     request: Request,
     next: Next,
 ) -> Response {
-    let response = next.run(request).await;
+    let mut response = next.run(request).await;
     let Some(&error) = response.extensions().get::<GatewayError>() else {
         return response;
     };
     let mut rendered = error.render(dialect);
+    rendered
+        .extensions_mut()
+        .extend(std::mem::take(response.extensions_mut()));
     for (name, value) in response.headers() {
         if name == header::CONTENT_TYPE
             || name == header::CONTENT_LENGTH

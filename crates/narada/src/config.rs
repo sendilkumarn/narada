@@ -654,7 +654,6 @@ pub(crate) struct OrganizationConfig {
     teams: Vec<TeamConfig>,
 }
 
-#[allow(dead_code)] // Wired into authentication in a later commit.
 impl OrganizationConfig {
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -680,7 +679,6 @@ pub(crate) struct TeamConfig {
     keys: Vec<KeyConfig>,
 }
 
-#[allow(dead_code)] // Wired into authentication in a later commit.
 impl TeamConfig {
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -707,7 +705,6 @@ pub(crate) struct KeyConfig {
     allowlists: Allowlists,
 }
 
-#[allow(dead_code)] // Wired into authentication in a later commit.
 impl KeyConfig {
     pub(crate) fn id(&self) -> &str {
         &self.id
@@ -1150,7 +1147,6 @@ impl Config {
         &self.models
     }
 
-    #[allow(dead_code)] // Wired into authentication in a later commit.
     pub(crate) fn organizations(&self) -> &[OrganizationConfig] {
         &self.organizations
     }

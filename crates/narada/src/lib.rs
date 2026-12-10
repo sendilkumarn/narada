@@ -1,6 +1,5 @@
 //! Narada's executable and management HTTP endpoints.
 
-#[allow(dead_code)] // Wired into authentication in a later commit.
 mod access;
 mod auth;
 mod cli;
