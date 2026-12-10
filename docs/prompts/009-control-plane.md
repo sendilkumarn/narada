@@ -101,8 +101,9 @@ TOML.
 
 Across swaps:
 
-- Circuit breaker state is kept for each deployment whose alias, provider,
-  and model are unchanged; others start closed.
+- Circuit breakers are shared per provider and model (Milestone 5). A
+  breaker's state is kept while any alias still uses that provider and
+  model; new ones start closed.
 - Limit state is kept for each scope whose limits are unchanged. A scope
   whose limits changed starts with full buckets, counts concurrency only for
   requests admitted after the swap, and recomputes budget and quota spend

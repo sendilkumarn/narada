@@ -1042,7 +1042,7 @@ is configured and, in this milestone, only with storage: configuring
 `admin.keys requires storage.sqlite_path`. Admin keys are generated like
 virtual keys with `narada keys generate`; configure only the hash. An admin
 key `id` is 1–64 characters from `a–z`, `0–9`, `-`, and `_`; ids and hashes are
-unique, and an admin hash may not equal a virtual key's hash. Gateway keys are
+unique, and an admin key may not equal a virtual or static gateway key. Gateway keys are
 never accepted on the admin listener, and admin keys never authenticate
 inference. From the environment:
 `NARADA_ADMIN_KEYS=ops:<sha256>,ci:<sha256>`.
@@ -1054,7 +1054,11 @@ body need `content-type: application/json` and are limited to 1 MiB.
 
 All paths are under `/admin/v1` and use JSON. Fields use the TOML names;
 `expires_at` and `effective_from` are RFC 3339 (responses use UTC with `Z`).
-Responses include `created_at` and `updated_at`, and lists are ordered by id.
+Responses include `created_at` and `updated_at`; absent optional fields are
+`null`. Lists are wrapped in an object named after the collection (for example
+`{"organizations":[...]}`) and ordered by id (aliases by name, pricing by
+entry id). Query parameters other than those documented below are rejected
+with `400`.
 
 | Method and path | Purpose |
 | --- | --- |
@@ -1070,7 +1074,9 @@ Responses include `created_at` and `updated_at`, and lists are ordered by id.
 | `GET /usage` | Aggregated usage |
 | `GET /audit` | Audit events, newest first |
 
-`POST` returns `201` and `DELETE` returns `204`. `PATCH` replaces only the
+`POST` returns `201` and `DELETE` returns `204`. `PUT /models/{name}` returns
+`201` when it creates the alias and `200` when it replaces it; the body's
+`name` may be omitted and must otherwise match the path. `PATCH` replaces only the
 fields present in the body, and `null` clears an optional field (`routes`,
 `models`, `limits`, `expires_at`). Ids are immutable. Pricing entries are
 immutable.
@@ -1123,24 +1129,31 @@ when its providers are enabled.
 `key_id`. `from` and `to` are RFC 3339 and default to the current UTC month;
 the range is `[from, to)`, `to` must be after `from`, and it spans at most 366
 days. `group_by` is `organization` (default), `team`, `key`, `provider`,
-`model`, or `day`. The response is `{"from","to","group_by","rows":[...]}`,
+`model`, or `day`. The response is `{"from","to","group_by","rows":[...],"truncated"}`,
 where each row has the group fields plus `requests`, `attempts`,
 `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
 `cost_usd` (formatted as in [Metering](#metering)), and `unpriced_attempts`.
-It returns at most 10000 rows, in group order.
+It returns at most 10000 rows, in group order; `truncated` is `true` when more
+groups matched.
 
-`GET /audit` returns events newest first. `limit` is 1–500 (default 100), and
-`before` is an audit event id: pass the last id of a page to get the next one.
+`GET /audit` returns `{"events":[...],"next_before"}`, newest first. Each
+event has `id`, `timestamp`, `actor`, `action`, `target` (`type` and `id`), and
+`fields`. `limit` is 1–500 (default 100); pass `next_before` as `before` to
+get the next page (it is `null` on the last page).
 
 ### Errors
 
-Errors use the gateway format `{"error":{"message","type","code"}}`:
+Errors use the gateway format `{"error":{"message","type","code"}}`. Malformed
+JSON, wrong types, and unknown fields return `400`; a field that fails
+validation returns `422`. Every admin path, including unknown ones, requires an
+admin key.
 
 | Status | Code | Cause |
 | --- | --- | --- |
 | 400, 422 | `invalid_request` | Invalid body or query; the message names the path, never the value |
 | 401 | `unauthorized` | Missing, unknown, or non-admin credential |
 | 404 | `not_found` | Unknown entity or route |
+| 405 | `method_not_allowed` | Method not supported by the route |
 | 409 | `conflict` | Duplicate id or hash, deleting a non-empty organization or team, or an alias whose provider is not enabled |
 | 413 | `payload_too_large` | Body over 1 MiB |
 | 415 | `unsupported_media_type` | Body without `content-type: application/json` |
@@ -1161,9 +1174,9 @@ retained events). Caveats: events dropped from a full queue or lost in a crash
 before the drain undercount spend; reservations kept as spent for unknown usage
 are not persisted; and rate buckets and concurrency counts still reset on
 restart. After a management change, a scope whose limits changed starts with
-full buckets and recomputes spend from stored usage; unchanged scopes and
-circuit breakers whose alias, provider, and model are unchanged keep their
-state. A deleted, disabled, or expired key stops authenticating for requests
+full buckets and recomputes spend from stored usage; unchanged scopes keep
+their state, and each circuit breaker (shared per provider and model) is kept
+while any alias still uses that provider and model. A deleted, disabled, or expired key stops authenticating for requests
 that start after the change; requests in flight finish.
 
 ### Retention
