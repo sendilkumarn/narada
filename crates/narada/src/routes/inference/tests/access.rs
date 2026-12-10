@@ -287,7 +287,9 @@ async fn an_expiring_key_and_static_keys_authenticate_alongside_virtual_keys() {
                 );
                 stream
                     .get_mut()
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+                    )
                     .await
                     .unwrap();
             };
@@ -383,7 +385,7 @@ async fn serve_once(listener: &TcpListener, response: &str) -> (String, Value) {
         .get_mut()
         .write_all(
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
                 response.len(),
             )
             .as_bytes(),
