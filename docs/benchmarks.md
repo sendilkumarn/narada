@@ -136,7 +136,7 @@ Measured on 2026-12-10 with release builds of `narada` and `narada-bench`.
 | Memory | 31 GiB |
 | OS | Fedora Linux 45 (Workstation Edition), kernel 7.3.6-300.fc45.x86_64, x86_64 |
 | Rust | rustc 1.100.1 (20ddd0171 2026-11-25) |
-| Commit | 43758d48870a807be171944706d3079a73ddbe12 plus the uncommitted Milestone 10 benchmark harness |
+| Commit | 43758d48870a807be171944706d3079a73ddbe12 plus the uncommitted Milestone 10 benchmark harness (default run); the zero-latency run used 2824a6b with the `TCP_NODELAY` fix |
 | Narada | narada 0.1.0 |
 
 The machine was a desktop that was not otherwise idle, so tails (p99, max)
@@ -172,30 +172,34 @@ same mock.
 
 ### Zero mock latency
 
+Measured after setting `TCP_NODELAY` on accepted client connections (see
+below), on the same machine.
+
 | Scenario | Req/s | Errors | p50 ms | p90 ms | p99 ms | max ms | TTFB p50 ms | TTFB p99 ms | Added p50 ms | Added p99 ms | Added TTFB p50 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| baseline-openai | 346736.6 | 0 | 0.04 | 0.07 | 0.19 | 1.77 | – | – | – | – | – |
-| baseline-anthropic | 208558.2 | 0 | 0.04 | 0.14 | 0.39 | 8.58 | – | – | – | – | – |
-| baseline-openai-stream | 158558.0 | 0 | 0.07 | 0.15 | 0.45 | 7.91 | 0.06 | 0.40 | – | – | – |
-| baseline-anthropic-stream | 209212.0 | 0 | 0.06 | 0.11 | 0.23 | 3.10 | 0.06 | 0.17 | – | – | – |
-| native-openai | 98125.8 | 0 | 0.15 | 0.22 | 0.41 | 4.74 | – | – | +0.11 | +0.22 | – |
-| native-anthropic | 94044.6 | 0 | 0.15 | 0.23 | 0.43 | 3.81 | – | – | +0.11 | +0.04 | – |
-| translated | 75419.2 | 0 | 0.18 | 0.27 | 0.95 | 17.27 | – | – | +0.14 | +0.55 | – |
-| native-openai-stream | 387.2 | 0 | 41.03 | 42.01 | 42.96 | 43.54 | 0.41 | 2.00 | +40.96 | +42.51 | +0.35 |
-| native-anthropic-stream | 388.4 | 0 | 41.02 | 41.96 | 42.07 | 42.59 | 0.39 | 0.73 | +40.96 | +41.84 | +0.33 |
-| translated-stream | 387.2 | 0 | 41.01 | 41.97 | 42.08 | 42.48 | 0.44 | 0.72 | +40.95 | +41.85 | +0.38 |
-| metered-openai | 87230.6 | 0 | 0.17 | 0.24 | 0.37 | 2.62 | – | – | +0.13 | +0.18 | – |
-| metered-translated-stream | 390.4 | 0 | 41.01 | 41.82 | 42.05 | 42.62 | 0.43 | 0.84 | +40.95 | +41.81 | +0.38 |
+| baseline-openai | 365618.6 | 0 | 0.04 | 0.06 | 0.14 | 1.07 | – | – | – | – | – |
+| baseline-anthropic | 376606.0 | 0 | 0.03 | 0.06 | 0.14 | 0.89 | – | – | – | – | – |
+| baseline-openai-stream | 215525.6 | 0 | 0.06 | 0.10 | 0.22 | 1.59 | 0.06 | 0.18 | – | – | – |
+| baseline-anthropic-stream | 226688.2 | 0 | 0.06 | 0.10 | 0.19 | 1.88 | 0.05 | 0.15 | – | – | – |
+| native-openai | 96520.6 | 0 | 0.15 | 0.22 | 0.35 | 1.48 | – | – | +0.12 | +0.21 | – |
+| native-anthropic | 99244.4 | 0 | 0.15 | 0.22 | 0.33 | 1.49 | – | – | +0.12 | +0.19 | – |
+| translated | 78560.0 | 0 | 0.19 | 0.27 | 0.45 | 3.12 | – | – | +0.15 | +0.30 | – |
+| native-openai-stream | 42805.4 | 0 | 0.34 | 0.50 | 0.84 | 3.07 | 0.21 | 0.61 | +0.28 | +0.62 | +0.16 |
+| native-anthropic-stream | 50042.6 | 0 | 0.30 | 0.43 | 0.70 | 1.93 | 0.19 | 0.52 | +0.23 | +0.51 | +0.14 |
+| translated-stream | 41555.8 | 0 | 0.36 | 0.50 | 0.80 | 2.77 | 0.22 | 0.59 | +0.30 | +0.61 | +0.17 |
+| metered-openai | 72782.6 | 0 | 0.20 | 0.31 | 0.59 | 3.41 | – | – | +0.16 | +0.45 | – |
+| metered-translated-stream | 39464.8 | 0 | 0.38 | 0.52 | 0.81 | 2.21 | 0.23 | 0.60 | +0.32 | +0.62 | +0.18 |
 
-With no upstream delay, non-streaming requests through Narada took 0.15–0.18
-ms at the median against 0.04 ms direct, and throughput at concurrency 16 was
-75,000–98,000 requests per second through Narada (all three processes sharing
-the CPU) against 209,000–347,000 direct.
+With no upstream delay, non-streaming requests through Narada took 0.15–0.20
+ms at the median against 0.03–0.04 ms direct, and streams 0.30–0.38 ms against
+0.06 ms direct. Throughput at concurrency 16 was 39,000–99,000 requests per
+second through Narada (all three processes sharing the CPU) against
+215,000–377,000 direct.
 
-Streams through Narada took about 41 ms even though the first byte arrived in
-under 0.5 ms. When the mock writes all 16 chunks back to back, the end of the
-stream is delayed by about 40 ms, which matches the Linux delayed-ACK timeout
-interacting with Nagle's algorithm on a socket without `TCP_NODELAY`. Narada
-sets `TCP_NODELAY` on upstream connections but, at this commit, not on accepted
-client connections. This explanation has not been verified with a packet
-capture. With 2 ms between chunks (the default run) the effect did not appear.
+An earlier run of this suite, before the fix, found streams through Narada
+taking about 41 ms when the mock wrote all chunks back to back, although the
+first byte arrived in under 0.5 ms. That matched the Linux delayed-ACK timeout
+interacting with Nagle's algorithm on client sockets without `TCP_NODELAY`.
+Narada now sets `TCP_NODELAY` on every accepted connection, and the rerun
+above shows stream medians of 0.30–0.38 ms. With 2 ms between chunks (the
+default run, measured before the fix) the effect did not appear.

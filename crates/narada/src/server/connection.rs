@@ -68,7 +68,9 @@ impl ConnectionSettings {
     }
 }
 
-/// A TCP listener that backs off after accept errors instead of spinning.
+/// A TCP listener that backs off after accept errors instead of spinning and
+/// disables Nagle's algorithm on accepted connections, so streamed events
+/// are not held back waiting for the client's delayed acknowledgement.
 pub(crate) struct TcpAcceptor(TcpListener);
 
 impl TcpAcceptor {
@@ -84,7 +86,14 @@ impl Listener for TcpAcceptor {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             match self.0.accept().await {
-                Ok(accepted) => return accepted,
+                Ok((stream, address)) => {
+                    // Without TCP_NODELAY, small writes after the first can
+                    // wait for a delayed ACK (about 40 ms on Linux).
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::debug!(error = %error, "Cannot set TCP_NODELAY");
+                    }
+                    return (stream, address);
+                }
                 // The client went away before it was accepted.
                 Err(error)
                     if matches!(
