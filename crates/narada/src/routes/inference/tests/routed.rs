@@ -1,5 +1,11 @@
+use axum::http::HeaderName;
+
 use super::*;
-use crate::routing::plan::DeploymentSpec;
+use crate::routing::{
+    plan::{AliasSpec, DeploymentSpec},
+    rules::{HeaderCondition, Rule},
+    strategy::Strategy,
+};
 
 const ALIAS: &str = "fast";
 const FIRST_MODEL: &str = "first-model";
@@ -14,7 +20,7 @@ fn routing_app(
     let aliases = aliases
         .iter()
         .map(|(alias, entries)| {
-            let deployments = entries
+            let deployments: Vec<DeploymentSpec> = entries
                 .iter()
                 .enumerate()
                 .map(|(priority, &(provider, model))| DeploymentSpec {
@@ -22,6 +28,7 @@ fn routing_app(
                     model: model.to_owned(),
                     priority: u8::try_from(priority).unwrap(),
                     weight: 1,
+                    tags: Vec::new(),
                 })
                 .collect();
             ((*alias).to_owned(), deployments)
@@ -597,4 +604,184 @@ async fn routed_exchange_logs_only_configured_model_names() {
     ] {
         assert!(!text.contains(sentinel), "{text}");
     }
+}
+
+const REGION_HEADER: &str = "x-narada-route-region";
+const REGION_SENTINEL: &str = "eu-region-value-sentinel";
+const CONTROL_SENTINEL: &str = "control-header-value-sentinel";
+
+/// An alias whose second deployment carries the `eu` tag, with a rule that
+/// requires it for `REGION_SENTINEL` and one that requires a missing tag.
+fn ruled_app(upstream: &TcpListener, strategy: Strategy) -> Router {
+    let openai = Provider::OpenAi;
+    let deployment = |model: &str, priority, tags: &[&str]| DeploymentSpec {
+        provider: openai,
+        model: model.to_owned(),
+        priority,
+        weight: 1,
+        tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+    };
+    let header_rule = |value: &str, tags: &[&str]| Rule {
+        organizations: None,
+        teams: None,
+        key_ids: None,
+        header: Some(HeaderCondition {
+            name: HeaderName::from_static(REGION_HEADER),
+            values: vec![value.to_owned()],
+        }),
+        require_tags: tags.iter().map(|&tag| tag.to_owned()).collect(),
+    };
+    app_with_aliases(
+        &[address(openai, upstream)],
+        4096,
+        DEADLINE,
+        AliasTable::new(
+            vec![(
+                ALIAS.to_owned(),
+                AliasSpec {
+                    deployments: vec![
+                        deployment(FIRST_MODEL, 0, &["us"]),
+                        deployment(SECOND_MODEL, 1, &["eu", "gpu"]),
+                    ],
+                    strategy,
+                    rules: vec![
+                        header_rule("apac", &["apac"]),
+                        header_rule(REGION_SENTINEL, &["eu"]),
+                    ],
+                },
+            )],
+            BreakerSettings {
+                failure_threshold: 5,
+                cooldown: Duration::from_secs(30),
+            },
+        ),
+        2,
+    )
+}
+
+fn ruled_request(region: Option<&str>) -> Request {
+    let mut builder = authorized_request(Provider::OpenAi, "", true)
+        .header("x-narada-anything", CONTROL_SENTINEL)
+        .header("X-Narada-Route-Other", CONTROL_SENTINEL);
+    if let Some(region) = region {
+        builder = builder.header(REGION_HEADER, region);
+    }
+    builder
+        .body(Body::from(alias_payload(false).to_string()))
+        .unwrap()
+}
+
+fn assert_no_control_headers(headers: &HeaderMap) {
+    for name in headers.keys() {
+        assert!(!name.as_str().starts_with("x-narada-"), "{name}");
+    }
+    for value in headers.values() {
+        let value = value.to_str().unwrap();
+        assert!(
+            !value.contains(CONTROL_SENTINEL) && !value.contains(REGION_SENTINEL),
+            "{value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rules_restrict_deployments_and_strip_control_headers() {
+    if !is_isolated_child(
+        "routes::inference::tests::routed::rules_restrict_deployments_and_strip_control_headers",
+    ) {
+        return;
+    }
+    let log = LogBuffer::default();
+    let openai = Provider::OpenAi;
+    let upstream = listener().await;
+    let gateway = ruled_app(&upstream, Strategy::Priority);
+    let mock = async {
+        // The matched rule skips the first-priority deployment.
+        let (headers, _) = mock_attempt(&upstream, openai, SECOND_MODEL, 200, "{}").await;
+        assert_no_control_headers(&headers);
+        // Without a match, the alias is unrestricted.
+        let (headers, _) = mock_attempt(&upstream, openai, FIRST_MODEL, 200, "{}").await;
+        assert_no_control_headers(&headers);
+        // Direct passthrough strips control headers too.
+        let (headers, _) = mock_attempt(&upstream, openai, "direct-model", 200, "{}").await;
+        assert_no_control_headers(&headers);
+    };
+    let client = async {
+        for region in [Some(REGION_SENTINEL), Some("unmatched")] {
+            let response = gateway
+                .clone()
+                .oneshot(ruled_request(region))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            to_bytes(response.into_body(), 1024).await.unwrap();
+        }
+        let direct = authorized_request(openai, "", true)
+            .header("x-narada-route-region", REGION_SENTINEL)
+            .header("x-narada-anything", CONTROL_SENTINEL)
+            .body(Body::from(r#"{"model":"direct-model"}"#))
+            .unwrap();
+        let response = gateway.clone().oneshot(direct).await.unwrap();
+        assert_eq!(response.status(), 200);
+        to_bytes(response.into_body(), 1024).await.unwrap();
+    }
+    .with_subscriber(log.subscriber());
+    timeout(DEADLINE, async { tokio::join!(mock, client) })
+        .await
+        .unwrap();
+
+    let text = log.text();
+    for sentinel in [CONTROL_SENTINEL, REGION_SENTINEL] {
+        assert!(!text.contains(sentinel), "{text}");
+    }
+    let usage: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["fields"]["message"] == "Usage recorded")
+        .map(|event| event["fields"].clone())
+        .collect();
+    assert_eq!(usage.len(), 3, "{text}");
+    assert_eq!(usage[0]["deployment_model"], SECOND_MODEL);
+    assert_eq!(usage[0]["rule"], 1);
+    assert_eq!(usage[1]["deployment_model"], FIRST_MODEL);
+    assert!(usage[1].get("rule").is_none());
+    assert!(usage[2].get("alias").is_none());
+    assert_no_connection(upstream);
+}
+
+#[tokio::test]
+async fn a_matched_rule_without_tagged_deployments_fails_before_admission() {
+    let openai = Provider::OpenAi;
+    let upstream = listener().await;
+    let gateway = ruled_app(&upstream, Strategy::Cost);
+    let request = authorized_request(openai, "", true)
+        .header(REGION_HEADER, "apac")
+        .body(Body::from(alias_payload(false).to_string()))
+        .unwrap();
+    let response = timeout(DEADLINE, gateway.oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_error(response, openai, GatewayError::NoDeployment).await;
+    assert_no_connection(upstream);
+}
+
+#[tokio::test]
+async fn strategies_order_routed_attempts_and_retries() {
+    let openai = Provider::OpenAi;
+    let upstream = listener().await;
+    // Least in-flight with no attempts in flight orders by priority; a
+    // retryable failure moves to the next deployment in that order.
+    let gateway = ruled_app(&upstream, Strategy::LeastInFlight);
+    let mock = async {
+        mock_attempt(&upstream, openai, FIRST_MODEL, 503, "{}").await;
+        mock_attempt(&upstream, openai, SECOND_MODEL, 200, "{}").await;
+    };
+    let (response, ()) = timeout(DEADLINE, async {
+        tokio::join!(gateway.oneshot(ruled_request(None)), mock)
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.unwrap().status(), 200);
+    assert_no_connection(upstream);
 }

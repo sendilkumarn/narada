@@ -2,12 +2,16 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, header},
+    http::{HeaderMap, HeaderName, Method, Request},
 };
 
 use crate::REQUEST_ID_HEADER;
 
-use super::headers::{connection_headers, forward_headers, forward_response_headers};
+use super::{
+    Auth, Endpoint, EndpointError, Upstream,
+    capabilities::Provider,
+    headers::{connection_headers, forward_headers, forward_response_headers},
+};
 
 const OPENAI_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static(REQUEST_ID_HEADER);
 
@@ -40,27 +44,31 @@ pub(crate) enum OpenAiInitError {
 #[derive(Clone)]
 pub(crate) struct OpenAi(Arc<Upstream>);
 
-struct Upstream {
-    uri: Uri,
-    host: HeaderValue,
-    authorization: HeaderValue,
-}
-
 impl OpenAi {
+    /// The built-in OpenAI provider.
     pub(crate) fn new(base_url: &str, api_key: &str) -> Result<Self, OpenAiInitError> {
-        let uri: Uri = format!("{base_url}/chat/completions")
-            .parse()
-            .map_err(|_| OpenAiInitError::Url)?;
-        let authority = uri.authority().ok_or(OpenAiInitError::Url)?;
-        let host = HeaderValue::from_str(authority.as_str()).map_err(|_| OpenAiInitError::Url)?;
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {api_key}"))
-            .map_err(|_| OpenAiInitError::Authorization)?;
-        authorization.set_sensitive(true);
-        Ok(Self(Arc::new(Upstream {
-            uri,
-            host,
-            authorization,
-        })))
+        Self::with_endpoint(&Endpoint {
+            provider: Provider::OpenAi,
+            base_url,
+            auth: Auth::Bearer,
+            api_key: Some(api_key),
+            headers: &[],
+        })
+        .map_err(|error| match error {
+            EndpointError::Url => OpenAiInitError::Url,
+            EndpointError::Credential => OpenAiInitError::Authorization,
+        })
+    }
+
+    /// Any provider of the OpenAI dialect; `base_url` includes the API
+    /// version path.
+    pub(crate) fn with_endpoint(endpoint: &Endpoint<'_>) -> Result<Self, EndpointError> {
+        let uri = format!("{}/chat/completions", endpoint.base_url);
+        Ok(Self(Arc::new(Upstream::new(endpoint, &uri)?)))
+    }
+
+    pub(crate) fn provider(&self) -> Provider {
+        self.0.provider
     }
 
     pub(crate) fn request(&self, client: Request<Body>) -> Request<Body> {
@@ -69,8 +77,8 @@ impl OpenAi {
         let mut headers = forward_headers(&parts.headers, &hop_by_hop, |name| {
             REQUEST_HEADERS.contains(&name)
         });
-        headers.insert(header::HOST, self.0.host.clone());
-        headers.insert(header::AUTHORIZATION, self.0.authorization.clone());
+        self.0.insert_static(&mut headers);
+        self.0.insert_host_and_credential(&mut headers);
         // The request observer has already replaced any client-supplied ID.
         if let Some(id) = parts.headers.get(REQUEST_ID_HEADER) {
             headers.insert(REQUEST_ID_HEADER, id.clone());
@@ -96,7 +104,7 @@ pub(crate) fn with_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
+    use axum::http::{StatusCode, header};
 
     use super::*;
 

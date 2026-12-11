@@ -14,6 +14,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# WebAssembly request and response hooks (Milestone 12, section 6).
+wasm = ["dep:wasmtime"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -44,8 +48,10 @@ tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 tower.workspace = true
+wat.workspace = true

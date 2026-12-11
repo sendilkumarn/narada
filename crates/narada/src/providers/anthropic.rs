@@ -2,13 +2,18 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, header},
 };
 
 use crate::REQUEST_ID_HEADER;
 
-use super::headers::{connection_headers, forward_headers, forward_response_headers};
+use super::{
+    Auth, Endpoint, EndpointError, Upstream,
+    capabilities::Provider,
+    headers::{connection_headers, forward_headers, forward_response_headers},
+};
 
+#[cfg(test)]
 const API_KEY_HEADER: &str = "x-api-key";
 const ANTHROPIC_VERSION_HEADER: &str = "anthropic-version";
 const ANTHROPIC_REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("request-id");
@@ -37,24 +42,31 @@ pub(crate) enum AnthropicInitError {
 #[derive(Clone)]
 pub(crate) struct Anthropic(Arc<Upstream>);
 
-struct Upstream {
-    uri: Uri,
-    host: HeaderValue,
-    api_key: HeaderValue,
-}
-
 impl Anthropic {
-    /// `base_url` is the validated origin without `/v1` or a trailing slash.
+    /// The built-in Anthropic provider. `base_url` is the validated origin
+    /// without `/v1` or a trailing slash.
     pub(crate) fn new(base_url: &str, api_key: &str) -> Result<Self, AnthropicInitError> {
-        let uri: Uri = format!("{base_url}/v1/messages")
-            .parse()
-            .map_err(|_| AnthropicInitError::Url)?;
-        let authority = uri.authority().ok_or(AnthropicInitError::Url)?;
-        let host =
-            HeaderValue::from_str(authority.as_str()).map_err(|_| AnthropicInitError::Url)?;
-        let mut api_key = HeaderValue::from_str(api_key).map_err(|_| AnthropicInitError::ApiKey)?;
-        api_key.set_sensitive(true);
-        Ok(Self(Arc::new(Upstream { uri, host, api_key })))
+        Self::with_endpoint(&Endpoint {
+            provider: Provider::Anthropic,
+            base_url,
+            auth: Auth::ApiKey,
+            api_key: Some(api_key),
+            headers: &[],
+        })
+        .map_err(|error| match error {
+            EndpointError::Url => AnthropicInitError::Url,
+            EndpointError::Credential => AnthropicInitError::ApiKey,
+        })
+    }
+
+    /// Any provider of the Anthropic dialect; `base_url` excludes `/v1`.
+    pub(crate) fn with_endpoint(endpoint: &Endpoint<'_>) -> Result<Self, EndpointError> {
+        let uri = format!("{}/v1/messages", endpoint.base_url);
+        Ok(Self(Arc::new(Upstream::new(endpoint, &uri)?)))
+    }
+
+    pub(crate) fn provider(&self) -> Provider {
+        self.0.provider
     }
 
     pub(crate) fn request(&self, client: Request<Body>) -> Request<Body> {
@@ -63,8 +75,8 @@ impl Anthropic {
         let mut headers = forward_headers(&parts.headers, &hop_by_hop, |name| {
             REQUEST_HEADERS.contains(&name)
         });
-        headers.insert(header::HOST, self.0.host.clone());
-        headers.insert(API_KEY_HEADER, self.0.api_key.clone());
+        self.0.insert_static(&mut headers);
+        self.0.insert_host_and_credential(&mut headers);
         // The request observer has already replaced any client-supplied ID.
         if let Some(id) = parts.headers.get(REQUEST_ID_HEADER) {
             headers.insert(REQUEST_ID_HEADER, id.clone());
@@ -84,8 +96,7 @@ impl Anthropic {
         request_id: Option<&HeaderValue>,
     ) -> Request<Body> {
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, self.0.host.clone());
-        headers.insert(API_KEY_HEADER, self.0.api_key.clone());
+        self.0.insert_host_and_credential(&mut headers);
         headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
@@ -95,6 +106,7 @@ impl Anthropic {
             ANTHROPIC_VERSION_HEADER,
             HeaderValue::from_static(TRANSLATION_ANTHROPIC_VERSION),
         );
+        self.0.insert_static(&mut headers);
         if let Some(id) = request_id {
             headers.insert(REQUEST_ID_HEADER, id.clone());
         }

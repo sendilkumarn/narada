@@ -17,6 +17,7 @@ use crate::storage::StorageError;
 pub(crate) const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("migrations/0001_initial.sql")),
     (2, include_str!("migrations/0002_cluster_limits.sql")),
+    (3, include_str!("migrations/0003_usage_rule.sql")),
 ];
 
 /// The schema version this binary creates and reads.

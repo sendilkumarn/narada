@@ -37,7 +37,6 @@ use self::{
 };
 use crate::{
     access::keys::{Digest, digest},
-    catalog::DeploymentProvider,
     catalog::{
         Catalog, EntityError,
         build::check_model_providers,
@@ -46,11 +45,25 @@ use crate::{
     },
     config::{AdminKey, ProviderEnablement},
     observability::metrics::{Metrics, ReloadTrigger},
-    storage::{Storage, StorageError, audit::AuditRecord, catalog::Change, millis},
+    providers::{capabilities::Provider, registry::Registry},
+    storage::{
+        Storage, StorageError,
+        audit::{AuditEvent, AuditRecord},
+        catalog::Change,
+        millis,
+    },
 };
 
 /// Attempts of one change against a catalog that other nodes keep changing.
 const MAX_ATTEMPTS: usize = 3;
+
+/// Receives each audit event once its change has committed, such as the
+/// webhooks. `publish` runs while changes are serialized: it must never
+/// block or wait. Only the node that made a change publishes it; changes
+/// that arrive through [`Control::reload`] are not published again.
+pub(crate) trait AuditPublisher: Send + Sync {
+    fn publish(&self, event: &AuditEvent);
+}
 
 /// The message of a key whose hash is taken. It is the same whether the
 /// hash belongs to a virtual key or to an admin key, so that the response
@@ -186,12 +199,15 @@ pub(crate) struct Control {
     storage: Storage,
     live: Live,
     admin_keys: AdminKeys,
-    openai: ProviderEnablement,
-    anthropic: ProviderEnablement,
+    /// The configured providers, which deployments and prices may name.
+    providers: Registry,
+    /// The enablement of each configured provider.
+    enablement: Arc<[(Provider, ProviderEnablement)]>,
     /// Serializes changes.
     changes: Mutex<()>,
     view: RwLock<Arc<View>>,
     metrics: Arc<Metrics>,
+    audit: Option<Arc<dyn AuditPublisher>>,
 }
 
 impl Control {
@@ -201,9 +217,14 @@ impl Control {
         live: Live,
         stored: Stored,
         admin_keys: AdminKeys,
-        enablement: impl Fn(DeploymentProvider) -> ProviderEnablement,
+        providers: Registry,
+        enablement: impl Fn(Provider) -> ProviderEnablement,
         metrics: Arc<Metrics>,
     ) -> Self {
+        let enablement = providers
+            .iter()
+            .map(|provider| (provider, enablement(provider)))
+            .collect();
         let view = View {
             snapshot: live.load(),
             stamps: stored.stamps,
@@ -214,12 +235,19 @@ impl Control {
             storage,
             live,
             admin_keys,
-            openai: enablement(DeploymentProvider::OpenAi),
-            anthropic: enablement(DeploymentProvider::Anthropic),
+            providers,
+            enablement,
             changes: Mutex::new(()),
             view: RwLock::new(Arc::new(view)),
             metrics,
+            audit: None,
         }
+    }
+
+    /// Also hands every committed change's audit event to `publisher`.
+    pub(crate) fn with_audit_publisher(mut self, publisher: Arc<dyn AuditPublisher>) -> Self {
+        self.audit = Some(publisher);
+        self
     }
 
     pub(crate) fn storage(&self) -> &Storage {
@@ -546,14 +574,11 @@ impl Control {
         actor: Arc<str>,
         spec: ModelSpec,
     ) -> Result<Committed, ControlError> {
-        let (openai, anthropic) = (self.openai, self.anthropic);
+        let (providers, enablement) = (self.providers.clone(), Arc::clone(&self.enablement));
         self.commit(actor, move |view| {
-            let model = entity::model(spec.clone())?;
-            check_model_providers(&model, |provider| match provider {
-                DeploymentProvider::OpenAi => openai,
-                DeploymentProvider::Anthropic => anthropic,
-            })
-            .map_err(|_| conflict("a deployment's provider is not enabled"))?;
+            let model = entity::model(spec.clone(), &providers)?;
+            check_model_providers(&model, |provider| enabled(&enablement, provider))
+                .map_err(|_| conflict("a deployment's provider is not enabled"))?;
             let name = model.name().to_owned();
             let changes = vec![Change::PutModelAlias {
                 name: name.clone(),
@@ -614,10 +639,11 @@ impl Control {
         if spec.cache_write_per_million.is_some() {
             fields.push("cache_write_per_million");
         }
+        let providers = self.providers.clone();
         self.commit(actor, move |view| {
-            let entry = entity::pricing(view.catalog(), spec.clone())?;
+            let entry = entity::pricing(view.catalog(), spec.clone(), &providers)?;
             let changes = vec![Change::InsertPricing {
-                provider: entry.provider().as_str().to_owned(),
+                provider: entry.provider().name().to_owned(),
                 model: entry.model().to_owned(),
                 effective_from: millis(entry.effective_from()),
                 spec: json(rows::pricing_spec(&entry))?,
@@ -734,6 +760,7 @@ impl Control {
             target_id: target_id.clone(),
             fields: fields.iter().map(|&field| field.to_owned()).collect(),
         };
+        let audit_fields = self.audit.is_some().then(|| record.fields.clone());
         let applied = self.storage.apply(changes, record, view.version).await?;
         let pricing_id = applied.pricing_ids.last().copied();
 
@@ -786,13 +813,27 @@ impl Control {
         self.metrics.catalog_swapped();
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
 
-        let target_id = target_id.or_else(|| pricing_id.map(|id| id.to_string()));
+        let target_id = target_id
+            .or_else(|| pricing_id.map(|id| id.to_string()))
+            .unwrap_or_default();
         tracing::info!(
             actor,
             action,
-            target = format!("{target_type}/{}", target_id.unwrap_or_default()),
+            target = format!("{target_type}/{target_id}"),
             "Admin change"
         );
+        // Only a committed change reaches the publisher, with its stored id.
+        if let (Some(publisher), Some(fields)) = (&self.audit, audit_fields) {
+            publisher.publish(&AuditEvent {
+                id: applied.audit_id,
+                timestamp_ms,
+                actor: actor.to_owned(),
+                action: action.to_owned(),
+                target_type: target_type.to_owned(),
+                target_id,
+                fields,
+            });
+        }
         Ok(Committed {
             view: next,
             pricing_id,
@@ -835,14 +876,13 @@ impl Control {
             return Ok(None);
         }
         let loaded = self.storage.load_catalog().await?;
-        let mut stored = rows::load(loaded.rows).map_err(|error| {
+        let mut stored = rows::load(loaded.rows, &self.providers).map_err(|error| {
             // The message names the invalid row and field, never a value.
             tracing::warn!(error = %error, "Stored catalog is invalid; keeping the current one");
             ControlError::Internal
         })?;
         stored.version = loaded.version;
-        let check = check_model_providers_of(&stored.catalog, self.openai, self.anthropic);
-        if !check {
+        if !check_model_providers_of(&stored.catalog, &self.enablement) {
             tracing::warn!("The stored catalog names a provider that is not enabled on this node");
         }
         let (snapshot, fresh) = view
@@ -868,19 +908,32 @@ impl Control {
     }
 }
 
+/// The enablement of `provider`; a provider that is not configured is
+/// disabled.
+fn enabled(
+    enablement: &[(Provider, ProviderEnablement)],
+    provider: Provider,
+) -> ProviderEnablement {
+    enablement
+        .iter()
+        .find(|(known, _)| *known == provider)
+        .map_or(
+            ProviderEnablement::Disabled {
+                missing_settings: "",
+            },
+            |(_, enabled)| *enabled,
+        )
+}
+
 /// Whether every alias of `catalog` names an enabled provider.
 fn check_model_providers_of(
     catalog: &Catalog,
-    openai: ProviderEnablement,
-    anthropic: ProviderEnablement,
+    enablement: &[(Provider, ProviderEnablement)],
 ) -> bool {
-    catalog.models().iter().all(|model| {
-        check_model_providers(model, |provider| match provider {
-            DeploymentProvider::OpenAi => openai,
-            DeploymentProvider::Anthropic => anthropic,
-        })
-        .is_ok()
-    })
+    catalog
+        .models()
+        .iter()
+        .all(|model| check_model_providers(model, |provider| enabled(enablement, provider)).is_ok())
 }
 
 /// The level fields set on creation, for the audit log.
@@ -894,4 +947,115 @@ fn level_fields(routes: bool, models: bool, limits: bool) -> Vec<&'static str> {
 /// A serialized spec. Serializing spec types cannot fail in practice.
 fn json(spec: Result<String, serde_json::Error>) -> Result<String, ControlError> {
     spec.map_err(|_| ControlError::Internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Mutex as StdMutex, time::Duration};
+
+    use super::*;
+    use crate::{
+        routing::breaker::BreakerSettings,
+        storage::{Settings, testing::TestDatabase},
+    };
+
+    /// Records published events with the newest stored audit row at the
+    /// moment of publishing, which shows the change had committed. Reading
+    /// storage blocks, so tests using it run on a multi-threaded runtime.
+    struct Recorder {
+        storage: Storage,
+        published: StdMutex<Vec<(AuditEvent, Vec<AuditEvent>)>>,
+    }
+
+    impl Recorder {
+        fn new(storage: Storage) -> Arc<Self> {
+            Arc::new(Self {
+                storage,
+                published: StdMutex::default(),
+            })
+        }
+    }
+
+    impl AuditPublisher for Recorder {
+        fn publish(&self, event: &AuditEvent) {
+            let stored = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.storage.audit_page(1, None))
+            })
+            .unwrap();
+            self.published.lock().unwrap().push((event.clone(), stored));
+        }
+    }
+
+    fn organization(id: &str) -> OrganizationSpec {
+        serde_json::from_value(serde_json::json!({"id": id, "routes": ["messages"]})).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_events_are_published_only_after_a_commit() {
+        for database in TestDatabase::all().await {
+            let storage = database.open(Settings::default()).await;
+            let loaded = storage.load_catalog().await.unwrap();
+            let mut stored = rows::load(loaded.rows, &Registry::default()).unwrap();
+            stored.version = loaded.version;
+            let snapshot = Snapshot::build(
+                stored.catalog.clone(),
+                BreakerSettings {
+                    failure_threshold: 1,
+                    cooldown: Duration::from_secs(1),
+                },
+            )
+            .unwrap();
+            let recorder = Recorder::new(storage.clone());
+            let control = Arc::new(
+                Control::new(
+                    storage.clone(),
+                    Live::swappable(snapshot),
+                    stored,
+                    AdminKeys::from_tokens(&[]),
+                    Registry::default(),
+                    |_| ProviderEnablement::Enabled,
+                    Arc::new(Metrics::default()),
+                )
+                .with_audit_publisher(Arc::clone(&recorder) as Arc<dyn AuditPublisher>),
+            );
+
+            control
+                .create_organization(Arc::from("ops"), organization("acme"))
+                .await
+                .unwrap();
+            // Failed changes commit nothing and publish nothing.
+            assert!(matches!(
+                control
+                    .create_organization(Arc::from("ops"), organization("acme"))
+                    .await,
+                Err(ControlError::Entity(_))
+            ));
+            assert!(matches!(
+                control
+                    .delete_organization(Arc::from("ops"), "missing".to_owned())
+                    .await,
+                Err(ControlError::NotFound)
+            ));
+            control
+                .delete_organization(Arc::from("ci"), "acme".to_owned())
+                .await
+                .unwrap();
+
+            let published = std::mem::take(&mut *recorder.published.lock().unwrap());
+            assert_eq!(published.len(), 2, "{database:?}");
+            for (event, stored) in published.iter() {
+                // The event is the stored row, which existed when it was
+                // published.
+                assert_eq!(stored.as_slice(), std::slice::from_ref(event));
+            }
+            let all = storage.audit_page(10, None).await.unwrap();
+            assert_eq!(all.len(), 2);
+            assert_eq!(published[0].0, all[1]);
+            assert_eq!(published[1].0, all[0]);
+            assert_eq!(published[0].0.action, "organization.create");
+            assert_eq!(published[0].0.target_id, "acme");
+            assert_eq!(published[0].0.fields, ["routes"]);
+            assert_eq!(published[1].0.actor, "ci");
+        }
+    }
 }

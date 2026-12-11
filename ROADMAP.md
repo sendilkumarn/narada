@@ -66,14 +66,15 @@ of version 0.1.0.
 - Security hardening (timeouts, connection limit, admin throttling) and compatibility testing
 - Reproducible benchmarks
 
-## Milestone 11 — Distributed deployment (implemented, in review)
+## Milestone 11 — Distributed deployment (implemented)
 
 - PostgreSQL storage with catalog propagation between nodes
 - Cluster-wide rate, concurrency, budget, and quota enforcement
 - Horizontal scaling and high availability (node registry, readiness, deployment guide)
 
-## Milestone 12 — Extensibility
+## Milestone 12 — Extensibility (implemented, in review)
 
-- Provider extension mechanisms and plugin architecture
-- Potential WebAssembly integration
-- Advanced routing and ecosystem integrations
+- Custom OpenAI- and Anthropic-compatible providers from configuration
+- Routing strategies, deployment tags, and tenant and header routing rules
+- Sandboxed WebAssembly request and response hooks (optional `wasm` feature)
+- Signed usage and audit webhooks

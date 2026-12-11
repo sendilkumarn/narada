@@ -205,6 +205,88 @@ async fn organizations_teams_and_keys_are_managed_through_the_api() {
 }
 
 #[tokio::test]
+async fn alias_strategies_tags_and_rules_round_trip_through_the_api() {
+    for harness in Harness::all(false).await {
+        let body = json!({
+            "strategy": "cost",
+            "deployments": [
+                {"provider": "openai", "model": "gpt-a", "tags": ["eu", "premium"]},
+                {"provider": "openai", "model": "gpt-b"},
+            ],
+            "rules": [
+                {
+                    "when": {
+                        "organization": ["acme"],
+                        "header": {"name": "x-narada-route-tier", "values": ["gold"]},
+                    },
+                    "require_tags": ["premium"],
+                },
+                {"when": {"key_id": ["k.1"]}, "require_tags": ["eu"]},
+            ],
+        });
+        let created = harness.put("/admin/v1/models/fast", body.clone()).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.text);
+        assert_eq!(created.body["strategy"], "cost");
+        assert_eq!(
+            created.body["deployments"],
+            json!([
+                {"provider": "openai", "model": "gpt-a", "priority": 0, "weight": 1,
+                 "tags": ["eu", "premium"]},
+                {"provider": "openai", "model": "gpt-b", "priority": 0, "weight": 1},
+            ])
+        );
+        assert_eq!(created.body["rules"], body["rules"]);
+        let fetched = harness.get("/admin/v1/models/fast").await;
+        assert_eq!(fetched.body, created.body);
+        // Resending the response body is accepted unchanged.
+        let mut resent = created.body.clone();
+        let resent = resent.as_object_mut().unwrap();
+        resent.remove("created_at");
+        resent.remove("updated_at");
+        let replaced = harness
+            .put("/admin/v1/models/fast", Value::Object(resent.clone()))
+            .await;
+        assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.text);
+        assert_eq!(replaced.body["rules"], body["rules"]);
+
+        // Defaults are explicit in responses.
+        let plain = harness
+            .put(
+                "/admin/v1/models/plain",
+                json!({"deployments": [{"provider": "openai", "model": "gpt-a"}]}),
+            )
+            .await;
+        assert_eq!(plain.body["strategy"], "priority");
+        assert_eq!(plain.body["rules"], json!([]));
+
+        let invalid = harness
+            .put(
+                "/admin/v1/models/fast",
+                json!({
+                    "deployments": [{"provider": "openai", "model": "gpt-a"}],
+                    "rules": [{"when": {"header": {"name": "x-tier-sentinel", "values": ["v"]}},
+                               "require_tags": ["eu"]}],
+                }),
+            )
+            .await;
+        assert_error(
+            &invalid,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+        );
+        assert!(
+            invalid.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("invalid rules[0].when.header.name"),
+            "{}",
+            invalid.text
+        );
+        assert!(!invalid.text.contains("sentinel"));
+    }
+}
+
+#[tokio::test]
 async fn models_and_pricing_are_managed_through_the_api() {
     for harness in Harness::all(false).await {
         let deployments = json!([{"provider": "openai", "model": "gpt-a", "weight": 2}]);

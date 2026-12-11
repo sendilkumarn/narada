@@ -43,9 +43,10 @@ keys are unrestricted. Virtual keys belong to teams in organizations and carry
 route and model permissions. Virtual keys, teams, and organizations may carry
 rate, concurrency, budget, and token-quota limits (see below); static keys are
 never limited. Persistent storage is optional (see below). Static gateway keys and the
-configured provider keys (`NARADA_OPENAI_API_KEY` and
-`NARADA_ANTHROPIC_API_KEY`) are held in memory from environment variables and
-omitted from logs, errors, and debug output.
+configured provider keys (`NARADA_OPENAI_API_KEY`,
+`NARADA_ANTHROPIC_API_KEY`, and each custom provider's
+`NARADA_PROVIDER_<NAME>_API_KEY`) are held in memory from environment variables
+and omitted from logs, errors, and debug output.
 
 Virtual keys are stored in configuration only as SHA-256 hashes, and Narada
 never holds their key material. The hash is unsalted, which is acceptable
@@ -83,6 +84,16 @@ Plain `http://` values for `providers.openai.base_url` and
 `providers.anthropic.base_url` are accepted for local providers and testing,
 but send the provider API key unencrypted. Use `https://` for any non-local
 upstream.
+
+Custom providers (`[providers.custom.<name>]`) accept `https://` base URLs,
+or `http://` only for loopback hosts. Their keys come only from the
+environment and are never stored in the database. Their static `headers` are
+meant for non-secret values: they live in the configuration file and appear in
+every request to that provider, so do not put credentials there. Narada never
+logs header values, URLs, or keys of custom providers; startup logs name only
+the provider, its dialect, and whether it is enabled. A custom provider
+receives the same request content as a built-in provider, so declare only
+endpoints you trust with prompts and completions.
 
 ## Usage events and the usage file
 
@@ -162,6 +173,39 @@ usage that exceeds its estimate. Static keys bypass every limit.
 Rejections log only the request ID, key ID, the level that rejected, and the
 limit code. Configured limit values and counters are not logged at `info`, and
 limit responses do not reveal them.
+
+## Webhooks
+
+Webhooks send usage events (identifiers, models, token counts, and costs) and
+audit events (actors, actions, targets, and field names) to the configured
+URLs. They never contain prompts, completions, or key material, but they reveal
+tenant activity and spend, so send them only to receivers you control. URLs
+must be `https`, except `http` to a loopback host for local receivers and
+testing. Narada never logs webhook URLs, secrets, or response bodies.
+
+Each delivery is signed with HMAC-SHA256 over `<timestamp>.<body>`, keyed with
+the webhook's secret, which is read only from
+`NARADA_WEBHOOK_<NAME>_SECRET` and is never accepted in the configuration
+file. Use a random secret of at least 32 characters (for example
+`openssl rand -hex 32`), give each webhook its own, and rotate it by changing
+the variable and restarting while the receiver briefly accepts both values.
+Receivers should:
+
+- verify the signature over the raw request body bytes before parsing, with a
+  constant-time comparison, and reject requests without a valid `v1=`
+  signature;
+- reject timestamps outside a replay window (5 minutes is a reasonable
+  default; keep clocks synchronized). The timestamp is set on every attempt,
+  so retries stay inside the window;
+- remember recently seen `narada-webhook-id` values for at least the replay
+  window and ignore repeats. Delivery is at least once, so a retry of an
+  accepted batch can arrive again, and a captured request can be replayed
+  within the window.
+
+Webhook queues are bounded and in memory. Events are dropped, counted, and
+logged when a queue is full, when a receiver rejects a batch, when retries run
+out, or at the shutdown deadline, and are lost on a crash. Do not treat
+webhook deliveries as a complete record; reconcile with the usage API.
 
 ## Threat model
 
@@ -290,6 +334,49 @@ Serve it only to trusted operators on trusted machines. When it is reachable
 remotely, put TLS in front of the admin listener, because the key is sent as a
 bearer token on every call. Do not open the dashboard on a shared or
 unmanaged browser.
+
+### WebAssembly plugins
+
+Plugins exist only in binaries built with the `wasm` feature, including the
+Docker image. A configured plugin is code that the operator chose to run on
+every request. Narada sandboxes what a plugin can do, but it trusts the plugin
+with the data the plugin sees.
+
+- **What a plugin sees:** request and response bodies, including prompts,
+  completions, and tool arguments. It also sees the route, the model and
+  alias, and the caller's organization, team, and key identifiers. It never
+  sees headers, gateway keys, provider credentials, or URLs.
+- **What a plugin controls:** a plugin can deny a request or a response with a
+  4xx status and a message of up to 512 bytes that the client receives. It can
+  also replace a request or response body. A replaced request goes through
+  key model permissions, alias resolution, limits, and translation validation
+  like a client's request, so a plugin cannot widen a key's access. A plugin
+  can steer a request to any model that the key may use. A replaced response
+  is what metering reads, so a plugin can change the recorded usage of
+  responses it replaces. When a plugin denies a response, Narada still meters
+  the upstream usage.
+- **Isolation:** plugins are core WebAssembly modules with no imports, so they
+  have no WASI, network, filesystem, clock, randomness, or host functions.
+  Narada rejects a module with any import at startup. Each call gets a fresh
+  instance, so no state survives between calls or tenants. Fuel, a
+  linear-memory cap, and an epoch deadline bound each call. A semaphore sized
+  to the CPU count bounds concurrent calls, which run on the blocking thread
+  pool and not on the async runtime. The isolation relies on wasmtime and
+  Cranelift. Narada enables only the runtime and compiler, without WASI, the
+  component model, garbage collection, or a compilation cache. Keep the
+  dependency current with its security releases.
+- **Availability:** a plugin adds latency to every request it applies to,
+  up to `timeout_millis` and the wait for an execution slot. A slow plugin can
+  queue requests behind the CPU-sized semaphore. With `failure = "deny"`, a
+  broken plugin fails requests closed with `502 plugin_failed`. With
+  `"allow"`, it fails open, and the policy it enforces is skipped.
+- **Supply chain:** review plugin source as you would any code that handles
+  prompts. Build plugins reproducibly, and pin each module with `sha256` so
+  that a modified file stops startup. Protect the module files and the
+  configuration from writes by other users.
+- **Logs:** Narada logs plugin failures with the plugin name and failure kind,
+  and denials with the plugin name and status. Narada never logs bodies, plugin
+  input or output, or deny codes and messages.
 
 ### Out of scope
 

@@ -2,8 +2,12 @@ use std::collections::HashSet;
 
 use axum::http::{HeaderMap, HeaderName, header};
 
+use crate::routing::rules::is_control_header;
+
 pub(super) const UPSTREAM_REQUEST_ID_HEADER: &str = "x-upstream-request-id";
 
+/// Copies the `allowed` headers that are not hop-by-hop. Narada control
+/// headers (`x-narada-*`) are never copied, whatever `allowed` says.
 pub(super) fn forward_headers(
     headers: &HeaderMap,
     hop_by_hop: &HashSet<HeaderName>,
@@ -11,7 +15,8 @@ pub(super) fn forward_headers(
 ) -> HeaderMap {
     let mut forwarded = HeaderMap::new();
     for (name, value) in headers {
-        if allowed(name.as_str()) && !hop_by_hop.contains(name) {
+        if allowed(name.as_str()) && !hop_by_hop.contains(name) && !is_control_header(name.as_str())
+        {
             forwarded.append(name.clone(), value.clone());
         }
     }
@@ -86,6 +91,17 @@ mod tests {
         let forwarded = forward_headers(&headers, &hop_by_hop, |name| {
             matches!(name, "content-type" | "x-example" | "accept")
         });
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[header::ACCEPT], "application/json");
+    }
+
+    #[test]
+    fn never_copies_narada_control_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-narada-route-tier", HeaderValue::from_static("gold"));
+        headers.insert("x-narada-other", HeaderValue::from_static("value"));
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        let forwarded = forward_headers(&headers, &HashSet::new(), |_| true);
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded[header::ACCEPT], "application/json");
     }

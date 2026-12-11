@@ -1,5 +1,14 @@
+mod custom;
+
+pub(crate) use custom::CustomProviderConfig;
+mod plugins;
+
+#[cfg(any(test, feature = "wasm"))]
+pub(crate) use plugins::FailurePolicy;
+pub(crate) use plugins::PluginConfig;
+
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env::{self, VarError},
     fmt, fs, io, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -17,10 +26,12 @@ use thiserror::Error;
 use crate::{
     access::keys::{self, Digest},
     catalog::{
-        Catalog, DeploymentProvider,
+        Catalog,
         spec::{CatalogSpec, ModelSpec, OrganizationSpec, PricingSpec},
         validate::{TENANT_ID_EXPECTED, valid_tenancy_id},
     },
+    providers::{capabilities::Provider, registry::Registry},
+    webhooks::{self, FileWebhook, WebhookConfig},
 };
 
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
@@ -63,6 +74,10 @@ pub(crate) struct Config {
     admin: AdminConfig,
     pub(crate) telemetry: TelemetryConfig,
     catalog: Catalog,
+    /// `[[webhooks]]`, each with its secret from the environment.
+    pub(crate) webhooks: Vec<WebhookConfig>,
+    /// WebAssembly plugins, in the order they run.
+    pub(crate) plugins: Vec<PluginConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -82,6 +97,8 @@ struct FileConfig {
     models: Vec<ModelSpec>,
     organizations: Vec<OrganizationSpec>,
     pricing: Vec<PricingSpec>,
+    webhooks: Vec<FileWebhook>,
+    plugins: Vec<plugins::PluginSpec>,
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
@@ -1180,6 +1197,8 @@ pub(crate) struct ProvidersConfig {
     pub(crate) openai: ProviderConfig,
     #[serde(deserialize_with = "ProviderConfig::deserialize_anthropic")]
     pub(crate) anthropic: ProviderConfig,
+    /// Custom providers by name, in name order (Milestone 12).
+    pub(crate) custom: BTreeMap<String, custom::CustomProviderConfig>,
 }
 
 impl Default for ProvidersConfig {
@@ -1187,21 +1206,23 @@ impl Default for ProvidersConfig {
         Self {
             openai: ProviderConfig::default(),
             anthropic: ProviderConfig {
-                provider: Provider::Anthropic,
+                provider: BuiltIn::Anthropic,
                 ..ProviderConfig::default()
             },
+            custom: BTreeMap::new(),
         }
     }
 }
 
+/// A built-in provider's settings table.
 #[derive(Clone, Copy, Debug, Default)]
-enum Provider {
+enum BuiltIn {
     #[default]
     OpenAi,
     Anthropic,
 }
 
-impl Provider {
+impl BuiltIn {
     fn default_base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
@@ -1280,7 +1301,7 @@ const ANTHROPIC_SETTINGS: ProviderSettings =
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProviderConfig {
     #[serde(skip)]
-    provider: Provider,
+    provider: BuiltIn,
     base_url: Option<String>,
     #[serde(skip)]
     api_key: Option<Secret>,
@@ -1293,7 +1314,7 @@ pub(crate) struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            provider: Provider::OpenAi,
+            provider: BuiltIn::OpenAi,
             base_url: None,
             api_key: None,
             connect_timeout_seconds: 10,
@@ -1309,7 +1330,7 @@ impl ProviderConfig {
         deserializer: D,
     ) -> Result<Self, D::Error> {
         Ok(Self {
-            provider: Provider::Anthropic,
+            provider: BuiltIn::Anthropic,
             ..Self::deserialize(deserializer)?
         })
     }
@@ -1604,6 +1625,22 @@ pub(crate) enum ConfigError {
         path: String,
         expected: &'static str,
     },
+    /// An environment variable whose name depends on configuration, such
+    /// as a webhook secret, is invalid. Never holds the value.
+    #[error("invalid value for {name}; expected {expected}")]
+    InvalidNamedEnv {
+        name: String,
+        expected: &'static str,
+    },
+    /// A required environment variable is not set.
+    #[error("missing {name}; expected {expected}")]
+    MissingEnv {
+        name: String,
+        expected: &'static str,
+    },
+    /// A secret was written in the file; it belongs in the environment.
+    #[error("invalid {path}; secrets are not read from the file, set {name} in the environment")]
+    EnvOnly { path: String, name: String },
 }
 
 impl Config {
@@ -1648,11 +1685,38 @@ impl Config {
             .enablement(&self.gateway, self.gateway_access_without_static_keys())
     }
 
-    pub(crate) fn enablement(&self, provider: DeploymentProvider) -> ProviderEnablement {
+    /// The enablement of a configured provider. A provider the
+    /// configuration does not define is disabled.
+    pub(crate) fn enablement(&self, provider: Provider) -> ProviderEnablement {
         match provider {
-            DeploymentProvider::OpenAi => self.openai_enablement(),
-            DeploymentProvider::Anthropic => self.anthropic_enablement(),
+            Provider::OpenAi => self.openai_enablement(),
+            Provider::Anthropic => self.anthropic_enablement(),
+            _ => match self.providers.custom.get(provider.name()) {
+                Some(custom) => custom.enablement(
+                    provider.name(),
+                    !self.gateway.api_keys.is_empty() || self.gateway_access_without_static_keys(),
+                ),
+                None => ProviderEnablement::Disabled {
+                    missing_settings: "providers.custom",
+                },
+            },
         }
+    }
+
+    /// The built-in and custom providers this configuration defines.
+    pub(crate) fn provider_registry(&self) -> Registry {
+        custom::registry(&self.providers.custom)
+    }
+
+    /// The custom providers with their settings, in name order.
+    pub(crate) fn custom_providers(
+        &self,
+    ) -> impl Iterator<Item = (Provider, &custom::CustomProviderConfig)> {
+        let registry = self.provider_registry();
+        self.providers
+            .custom
+            .iter()
+            .filter_map(move |(name, settings)| Some((registry.get(name)?, settings)))
     }
 
     /// Checks the rules that apply only to `serve`, so that `narada db
@@ -1813,11 +1877,13 @@ impl Config {
         )?;
         config.providers.openai.apply_env_overrides(&lookup)?;
         config.providers.anthropic.apply_env_overrides(&lookup)?;
+        custom::load_credentials(&mut config.providers.custom, &lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
         config.metering.apply_env_overrides(&lookup)?;
         config.limits.apply_env_overrides(&lookup)?;
         config.storage.apply_env_overrides(&lookup)?;
+        webhooks::config::resolve(&mut config.webhooks, &lookup, config.storage.is_enabled())?;
         config.cluster.apply_env_overrides(&lookup)?;
         apply_override(
             &mut config.admin.host,
@@ -1866,7 +1932,7 @@ impl Config {
     }
 
     fn parse_file(path: &Path, input: &str) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(input).map_err(|error| {
+        let mut file: FileConfig = toml::from_str(input).map_err(|error| {
             // TOML diagnostics can include source lines and invalid values.
             let prefix = error
                 .span()
@@ -1887,13 +1953,18 @@ impl Config {
         })?;
 
         let admin = file.admin.validate()?;
-        let catalog = Catalog::from_spec(
+        // Deployments and prices may name the custom providers.
+        custom::validate(&mut file.providers.custom)?;
+        let webhooks = webhooks::config::from_file(file.webhooks)?;
+        let plugins = plugins::validate(file.plugins)?;
+        let catalog = Catalog::from_spec_with(
             CatalogSpec {
                 organizations: file.organizations,
                 models: file.models,
                 pricing: file.pricing,
             },
             "",
+            &custom::registry(&file.providers.custom),
         )?;
         Ok(Self {
             server: file.server,
@@ -1908,6 +1979,8 @@ impl Config {
             admin,
             telemetry: file.telemetry,
             catalog,
+            webhooks,
+            plugins,
             ..Self::default()
         })
     }
@@ -2200,7 +2273,9 @@ mod tests {
             "NARADA_GATEWAY_API_KEYS",
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
+            "NARADA_PROVIDER_GROQ_API_KEY",
             "NARADA_TELEMETRY_OTLP_HEADERS",
+            "NARADA_WEBHOOK_BILLING_SECRET",
             "NARADA_STORAGE_POSTGRES_URL",
         ];
         let default_names = [
@@ -2619,14 +2694,53 @@ mod tests {
         let [first, second] = alias.deployments() else {
             panic!("expected two deployments");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), "claude-haiku-5-5");
         assert_eq!(first.priority(), 0);
         assert_eq!(first.weight(), 3);
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "gpt-5-mini");
         assert_eq!(second.priority(), 1);
         assert_eq!(second.weight(), 1);
+        assert_eq!(
+            alias.strategy(),
+            crate::routing::strategy::Strategy::Priority
+        );
+        assert_eq!(first.tags(), ["eu"]);
+        assert!(second.tags().is_empty());
+        let [rule] = alias.rules() else {
+            panic!("expected one rule");
+        };
+        assert_eq!(
+            rule.organizations.as_deref(),
+            Some(&["acme".to_owned()][..])
+        );
+        assert_eq!(
+            rule.header.as_ref().map(|header| header.name.as_str()),
+            Some("x-narada-route-region")
+        );
+        assert_eq!(rule.require_tags, ["eu"]);
+    }
+
+    #[test]
+    fn custom_provider_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [providers.custom.groq]");
+        let config = load_file(
+            "custom-provider-example",
+            &input,
+            env_from(&[
+                ("NARADA_GATEWAY_API_KEYS", "replace-me-with-a-16-char-key"),
+                ("NARADA_PROVIDER_GROQ_API_KEY", "replace-me"),
+            ]),
+        )
+        .unwrap();
+        let [(groq, settings)] = config.custom_providers().collect::<Vec<_>>()[..] else {
+            panic!("expected one custom provider");
+        };
+        assert_eq!(groq.name(), "groq");
+        assert_eq!(settings.base_url(), "https://api.groq.com/openai/v1");
+        assert_eq!(settings.headers().len(), 1);
+        assert_eq!(config.enablement(groq), ProviderEnablement::Enabled);
     }
 
     /// Returns the example file with the commented block that starts at
@@ -4417,7 +4531,7 @@ mod tests {
         let [entry] = config.catalog().pricing() else {
             panic!("expected one pricing entry");
         };
-        assert_eq!(entry.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(entry.provider(), Provider::OpenAi);
         assert_eq!(entry.model(), "gpt-5-mini*");
         assert_eq!(
             unix_seconds(Some(entry.effective_from())),
@@ -4457,7 +4571,7 @@ mod tests {
         let [first, second, third] = config.catalog().pricing() else {
             panic!("expected three pricing entries");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), longest_model);
         assert_eq!(first.effective_from(), SystemTime::UNIX_EPOCH);
         assert_eq!(
@@ -4469,7 +4583,7 @@ mod tests {
             ),
             (1_000_000, 2_000_000, 0, 1_000_000_000_000)
         );
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "*");
         assert_eq!(
             unix_seconds(Some(second.effective_from())),
@@ -5960,7 +6074,7 @@ mod tests {
         let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
         let config = load_file("storage-enablement", storage, env_from(&[openai])).unwrap();
         assert_eq!(config.openai_enablement(), Enabled);
-        assert_eq!(config.enablement(DeploymentProvider::OpenAi), Enabled);
+        assert_eq!(config.enablement(Provider::OpenAi), Enabled);
         // Provider credentials are still required, and named alone.
         assert_eq!(
             config.anthropic_enablement(),
@@ -5969,7 +6083,7 @@ mod tests {
             }
         );
         assert_eq!(
-            config.enablement(DeploymentProvider::Anthropic),
+            config.enablement(Provider::Anthropic),
             config.anthropic_enablement()
         );
 
@@ -5997,5 +6111,287 @@ mod tests {
         let catalog = config.take_catalog();
         assert_eq!(catalog.organizations().len(), 1);
         assert!(config.catalog().is_empty());
+    }
+
+    const WEBHOOK_SECRET: &str = "webhook-secret-sentinel-0123456789abcdef";
+
+    fn webhook_toml(name: &str, extra: &str) -> String {
+        format!(
+            "[[webhooks]]\nname = '{name}'\nurl = 'https://hooks.example.com/{name}'\n\
+             events = ['usage']\n{extra}\n"
+        )
+    }
+
+    fn webhook_env(name: &str) -> Result<String, VarError> {
+        if name.starts_with("NARADA_WEBHOOK_") {
+            Ok(WEBHOOK_SECRET.to_owned())
+        } else {
+            Err(VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn webhook_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [[webhooks]]");
+        assert!(input.contains("\n[[webhooks]]\n"));
+        let error = load_file("webhook-example-missing", &input, no_env).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "missing NARADA_WEBHOOK_BILLING_SECRET; expected a webhook signing secret of 32 \
+             to 1024 visible ASCII characters"
+        );
+        let config = load_file("webhook-example", &input, webhook_env).unwrap();
+        let [webhook] = config.webhooks.as_slice() else {
+            panic!("expected one webhook");
+        };
+        assert_eq!(&*webhook.name, "billing");
+        assert_eq!(webhook.url, "https://billing.example.com/narada");
+        assert_eq!(webhook.events, [webhooks::EventKind::Usage]);
+        assert_eq!(webhook.secret.as_ref().unwrap().expose(), WEBHOOK_SECRET);
+        // The example states the defaults.
+        let defaults = &load_file(
+            "webhook-defaults",
+            &webhook_toml("billing", ""),
+            webhook_env,
+        )
+        .unwrap()
+        .webhooks[0];
+        assert_eq!(
+            (
+                webhook.batch_max_events,
+                webhook.flush,
+                webhook.queue_capacity,
+                webhook.max_retries,
+                webhook.timeout
+            ),
+            (
+                defaults.batch_max_events,
+                defaults.flush,
+                defaults.queue_capacity,
+                defaults.max_retries,
+                defaults.timeout
+            )
+        );
+        assert_eq!(
+            (
+                defaults.batch_max_events,
+                defaults.flush,
+                defaults.queue_capacity,
+                defaults.max_retries,
+                defaults.timeout
+            ),
+            (
+                100,
+                Duration::from_secs(1),
+                10_000,
+                5,
+                Duration::from_secs(10)
+            )
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(WEBHOOK_SECRET));
+        assert!(!debug.contains("billing.example.com"));
+    }
+
+    #[test]
+    fn webhooks_accept_inclusive_bounds() {
+        let mut input = webhook_toml(
+            "a",
+            "batch_max_events = 1\nflush_millis = 50\nqueue_capacity = 1\n\
+             max_retries = 0\ntimeout_seconds = 1",
+        );
+        input.push_str(&webhook_toml(
+            &format!("b{}", "_9".repeat(15) + "z"),
+            "batch_max_events = 1000\nflush_millis = 60000\nqueue_capacity = 1000000\n\
+             max_retries = 20\ntimeout_seconds = 300",
+        ));
+        for index in 0..6 {
+            input.push_str(&webhook_toml(&format!("w{index}"), ""));
+        }
+        let config = load_file("webhook-bounds", &input, webhook_env).unwrap();
+        assert_eq!(config.webhooks.len(), 8);
+        assert_eq!(config.webhooks[1].name.len(), 32);
+        assert_eq!(config.webhooks[1].timeout, Duration::from_secs(300));
+
+        input.push_str(&webhook_toml("w9", ""));
+        let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: at most 8 webhooks may be configured"
+        );
+    }
+
+    #[test]
+    fn webhook_entries_report_the_indexed_field_without_values() {
+        let url = "a URL";
+        for (input, path, expected, sentinel) in [
+            (
+                webhook_toml("Billing_Sentinel", ""),
+                "webhooks[0].name",
+                webhooks::config::NAME_EXPECTED,
+                "Billing_Sentinel",
+            ),
+            (
+                webhook_toml("x", "") + &webhook_toml("x", ""),
+                "webhooks[1].name",
+                "a name unique among webhooks",
+                "unique-sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'http://hooks-sentinel.example.com/'\n\
+                 events = ['usage']\n"
+                    .to_owned(),
+                "webhooks[0].url",
+                url,
+                "hooks-sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/?token=sentinel'\n\
+                 events = ['usage']\n"
+                    .to_owned(),
+                "webhooks[0].url",
+                url,
+                "sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\nevents = []\n"
+                    .to_owned(),
+                "webhooks[0].events",
+                "a nonempty list of unique events: \"usage\" or \"audit\"",
+                "sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\n\
+                 events = ['usage', 'usage']\n"
+                    .to_owned(),
+                "webhooks[0].events",
+                "a nonempty list of unique events: \"usage\" or \"audit\"",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "batch_max_events = 1001"),
+                "webhooks[0].batch_max_events",
+                "an integer from 1 to 1000",
+                "1001",
+            ),
+            (
+                webhook_toml("a", "batch_max_events = 0"),
+                "webhooks[0].batch_max_events",
+                "an integer from 1 to 1000",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "flush_millis = 49"),
+                "webhooks[0].flush_millis",
+                "an integer from 50 to 60000",
+                "49",
+            ),
+            (
+                webhook_toml("a", "flush_millis = 60001"),
+                "webhooks[0].flush_millis",
+                "an integer from 50 to 60000",
+                "60001",
+            ),
+            (
+                webhook_toml("a", "queue_capacity = 0"),
+                "webhooks[0].queue_capacity",
+                "an integer from 1 to 1000000",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "queue_capacity = 1000001"),
+                "webhooks[0].queue_capacity",
+                "an integer from 1 to 1000000",
+                "1000001",
+            ),
+            (
+                webhook_toml("a", "max_retries = 21"),
+                "webhooks[0].max_retries",
+                "an integer from 0 to 20",
+                "21",
+            ),
+            (
+                webhook_toml("a", "timeout_seconds = 0"),
+                "webhooks[0].timeout_seconds",
+                "an integer from 1 to 300",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "timeout_seconds = 301"),
+                "webhooks[0].timeout_seconds",
+                "an integer from 1 to 300",
+                "301",
+            ),
+        ] {
+            let expected = if expected == url {
+                "an absolute https URL, or an http URL with a loopback host, with a host and \
+                 without user info, query, or fragment"
+            } else {
+                expected
+            };
+            assert_invalid_entry(&input, path, expected, sentinel);
+        }
+        // Unknown fields and event names are TOML errors without values.
+        for input in [
+            webhook_toml("a", "headers_sentinel = 1"),
+            "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\n\
+             events = ['sentinel']\n"
+                .to_owned(),
+            "[[webhooks]]\nname = 'a'\nevents = ['usage']\n".to_owned(),
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "sentinel");
+        }
+    }
+
+    #[test]
+    fn webhook_secrets_come_only_from_the_environment() {
+        let input = webhook_toml("billing", "secret = 'toml-secret-sentinel'");
+        let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid webhooks[0].secret; secrets are not read from the file, set \
+             NARADA_WEBHOOK_BILLING_SECRET in the environment"
+        );
+        assert_omits_value(&error, "toml-secret-sentinel");
+
+        let input = webhook_toml("bill_2", "");
+        for value in [
+            "short-secret-sentinel".to_owned(),
+            format!("{}\u{1}", "s".repeat(40)),
+            "secret sentinel with spaces in it, long enough".to_owned(),
+            "x".repeat(1025),
+        ] {
+            let pairs = [("NARADA_WEBHOOK_BILL_2_SECRET", value.as_str())];
+            let error = load_file("webhook-secret", &input, env_from(&pairs)).unwrap_err();
+            assert!(matches!(
+                &error,
+                ConfigError::InvalidNamedEnv { name, .. } if name == "NARADA_WEBHOOK_BILL_2_SECRET"
+            ));
+            assert_omits_value(&error, &value);
+        }
+        for value in ["s".repeat(32), "~".repeat(1024)] {
+            let pairs = [("NARADA_WEBHOOK_BILL_2_SECRET", value.as_str())];
+            let config = load_file("webhook-secret-ok", &input, env_from(&pairs)).unwrap();
+            assert_eq!(config.webhooks[0].secret.as_ref().unwrap().expose(), value);
+        }
+    }
+
+    #[test]
+    fn audit_webhooks_require_storage() {
+        let input = "[[webhooks]]\nname = 'audit'\nurl = 'http://127.0.0.1:8080/hook'\n\
+                     events = ['usage', 'audit']\n";
+        let error = load_file("webhook-audit", input, webhook_env).unwrap_err();
+        assert!(matches!(
+            &error,
+            ConfigError::InvalidEntry { path, .. } if path == "webhooks[0].events"
+        ));
+        let with_storage = |name: &str| match name {
+            "NARADA_STORAGE_SQLITE_PATH" => Ok("/var/lib/narada/narada.db".to_owned()),
+            name => webhook_env(name),
+        };
+        let config = load_file("webhook-audit-storage", input, with_storage).unwrap();
+        assert!(config.webhooks[0].wants(webhooks::EventKind::Audit));
     }
 }

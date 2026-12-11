@@ -185,20 +185,21 @@ mod tests {
         catalog::{EntityError, spec::OrganizationSpec},
         config::ProviderEnablement,
         control::{
-            AdminKeys,
+            AdminKeys, AuditPublisher,
             rows::{self, Stored},
             snapshot::{Live, Snapshot},
         },
         observability::metrics::{Metrics, value},
+        providers::registry::Registry,
         routing::breaker::BreakerSettings,
-        storage::{Settings, testing::Schema},
+        storage::{Settings, audit::AuditEvent, testing::Schema},
     };
 
     /// A node's management service on `schema`, as the server builds it.
     async fn node(schema: &Schema) -> (Arc<Control>, Live, Arc<Metrics>) {
         let storage = schema.open(Settings::default()).await;
         let loaded = storage.load_catalog().await.unwrap();
-        let mut stored: Stored = rows::load(loaded.rows).unwrap();
+        let mut stored: Stored = rows::load(loaded.rows, &Registry::default()).unwrap();
         stored.version = loaded.version;
         let breaker = BreakerSettings {
             failure_threshold: 1,
@@ -211,10 +212,35 @@ mod tests {
             live.clone(),
             stored,
             AdminKeys::from_tokens(&[]),
+            Registry::default(),
             |_| ProviderEnablement::Enabled,
             Arc::clone(&metrics),
         ));
         (control, live, metrics)
+    }
+
+    /// Collects the actions of published audit events.
+    #[derive(Default)]
+    struct Published(std::sync::Mutex<Vec<String>>);
+
+    impl AuditPublisher for Published {
+        fn publish(&self, event: &AuditEvent) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}", event.action, event.target_id));
+        }
+    }
+
+    /// A node like [`node`] whose committed changes are published to the
+    /// returned collector.
+    async fn publishing_node(schema: &Schema) -> (Arc<Control>, Live, Arc<Published>) {
+        let (control, live, _) = node(schema).await;
+        let published = Arc::new(Published::default());
+        let control = Arc::into_inner(control)
+            .unwrap()
+            .with_audit_publisher(Arc::clone(&published) as Arc<dyn AuditPublisher>);
+        (Arc::new(control), live, published)
     }
 
     fn organization(id: &str) -> OrganizationSpec {
@@ -336,6 +362,29 @@ mod tests {
         // Both stored the rows once, with one audit row each.
         let audit = a.storage().audit_page(500, None).await.unwrap();
         assert_eq!(audit.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_the_changing_node_publishes_audit_events() {
+        let Some(schema) = Schema::create().await else {
+            return;
+        };
+        let (a, a_live, a_published) = publishing_node(&schema).await;
+        let (b, b_live, b_published) = publishing_node(&schema).await;
+        a.create_organization(Arc::from("ops"), organization("acme"))
+            .await
+            .unwrap();
+        // b is stale: it reloads a's change, retries, and publishes only its
+        // own committed change, once.
+        b.create_organization(Arc::from("ops"), organization("beta"))
+            .await
+            .unwrap();
+        assert_eq!(ids(&b_live), ["acme", "beta"]);
+        // a reloads b's change without publishing it.
+        assert!(a.reload(ReloadTrigger::Poll, None).await.unwrap());
+        assert_eq!(ids(&a_live), ["acme", "beta"]);
+        assert_eq!(*a_published.0.lock().unwrap(), ["organization.create:acme"]);
+        assert_eq!(*b_published.0.lock().unwrap(), ["organization.create:beta"]);
     }
 
     #[tokio::test]

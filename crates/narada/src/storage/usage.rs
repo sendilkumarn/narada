@@ -59,6 +59,9 @@ pub(crate) struct UsageRecord {
     pub(crate) cache_write_tokens: Option<i64>,
     pub(crate) cost_picodollars: Option<i64>,
     pub(crate) pricing_version: Option<i64>,
+    /// The applied routing rule (Milestone 12); `None` when no rule applied
+    /// or the event predates rules.
+    pub(crate) rule: Option<i32>,
 }
 
 impl From<&UsageEvent> for UsageRecord {
@@ -90,6 +93,9 @@ impl From<&UsageEvent> for UsageRecord {
             cache_write_tokens: usage.map(|usage| saturate(usage.cache_write_tokens)),
             cost_picodollars: event.cost.and_then(|cost| i64::try_from(cost).ok()),
             pricing_version: event.pricing_version.map(millis),
+            // Rule indexes beyond `i32::MAX` cannot occur (rules are bounded
+            // by configuration) and are stored as unknown.
+            rule: event.rule.and_then(|rule| i32::try_from(rule).ok()),
         }
     }
 }

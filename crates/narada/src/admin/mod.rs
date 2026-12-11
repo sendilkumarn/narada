@@ -21,6 +21,9 @@ mod query;
 mod status;
 mod throttle;
 
+/// An audit event as `GET /admin/v1/audit` shows it.
+pub(crate) use json::audit_event as audit_json;
+
 use std::sync::Arc;
 
 use axum::{
@@ -82,6 +85,8 @@ pub(crate) struct Admin {
     pub(crate) metrics_public: bool,
     /// The enabled inference providers.
     pub(crate) providers: Vec<Provider>,
+    /// The custom providers and whether each is enabled.
+    pub(crate) custom_providers: Vec<(Provider, bool)>,
 }
 
 /// The state of authentication, status, and metrics.
@@ -95,6 +100,7 @@ pub(crate) struct Shared {
     control: Option<Arc<Control>>,
     cluster: Option<Node>,
     providers: Vec<Provider>,
+    custom_providers: Vec<(Provider, bool)>,
 }
 
 /// The admin router. Binding and serving are the server's.
@@ -107,6 +113,7 @@ pub(crate) fn router(admin: Admin) -> Router {
         metrics,
         metrics_public,
         providers,
+        custom_providers,
     } = admin;
     let shared = Arc::new(Shared {
         keys,
@@ -117,6 +124,7 @@ pub(crate) fn router(admin: Admin) -> Router {
         control: control.clone(),
         cluster,
         providers,
+        custom_providers,
     });
     let metrics_route = Router::new().route(
         "/metrics",

@@ -3,7 +3,7 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 11 implemented on this branch, in
+> **Status: early development (Milestone 12 implemented on this branch, in
 > review).** Narada provides native OpenAI Chat Completions and Anthropic
 > Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
 > routing with aliases, weighted and priority selection, retries, fallbacks,
@@ -23,7 +23,10 @@
 > tests, and a reproducible benchmark harness. Milestone 11 adds PostgreSQL
 > storage for running several nodes behind a load balancer, with catalog
 > changes propagated between nodes and limits, budgets, and quotas enforced
-> across the cluster. See the [roadmap](ROADMAP.md).
+> across the cluster. Milestone 12 adds custom OpenAI- and
+> Anthropic-compatible providers, routing strategies and rules, sandboxed
+> WebAssembly request and response hooks, and signed usage and audit
+> webhooks. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -61,7 +64,8 @@ cargo build --workspace --release --locked
 
 To install the binary in Cargo's bin directory, run
 `cargo install --path crates/narada --locked`. For development, run
-`cargo run -p narada -- serve`.
+`cargo run -p narada -- serve`. Add `--features wasm` to any of these commands
+to build with support for WebAssembly [plugins](#plugins).
 
 ## Configuration
 
@@ -99,6 +103,15 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.anthropic.response_header_timeout_seconds` | `NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
+| `providers.custom.<name>.dialect` | — (TOML only) | required | `openai` or `anthropic` (see [Custom providers](#custom-providers)) |
+| `providers.custom.<name>.base_url` | — (TOML only) | required | Absolute `https` URL, or `http` for a loopback host, with a host and without user info, query, or fragment (trailing `/` removed) |
+| `providers.custom.<name>.auth` | — (TOML only) | required | `bearer`, `x-api-key`, or `none` |
+| `providers.custom.<name>.headers` | — (TOML only) | none | Up to 16 static, non-secret headers (see [Custom providers](#custom-providers)) |
+| — (environment-only) | `NARADA_PROVIDER_<NAME>_API_KEY` | unset | 1–1024 visible ASCII characters; must be unset with `auth = "none"` |
+| `providers.custom.<name>.connect_timeout_seconds` | — (TOML only) | `10` | Integer 1–300 seconds |
+| `providers.custom.<name>.response_header_timeout_seconds` | — (TOML only) | `600` | Integer 1–3600 seconds |
+| `providers.custom.<name>.pool_idle_timeout_seconds` | — (TOML only) | `90` | Integer 1–3600 seconds |
+| `providers.custom.<name>.pool_max_idle_per_host` | — (TOML only) | `32` | Integer 0–1024 |
 | `translation.default_max_tokens` | `NARADA_TRANSLATION_DEFAULT_MAX_TOKENS` | `4096` | Integer 1–1000000 |
 | `routing.max_attempts` | `NARADA_ROUTING_MAX_ATTEMPTS` | `3` | Integer 1–10 |
 | `routing.breaker_failure_threshold` | `NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD` | `5` | Integer 1–100 |
@@ -134,9 +147,10 @@ The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
 (`{base_url}/v1/messages`).
 
-Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
-`NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
-TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
+Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`,
+`NARADA_ANTHROPIC_API_KEY`, and each custom provider's
+`NARADA_PROVIDER_<NAME>_API_KEY`) are read only from the environment; placing
+them in TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
 (collectors often take a token there): Narada redacts it from `Debug` output
 and logs, and you should set it through the environment rather than a file.
 `NARADA_STORAGE_POSTGRES_URL` holds database credentials, so it is read only
@@ -344,6 +358,7 @@ same status code and message as the `narada` envelope. `401` responses include
 | `upstream_unavailable` | 502 | `api_error` |
 | `upstream_error` | 502 | `api_error` |
 | `no_available_deployment` | 503 | `overloaded_error` |
+| `no_deployment` | 503 | `overloaded_error` |
 | `upstream_timeout` | 504 | `timeout_error` |
 
 ## Translation
@@ -455,6 +470,78 @@ standard Narada envelope.
 | Anthropic error response (`{"type":"error","error":{"type","message"}}`) | upstream status | the Anthropic error type | the Anthropic error type | `null` |
 | Anthropic non-2xx response that is not that JSON shape | 502 | `upstream_error` | `api_error` | `null` |
 
+## Custom providers
+
+Many inference services speak the OpenAI Chat Completions or Anthropic
+Messages protocol. Declare one as a custom provider and name it in model alias
+deployments, like `openai` and `anthropic`:
+
+```toml
+[providers.custom.groq]
+dialect = "openai"                  # "openai" or "anthropic"
+base_url = "https://api.groq.com/openai/v1"
+auth = "bearer"                     # "bearer", "x-api-key", or "none"
+headers = { "x-team" = "gateway" }  # optional static, non-secret headers
+connect_timeout_seconds = 10
+response_header_timeout_seconds = 600
+pool_idle_timeout_seconds = 90
+pool_max_idle_per_host = 32
+
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "groq"
+model = "llama-3.3-70b-versatile"
+```
+
+```sh
+export NARADA_PROVIDER_GROQ_API_KEY=...  # environment only
+```
+
+- **Name**: 1–32 characters from `a–z`, `0–9`, and `_`, starting with a
+  letter, and not `openai` or `anthropic`. At most 64 custom providers.
+- **Dialect** selects the protocol: `openai` sends `POST {base_url}/chat/completions`
+  (the base URL includes the version path, as for OpenAI); `anthropic` sends
+  `POST {base_url}/v1/messages` (the base URL excludes `/v1`).
+- **Auth**: `bearer` sends `authorization: Bearer <key>`, `x-api-key` sends
+  `x-api-key: <key>`, and `none` sends no credential. The key comes only from
+  `NARADA_PROVIDER_<NAME>_API_KEY` (the name uppercased, for example
+  `NARADA_PROVIDER_GROQ_API_KEY`); with `auth = "none"` that variable must be
+  unset, or startup fails.
+- **Base URL**: `https`, or `http` only for a loopback host (`localhost`,
+  `127.0.0.0/8`, `[::1]`).
+- **Headers**: at most 16. Names are valid HTTP header names other than
+  hop-by-hop headers, `authorization`, `x-api-key`, `host`, `content-length`,
+  and `x-narada-*`, each at most once (case-insensitively). Values are 1–256
+  visible ASCII characters, with spaces only between them. Static headers
+  replace a forwarded client header or a generated protocol header of the
+  same name. They are treated as non-secret configuration but are never
+  logged.
+- A custom provider is **enabled** when its key is set (or `auth = "none"`)
+  and gateway access is configured as for the built-in providers. Startup
+  fails when an alias names a disabled custom provider, naming the missing
+  setting. Requests reach custom providers only through model aliases;
+  direct (non-alias) requests still use the built-in providers.
+
+Requests on the route of the provider's dialect pass through natively with
+the same fidelity as the built-in provider of that dialect (request and
+response header allowlists, upstream request IDs, original statuses and
+bodies), using the custom base URL, auth, and headers. On the other route,
+`/v1/chat/completions` requests are translated to an `anthropic` dialect
+provider as in [Translation](#translation); `/v1/messages` deployments of an
+`openai` dialect provider are not eligible. Capabilities are those of the
+dialect. Usage extraction, pricing (`provider` in `[[pricing]]` entries may
+name a custom provider), metering, limits, circuit breakers, metrics (the
+`provider` label), and tracing (`narada.provider`) use the custom name.
+
+Custom providers are configuration only: they are never stored in the
+database. Model aliases and price entries, in TOML or in the database, that
+name a provider the configuration does not define fail validation with the
+entry's path (`stored ` prefixed for the database). `GET /admin/v1/status`
+lists them under `custom_providers` with their dialect and whether they are
+enabled.
+
 ## Routing
 
 Operators can define model aliases in TOML (`[[models]]`) that route requests
@@ -483,13 +570,15 @@ Alias validation rules:
 - `name`: 1–128 characters from `A–Z`, `a–z`, `0–9`, `.`, `_`, `:`, and `-`,
   unique across aliases. `/` is not allowed, so aliases never collide with the
   `anthropic/` prefix.
-- `deployments`: 1–16 entries per alias. `provider` is `openai` or `anthropic`.
+- `deployments`: 1–16 entries per alias. `provider` is `openai`, `anthropic`,
+  or a configured [custom provider](#custom-providers).
   `model` is 1–256 visible ASCII characters. `priority` is an integer `0`–`100`
   (default `0`). `weight` is an integer `1`–`1000` (default `1`). Unknown
   fields are rejected.
 - Startup requires every deployment's provider to be enabled. Otherwise startup
   fails with an error naming the alias and the missing setting
-  (`NARADA_OPENAI_API_KEY` or `NARADA_ANTHROPIC_API_KEY`), without values.
+  (for example `NARADA_OPENAI_API_KEY`, `NARADA_ANTHROPIC_API_KEY`, or
+  `NARADA_PROVIDER_<NAME>_API_KEY`), without values.
 
 ### Model resolution and eligibility
 
@@ -504,7 +593,7 @@ this order:
 
 Eligible deployments for a routed request depend on the route:
 
-| Route | `openai` deployment | `anthropic` deployment |
+| Route | `openai` dialect deployment | `anthropic` dialect deployment |
 | --- | --- | --- |
 | `/v1/chat/completions` | native passthrough | translation |
 | `/v1/messages` | not eligible | native passthrough |
@@ -537,9 +626,10 @@ deployments:
 1. Exclude deployments whose circuit breaker is **open**. A **half-open**
    deployment stays in the plan; when its turn comes, the attempt is made only
    if this request wins the single probe permit, and is skipped otherwise.
-2. Group remaining deployments by `priority` ascending. Within each priority
-   group, order deployments by weighted random sampling without replacement
-   using `weight`.
+2. Order the remaining deployments by the alias `strategy` (see
+   [Routing strategies](#routing-strategies)). The default, `priority`, groups
+   them by `priority` ascending and orders each group by weighted random
+   sampling without replacement using `weight`.
 3. Try deployments in plan order. If the plan is exhausted before
    `routing.max_attempts` attempts have been made, cycle from the first
    deployment until `routing.max_attempts` total attempts are reached.
@@ -593,6 +683,85 @@ routed requests, it adds `alias`, `deployment_model`, and `attempt` (1-based).
 Circuit breaker transitions log `warn` (`"Deployment circuit opened"`) and
 `info` (`"Deployment circuit closed"`) with `provider` and `deployment_model`.
 Unmatched client `model` values, request bodies, and API keys are never logged.
+
+### Routing strategies
+
+An alias may set `strategy` (default `priority`). Every strategy skips
+deployments with open breakers, retries follow the computed order, and
+`routing.max_attempts` applies unchanged.
+
+| Strategy | Order of deployments for one request |
+| --- | --- |
+| `priority` | Priority tiers, weighted random within a tier |
+| `least_latency` | Ascending exponentially weighted moving average (α = 0.2) of upstream response-header latency; deployments without a sample first, in configuration order; ties by priority |
+| `least_in_flight` | Ascending attempts in flight; ties by priority, then weighted random |
+| `cost` | Ascending estimated cost of this request (the [estimate](#estimates) priced with each deployment's current price entry); unpriced deployments last; ties by priority |
+
+Latency and in-flight statistics are kept per node, per (`provider`,
+`model`), in memory. Like breakers, they are shared by aliases and kept across
+management changes while an alias keeps a deployment of that provider and
+model; they reset on restart and are not shared between cluster nodes. A
+latency sample is taken whenever response headers arrive, whatever the
+status. An attempt counts as in flight from when it is sent until its usage
+event is emitted.
+
+```toml
+[[models]]
+name = "fast"
+strategy = "least_latency"   # priority | least_latency | least_in_flight | cost
+
+[[models.deployments]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+tags = ["eu", "premium"]     # up to 16; 1–32 characters from a–z, 0–9, '-', '_'
+
+[[models.deployments]]
+provider = "openai"
+model = "gpt-5-mini"
+tags = ["us"]
+
+# Rules are evaluated in order; the first whose conditions all match applies.
+[[models.rules]]
+when = { organization = ["acme"], team = ["search"] }
+require_tags = ["eu"]
+
+[[models.rules]]
+when = { header = { name = "x-narada-route-tier", values = ["premium"] } }
+require_tags = ["premium"]
+```
+
+#### Tags and routing rules
+
+- `tags` on a deployment: at most 16 unique tags, each 1–32 characters from
+  `a–z`, `0–9`, `-`, and `_`.
+- `rules` on an alias: at most 32, evaluated in order; the first rule whose
+  conditions all match applies. `when` sets at least one of `organization`,
+  `team`, `key_id` (each a list of 1–1000 ids, matched against the virtual
+  key's organization, team, and id; static keys match none of them) and
+  `header` (`{ name, values }`: `name` is `x-narada-route-` followed by 1–48
+  characters from `a–z`, `0–9`, and `-`; `values` is a list of 1–32 exact,
+  case-sensitive values of 1–256 visible ASCII characters; any value of the
+  request header may match). `require_tags` lists 1–16 tags.
+- The applied rule restricts the alias to the deployments carrying all of its
+  `require_tags`, ordered by the alias strategy. When no rule matches, the
+  alias is unrestricted.
+- When a rule matches but no deployment of the alias carries its tags, Narada
+  responds `503` with code `no_deployment` (message `"No deployment matches
+  the routing rules"`; Anthropic dialect type `overloaded_error`) before
+  admission, so no limit is consumed and no upstream is contacted. Token and
+  cost estimates of aliased requests price only the deployments the applied
+  rule admits.
+- Headers starting with `x-narada-` are never forwarded upstream, on any
+  path, and their values are never logged, put in spans, or used as metric
+  labels.
+- Usage events of routed attempts carry `rule`: the zero-based index of the
+  applied rule, or `null`. Stored usage events keep it in the `rule` column.
+
+`strategy`, `tags`, and `rules` are part of the alias in TOML, the database,
+and the management API, where responses always include `strategy` and `rules`.
+Invalid values are rejected with the path of the field, such as
+`models[0].rules[1].when.header.name`. The dashboard shows them read-only and
+keeps them when an alias is edited there.
 
 ## Virtual keys
 
@@ -749,7 +918,7 @@ Prices are configured in TOML only, as `[[pricing]]` entries (0–10000):
 
 ```toml
 [[pricing]]
-provider = "openai"            # openai | anthropic
+provider = "openai"            # openai | anthropic | a custom provider
 model = "gpt-5-mini*"          # exact, or a prefix ending in '*'
 effective_from = 2026-01-01T00:00:00Z
 input_per_million = "0.25"     # USD per 1M uncached input tokens
@@ -833,7 +1002,7 @@ example when the client disconnects).
  "request_id":"…","attempt_id":"…","attempt":1,
  "key_id":"search-prod","organization":"acme","team":"search",
  "route":"chat_completions","provider":"anthropic","mode":"translated",
- "alias":"fast","deployment_model":"claude-haiku-5-5","model":"claude-haiku-5-5",
+ "alias":"fast","deployment_model":"claude-haiku-5-5","rule":null,"model":"claude-haiku-5-5",
  "status":200,"stream":true,"outcome":"completed",
  "usage":{"input_tokens":12,"output_tokens":40,"cache_read_tokens":0,"cache_write_tokens":0},
  "cost_usd":"0.000215","pricing_version":"2026-01-01T00:00:00Z"}
@@ -846,7 +1015,7 @@ example when the client disconnects).
 | `request_id`, `attempt_id`, `attempt` | The request's UUID, the attempt's UUID, and the 1-based attempt number (direct requests have one attempt, numbered 1) |
 | `key_id`, `organization`, `team` | The authenticated principal; `organization` and `team` are `null` for static keys, whose `key_id` is `"static"` |
 | `route`, `provider`, `mode` | The inference route, the upstream provider, and `native` or `translated` |
-| `alias`, `deployment_model` | Present only on routed attempts |
+| `alias`, `deployment_model`, `rule` | Present only on routed attempts; `rule` is the zero-based index of the applied [routing rule](#tags-and-routing-rules), or `null` |
 | `model` | The model the provider reported, or `null` |
 | `status`, `stream` | The upstream status and whether the request streamed |
 | `outcome` | `completed` when the body ended normally; `incomplete` for an upstream body error, a client disconnect, or a retryable response that routing discarded unread. Partial stream usage is still reported |
@@ -1107,7 +1276,7 @@ with `400`.
 | `GET`, `POST /pricing`; `DELETE /pricing/{id}` | Price entries; replace one by adding a newer `effective_from` |
 | `GET /usage` | Aggregated usage |
 | `GET /audit` | Audit events, newest first |
-| `GET /status` | Version, uptime, storage state, enabled providers, and catalog counts (works without storage) |
+| `GET /status` | Version, uptime, storage state, enabled providers, custom providers with their dialect, and catalog counts (works without storage) |
 
 `POST` returns `201` and `DELETE` returns `204`. `PUT /models/{name}` returns
 `201` when it creates the alias and `200` when it replaces it; the body's
@@ -1350,6 +1519,9 @@ matched route template (or `unmatched`).
 | `narada_storage_errors_total` | counter | `backend`, `operation` | Failed database operations |
 | `narada_cluster_nodes` | gauge | none | Live cluster nodes seen by this node's last heartbeat; 0 without a cluster |
 | `narada_catalog_reloads_total` | counter | `trigger` (`notify`, `poll`) | Catalogs reloaded after another node changed them |
+| `narada_webhook_deliveries_total` | counter | `webhook`, `result` | Webhook delivery attempts; `result` is `success`, `retried` (a failed attempt that will be retried), `rejected` (permanent `4xx`, batch dropped), or `failed` (retries exhausted or shutdown deadline, batch dropped). Present only when webhooks are configured |
+| `narada_webhook_events_dropped_total` | counter | `webhook` | Webhook events dropped from a full queue or with a rejected or failed batch. Present only when webhooks are configured |
+| `narada_plugin_calls_total` | counter | `plugin`, `hook`, `result` | [Plugin](#plugins) calls. `plugin` is a configured name. `hook` is `request` or `response`. `result` is `allow`, `deny`, `replace`, or a failure kind. Present only when plugins are configured. |
 
 Both histograms use the same fixed buckets, in seconds: 0.005, 0.01, 0.025,
 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, and 300, plus `+Inf`. The
@@ -1358,10 +1530,11 @@ the stream's length.
 
 `GET /admin/v1/status` returns a small JSON summary (`version`,
 `uptime_seconds`, `storage`, `backend` (`sqlite`, `postgres`, or `null`),
-`providers`, and `catalog` counts) and also works without storage. With
-PostgreSQL it also returns `node_id`, `catalog_version`, and `nodes` (each live
-node's `id`, `version`, and `heartbeat_age_seconds`, as of this node's last
-heartbeat).
+`providers` (the enabled providers, built-ins first), `custom_providers` (each
+`{"name", "dialect", "enabled"}`), and `catalog` counts) and also works without
+storage. With PostgreSQL it also returns `node_id`, `catalog_version`, and
+`nodes` (each live node's `id`, `version`, and `heartbeat_age_seconds`, as of
+this node's last heartbeat).
 
 ### Tracing
 
@@ -1399,6 +1572,89 @@ URLs, query strings, header values, key material, or client model strings.
 Identifiers come from configuration, so do not put secrets in them. Only
 inference requests produce spans, not admin requests. `otlp_headers` values
 are secret and never logged.
+
+## Webhooks
+
+Webhooks push usage and audit events to your own HTTP receivers, such as a
+billing system, in signed batches. Configure up to 8 in TOML:
+
+```toml
+[[webhooks]]
+name = "billing"                     # 1-32 of a-z, 0-9, _ (starts with a letter)
+url = "https://billing.example.com/narada"
+events = ["usage", "audit"]          # "audit" requires storage
+batch_max_events = 100               # 1-1000 (default 100)
+flush_millis = 1000                  # 50-60000 (default 1000)
+queue_capacity = 10000               # 1-1000000 (default 10000)
+max_retries = 5                      # 0-20 (default 5)
+timeout_seconds = 10                 # 1-300 per attempt (default 10)
+```
+
+- The signing secret is read only from the environment, from
+  `NARADA_WEBHOOK_<NAME uppercased>_SECRET` (`NARADA_WEBHOOK_BILLING_SECRET`
+  above): 32 to 1024 visible ASCII characters, such as the output of
+  `openssl rand -hex 32`. It is required, and a `secret` key in the file is
+  rejected. Configuration loading fails without it, also for `narada db`
+  commands that read the same file.
+- `url` must be `https`, or `http` only for a loopback host (`localhost`,
+  `127.0.0.0/8`, `[::1]`), with no user info, query, or fragment. Delivery uses
+  the same TLS transport and platform roots as provider requests.
+- `usage` events are exactly the JSON objects of the
+  [usage log](#usage-events); `audit` events are the items of
+  `GET /admin/v1/audit` (with the stored `id` and `timestamp`), sent only after
+  the management change has committed.
+
+Each webhook has a bounded in-memory queue. Requests never wait for it: when it
+is full, events are dropped, counted in `narada_webhook_events_dropped_total`,
+and reported by a `warn` `"Webhook events dropped"` log (with `sink =
+"webhook"`, the webhook name, and the count since the last warning) at most
+once a minute. One worker per webhook sends one request at a time, so events
+arrive in order:
+
+```http
+POST /narada HTTP/1.1
+content-type: application/json
+narada-webhook-id: 3f0c1d9e-6b8a-4f3e-9d0e-2a7c5b1e4f60
+narada-webhook-timestamp: 1796904000
+narada-webhook-signature: v1=5d41402abc4b2a76b9719d911017c592...
+
+{"type":"usage","events":[{"type":"usage","version":1,...},...]}
+```
+
+A batch holds events of one `type` (`usage` or `audit`), at most
+`batch_max_events`; it is sent when full, `flush_millis` after its first event,
+or when an event of the other type arrives. `narada-webhook-id` is a UUID per
+batch that stays the same across retries, so receivers can deduplicate.
+`narada-webhook-timestamp` is the Unix time in seconds of each attempt, and
+`narada-webhook-signature` is `v1=` followed by the lowercase hex
+HMAC-SHA256, keyed with the secret's bytes, of `<timestamp>.<raw body>`.
+
+A `2xx` answer completes the delivery. A `4xx` other than `408` and `429` is
+permanent: the batch is dropped and counted. Any other status, a connection
+error, or a timeout is retried after 1 s, doubling up to 60 s, or after the
+receiver's `retry-after` delta-seconds (capped at 60 s), at most `max_retries`
+times; then the batch is dropped and counted. Delivery is at least once while
+the process runs, so deduplicate by `narada-webhook-id` (and, for usage,
+`attempt_id`). Queues are not persisted: on shutdown Narada sends what is
+queued at once and stops within `server.shutdown_timeout_seconds`, dropping
+(and counting) what is left; a crash loses queued events. Reconcile against
+the [usage API](#usage-and-audit-queries) when you need completeness.
+
+Narada never logs webhook URLs, secrets, or response bodies. To verify a
+delivery, recompute the signature over the raw body before parsing it, compare
+in constant time, and reject stale timestamps:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, headers, body: bytes, tolerance: int = 300) -> bool:
+    timestamp = headers["narada-webhook-timestamp"]
+    if abs(time.time() - int(timestamp)) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), timestamp.encode() + b"." + body,
+                        hashlib.sha256).hexdigest()
+    return hmac.compare_digest("v1=" + expected, headers["narada-webhook-signature"])
+```
 
 ## Dashboard
 
@@ -1457,6 +1713,55 @@ translation, decimals and dates) and check that they neither panic nor grow
 unbounded output, and that results do not depend on how input is chunked.
 They run with `cargo test`.
 
+## Plugins
+
+Narada can run sandboxed WebAssembly modules as request and response hooks.
+A plugin receives the JSON body with the route, model, alias, and caller. It
+returns `allow`, `deny` (with its own 4xx status, code, and message), or
+`replace` (with a new JSON body). Plugins are core WebAssembly modules with no
+imports (no WASI and no host functions), compiled once at startup with
+[wasmtime](https://wasmtime.dev/).
+
+```toml
+[[plugins]]
+name = "private-key-guard"
+path = "/etc/narada/plugins/private_key_guard.wasm"
+sha256 = "<64 lowercase hex characters>"  # optional integrity pin
+hooks = ["request", "response"]
+failure = "deny"                          # or "allow" to skip a failed call
+fuel = 10000000
+max_memory_bytes = 16777216
+timeout_millis = 50
+```
+
+- Plugins need a binary built with the `wasm` cargo feature (`cargo build
+  --release --locked -p narada --features wasm`). The Docker image is built
+  with it. A default build refuses to start when plugins are configured, with
+  the error `plugins require the wasm feature`.
+- You can configure at most 16 plugins, which run in configuration order.
+  Startup fails, naming the plugin, when a module cannot be read, fails its
+  `sha256` pin, has any import, or lacks a required export.
+- Request hooks run after authentication and before model permissions, alias
+  resolution, and limits. A replaced request is checked like a client's,
+  including `server.max_request_body_bytes`. Configured plugins buffer every
+  request, and request hooks require a JSON object body.
+- Response hooks run on non-streaming JSON responses before metering reads
+  them. On routed requests they run only for the attempt that is returned.
+  Event streams skip them.
+- Each call runs in a fresh instance with a fuel budget, a memory limit, and a
+  deadline. Calls run on the blocking thread pool, at most one per CPU at a
+  time.
+- Narada treats traps, exhausted fuel, the memory limit, timeouts, and invalid
+  or oversized output as failures. With `failure = "deny"` the request fails
+  with `502` and the code `plugin_failed`. With `"allow"` Narada skips the
+  hook. Narada logs failures at `warn` with the plugin name and failure kind
+  only, never bodies.
+
+[docs/plugins.md](docs/plugins.md) documents the ABI, the JSON input and
+output schemas, the limits, and the failure behavior. It also covers the
+sample `no_std` Rust plugin in [examples/plugins/](examples/plugins/). See the
+[security policy](SECURITY.md#webassembly-plugins) for the trust model.
+
 ## Compatibility testing
 
 Narada's native passthrough and translation are tested against the request
@@ -1498,7 +1803,9 @@ docker build -t narada:local .
 docker run --rm -p 127.0.0.1:4000:4000 narada:local
 ```
 
-The container runs as a non-root user and binds to `0.0.0.0:4000`.
+The image is built with the `wasm` feature, so it can run
+[plugins](#plugins). The container runs as a non-root user and binds to
+`0.0.0.0:4000`.
 The example publishes port 4000 on the host's loopback interface.
 To give Narada its full shutdown window, set Docker's stop timeout above
 `NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS`. For the default 30-second window,

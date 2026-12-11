@@ -28,9 +28,15 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run Clippy
+      # Default builds leave out the `wasm` feature (WebAssembly plugins), so
+      # both configurations are linted and tested.
+      - name: Run Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Clippy (all features)
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - name: Run tests
+      - name: Run tests (default features)
+        run: cargo test --workspace --locked
+      - name: Run tests (all features)
         run: cargo test --workspace --all-features --locked
       - name: Build release
         run: cargo build --workspace --release --locked
@@ -44,6 +50,7 @@ jobs:
       - name: Check minimum supported Rust version
         run: |
           rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --workspace --all-targets --locked
           cargo +1.95.0 check --workspace --all-targets --all-features --locked
 
   postgres:

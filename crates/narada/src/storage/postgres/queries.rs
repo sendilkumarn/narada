@@ -365,16 +365,17 @@ pub(crate) async fn insert_records(
     let cache_write = optional_number(|record| record.cache_write_tokens);
     let costs = optional_number(|record| record.cost_picodollars);
     let pricing_versions = optional_number(|record| record.pricing_version);
+    let rules: Vec<Option<i32>> = records.iter().map(|record| record.rule).collect();
     let inserted = client
         .execute(
             "INSERT INTO usage_events (attempt_id, request_id, attempt, \"timestamp\", key_id, \
              organization_id, team_id, route, provider, mode, alias, deployment_model, model, \
              status, stream, outcome, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, cost_picodollars, pricing_version) \
+             cache_write_tokens, cost_picodollars, pricing_version, rule) \
              SELECT * FROM unnest($1::text[], $2::text[], $3::int8[], $4::int8[], $5::text[], \
              $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], \
              $12::text[], $13::text[], $14::int8[], $15::bool[], $16::text[], $17::int8[], \
-             $18::int8[], $19::int8[], $20::int8[], $21::int8[], $22::int8[]) \
+             $18::int8[], $19::int8[], $20::int8[], $21::int8[], $22::int8[], $23::int4[]) \
              ON CONFLICT (attempt_id) DO NOTHING",
             &[
                 &attempt_ids,
@@ -399,6 +400,7 @@ pub(crate) async fn insert_records(
                 &cache_write,
                 &costs,
                 &pricing_versions,
+                &rules,
             ],
         )
         .await?;

@@ -20,7 +20,7 @@ pub(crate) mod validate;
 pub(crate) use entity::EntityError;
 #[cfg(test)]
 pub(crate) use types::RouteName;
-pub(crate) use types::{Catalog, DeploymentProvider, Key, Model, Organization, PricingEntry, Team};
+pub(crate) use types::{Catalog, Key, Model, Organization, PricingEntry, Team};
 
 #[cfg(test)]
 mod tests;

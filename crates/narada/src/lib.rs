@@ -12,6 +12,7 @@ mod error;
 mod limits;
 mod metering;
 mod observability;
+mod plugins;
 mod providers;
 mod routes;
 mod routing;
@@ -21,6 +22,7 @@ mod storage;
 mod telemetry;
 mod translate;
 mod transport;
+mod webhooks;
 
 #[cfg(test)]
 mod robustness_tests;

@@ -13,10 +13,11 @@ use serde_json::json;
 use super::Shared;
 use crate::{config::StorageBackend, observability::metrics::CONTENT_TYPE};
 
-/// The version, uptime, storage backend, enabled providers, and catalog
-/// counts of the live snapshot (the TOML catalog without storage). With
-/// PostgreSQL also this node's id, the catalog version, and the live nodes
-/// seen by the last heartbeat; reading them never waits on the database.
+/// The version, uptime, storage backend, enabled providers, custom providers
+/// with their dialect, and catalog counts of the live snapshot (the TOML
+/// catalog without storage). With PostgreSQL also this node's id, the catalog
+/// version, and the live nodes seen by the last heartbeat; reading them never
+/// waits on the database.
 pub(super) async fn status(State(shared): State<Arc<Shared>>) -> Response {
     let snapshot = shared.live.load();
     let catalog = snapshot.catalog();
@@ -24,6 +25,17 @@ pub(super) async fn status(State(shared): State<Arc<Shared>>) -> Response {
         .providers
         .iter()
         .map(|provider| provider.name())
+        .collect();
+    let custom_providers: Vec<_> = shared
+        .custom_providers
+        .iter()
+        .map(|(provider, enabled)| {
+            json!({
+                "name": provider.name(),
+                "dialect": provider.dialect().name(),
+                "enabled": enabled,
+            })
+        })
         .collect();
     let mut body = json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -34,6 +46,7 @@ pub(super) async fn status(State(shared): State<Arc<Shared>>) -> Response {
             StorageBackend::Postgres => "postgres",
         }),
         "providers": providers,
+        "custom_providers": custom_providers,
         "catalog": {
             "organizations": catalog.organizations().len(),
             "teams": catalog.team_count(),

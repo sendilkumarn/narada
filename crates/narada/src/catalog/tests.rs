@@ -18,7 +18,7 @@ use super::{
 use crate::{
     config::{ConfigError, ProviderEnablement},
     limits::{Limits, Period, Scope},
-    providers::capabilities::Provider,
+    providers::{capabilities::Provider, registry::Registry},
 };
 
 fn hash(index: usize) -> String {
@@ -68,14 +68,22 @@ id = "other"
 
 [[models]]
 name = "fast"
+strategy = "least_latency"
 [[models.deployments]]
 provider = "anthropic"
 model = "claude-haiku-5-5"
 weight = 3
+tags = ["eu", "gpu"]
 [[models.deployments]]
 provider = "openai"
 model = "gpt-5-mini"
 priority = 1
+[[models.rules]]
+when = { organization = ["acme"], team = ["search"], key_id = ["search-prod.1"], header = { name = "x-narada-route-tier", values = ["gold", "platinum"] } }
+require_tags = ["eu", "gpu"]
+[[models.rules]]
+when = { team = ["search"] }
+require_tags = ["eu"]
 
 [[pricing]]
 provider = "openai"
@@ -136,9 +144,28 @@ fn full_json() -> serde_json::Value {
         "models": [
             {
                 "name": "fast",
+                "strategy": "least_latency",
                 "deployments": [
-                    {"provider": "anthropic", "model": "claude-haiku-5-5", "weight": 3},
+                    {
+                        "provider": "anthropic", "model": "claude-haiku-5-5", "weight": 3,
+                        "tags": ["eu", "gpu"],
+                    },
                     {"provider": "openai", "model": "gpt-5-mini", "priority": 1},
+                ],
+                "rules": [
+                    {
+                        "when": {
+                            "organization": ["acme"],
+                            "team": ["search"],
+                            "key_id": ["search-prod.1"],
+                            "header": {
+                                "name": "x-narada-route-tier",
+                                "values": ["gold", "platinum"],
+                            },
+                        },
+                        "require_tags": ["eu", "gpu"],
+                    },
+                    {"when": {"team": ["search"]}, "require_tags": ["eu"]},
                 ],
             },
         ],
@@ -263,6 +290,32 @@ fn validated_catalogs_round_trip_through_json() {
     assert_eq!(json["pricing"][1]["output_per_million"], "5");
     assert_eq!(json["models"][0]["deployments"][0]["priority"], 0);
     assert_eq!(json["models"][0]["deployments"][1]["weight"], 1);
+    assert_eq!(json["models"][0]["strategy"], "least_latency");
+    assert_eq!(
+        json["models"][0]["deployments"][0]["tags"],
+        json!(["eu", "gpu"])
+    );
+    assert!(json["models"][0]["deployments"][1].get("tags").is_none());
+    assert_eq!(
+        json["models"][0]["rules"],
+        full_json()["models"][0]["rules"]
+    );
+    // The default strategy and empty lists are omitted from stored specs.
+    let plain = entity::model(
+        serde_json::from_value(json!({
+            "name": "plain", "deployments": [{"provider": "openai", "model": "m"}],
+        }))
+        .unwrap(),
+        &Registry::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(plain.to_spec()).unwrap(),
+        json!({
+            "name": "plain",
+            "deployments": [{"provider": "openai", "model": "m", "priority": 0, "weight": 1}],
+        })
+    );
 
     // Inclusive bounds survive the round trip too.
     let input = r#"
@@ -682,7 +735,11 @@ fn model_aliases_are_validated_relative_to_the_body() {
     .unwrap();
     assert_eq!(model.deployments()[0].weight(), 1);
     // Replacing an alias of the same name is not a conflict.
-    entity::model(body(json!({"name": "fast", "deployments": [deployment]}))).unwrap();
+    entity::model(
+        body(json!({"name": "fast", "deployments": [deployment]})),
+        &Registry::default(),
+    )
+    .unwrap();
     let error = entity::new_model(
         &catalog,
         body(json!({"name": "fast", "deployments": [deployment]})),
@@ -736,6 +793,191 @@ fn model_aliases_are_validated_relative_to_the_body() {
 }
 
 #[test]
+fn strategies_tags_and_rules_are_validated_with_paths() {
+    let body = |value| serde_json::from_value::<ModelSpec>(value).unwrap();
+    let deployment = json!({"provider": "openai", "model": "m"});
+    let rule = |when: serde_json::Value| json!({"when": when, "require_tags": ["eu"]});
+    let model = |extra: serde_json::Value| {
+        let mut value = json!({"name": "a", "deployments": [deployment]});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        value
+    };
+
+    for strategy in ["priority", "least_latency", "least_in_flight", "cost"] {
+        let parsed = entity::model(
+            body(model(json!({"strategy": strategy}))),
+            &Registry::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.strategy().as_str(), strategy);
+    }
+    let thirty_two: Vec<_> = (0..32)
+        .map(|i| rule(json!({"team": [format!("t{i}")]})))
+        .collect();
+    let sixteen: Vec<_> = (0..16).map(|i| format!("tag-{i}")).collect();
+    let parsed = entity::model(
+        body(json!({
+            "name": "a",
+            "deployments": [{"provider": "openai", "model": "m", "tags": sixteen}],
+            "rules": thirty_two,
+        })),
+        &Registry::default(),
+    )
+    .unwrap();
+    assert_eq!(parsed.rules().len(), 32);
+    assert_eq!(parsed.deployments()[0].tags().len(), 16);
+
+    let tag_expected = "1 to 32 characters from a-z, 0-9, '-', or '_'";
+    let header_expected = "x-narada-route- followed by 1 to 48 characters from a-z, 0-9, or '-'";
+    let seventeen: Vec<_> = (0..17).map(|i| format!("tag-{i}")).collect();
+    let thirty_three: Vec<_> = (0..33)
+        .map(|i| rule(json!({"team": [format!("t{i}")]})))
+        .collect();
+    for (value, path, expected, sentinel) in [
+        (
+            model(json!({"strategy": "value-sentinel"})),
+            "strategy",
+            "priority, least_latency, least_in_flight, or cost",
+            "value-sentinel",
+        ),
+        (
+            json!({"name": "a", "deployments": [
+                deployment, {"provider": "openai", "model": "m", "tags": ["Value-Sentinel"]},
+            ]}),
+            "deployments[1].tags[0]",
+            tag_expected,
+            "Value-Sentinel",
+        ),
+        (
+            json!({"name": "a", "deployments": [{"provider": "openai", "model": "m",
+                "tags": ["value-sentinel", "value-sentinel"]}]}),
+            "deployments[0].tags[1]",
+            "a unique tag",
+            "value-sentinel",
+        ),
+        (
+            json!({"name": "a", "deployments": [{"provider": "openai", "model": "m",
+                "tags": seventeen}]}),
+            "deployments[0].tags",
+            "at most 16 tags",
+            "tag-16",
+        ),
+        (
+            model(json!({"rules": thirty_three})),
+            "rules",
+            "at most 32 rules",
+            "t32",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"team": ["t"]})), {"require_tags": ["eu"]}]})),
+            "rules[1].when",
+            "at least one of organization, team, key_id, or header",
+            "value-sentinel",
+        ),
+        (
+            model(json!({"rules": [{"when": {"team": ["t"]}}]})),
+            "rules[0].require_tags",
+            "1 to 16 tags",
+            "value-sentinel",
+        ),
+        (
+            model(
+                json!({"rules": [{"when": {"team": ["t"]}, "require_tags": ["value sentinel"]}]}),
+            ),
+            "rules[0].require_tags[0]",
+            tag_expected,
+            "value sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"organization": ["Value-Sentinel"]}))]})),
+            "rules[0].when.organization[0]",
+            TENANT_ID_EXPECTED,
+            "Value-Sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"team": []}))]})),
+            "rules[0].when.team",
+            "1 to 1000 ids",
+            "value-sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"key_id": ["value sentinel"]}))]})),
+            "rules[0].when.key_id[0]",
+            KEY_ID_EXPECTED,
+            "value sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"header": {
+                "name": "x-value-sentinel", "values": ["v"]}}))]})),
+            "rules[0].when.header.name",
+            header_expected,
+            "value-sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"header": {
+                "name": "x-narada-route-", "values": ["v"]}}))]})),
+            "rules[0].when.header.name",
+            header_expected,
+            "value-sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"header": {
+                "name": "x-narada-route-Value-Sentinel", "values": ["v"]}}))]})),
+            "rules[0].when.header.name",
+            header_expected,
+            "Value-Sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"header": {
+                "name": "x-narada-route-tier", "values": []}}))]})),
+            "rules[0].when.header.values",
+            "1 to 32 values",
+            "value-sentinel",
+        ),
+        (
+            model(json!({"rules": [rule(json!({"header": {
+                "name": "x-narada-route-tier", "values": ["ok", "value sentinel"]}}))]})),
+            "rules[0].when.header.values[1]",
+            "1 to 256 visible ASCII characters",
+            "value sentinel",
+        ),
+    ] {
+        let error = entity::model(body(value), &Registry::default()).unwrap_err();
+        assert_invalid(&error, path, expected, sentinel);
+    }
+
+    // Unknown fields are refused in every new table.
+    for value in [
+        model(json!({"rules": [{"when": {"team": ["t"], "extra": 1}, "require_tags": ["eu"]}]})),
+        model(json!({"rules": [{"when": {"team": ["t"]}, "require_tags": ["eu"], "extra": 1}]})),
+        model(
+            json!({"rules": [rule(json!({"header": {"name": "x-narada-route-a",
+            "values": ["v"], "extra": 1}}))]}),
+        ),
+    ] {
+        assert!(serde_json::from_value::<ModelSpec>(value).is_err());
+    }
+
+    // Documents name the alias by index.
+    let error = Catalog::from_spec(
+        toml::from_str(
+            "[[models]]\nname = 'a'\nstrategy = 'fastest'\n\
+             [[models.deployments]]\nprovider = 'openai'\nmodel = 'm'",
+        )
+        .unwrap(),
+        "stored ",
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("stored models[0].strategy"),
+        "{error}"
+    );
+}
+
+#[test]
 fn price_entries_are_unique_by_provider_model_and_instant() {
     let catalog = full_catalog();
     let body = |value| serde_json::from_value::<PricingSpec>(value).unwrap();
@@ -746,13 +988,13 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
         "input_per_million": "0.5",
         "output_per_million": "4",
     });
-    let created = entity::pricing(&catalog, body(entry.clone())).unwrap();
+    let created = entity::pricing(&catalog, body(entry.clone()), &Registry::default()).unwrap();
     assert_eq!(created.cache_write(), 500_000);
 
     // The same instant written with another offset is a duplicate.
     let mut duplicate = entry.clone();
     duplicate["effective_from"] = json!("2026-01-01T01:00:00+01:00");
-    let error = entity::pricing(&catalog, body(duplicate)).unwrap_err();
+    let error = entity::pricing(&catalog, body(duplicate), &Registry::default()).unwrap_err();
     assert_conflict(
         &error,
         "a pricing entry with this provider, model, and effective_from already exists",
@@ -787,7 +1029,7 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
     ] {
         let mut invalid = entry.clone();
         invalid[field] = value;
-        let error = entity::pricing(&catalog, body(invalid)).unwrap_err();
+        let error = entity::pricing(&catalog, body(invalid), &Registry::default()).unwrap_err();
         assert_invalid(&error, path, expected, "7777");
     }
 
@@ -805,7 +1047,7 @@ fn price_entries_are_unique_by_provider_model_and_instant() {
         "",
     )
     .unwrap();
-    let error = entity::pricing(&full, body(entry)).unwrap_err();
+    let error = entity::pricing(&full, body(entry), &Registry::default()).unwrap_err();
     assert_conflict(
         &error,
         "the catalog already holds 10000 pricing entries",
@@ -930,10 +1172,11 @@ fn snapshot_builders_cover_every_entity() {
     assert!(build::key_store(&Catalog::default()).unwrap().is_empty());
 
     let aliases = build::alias_specs(&catalog);
-    let [(name, deployments)] = aliases.as_slice() else {
+    let [(name, alias)] = aliases.as_slice() else {
         panic!("expected one alias");
     };
     assert_eq!(name, "fast");
+    let deployments = &alias.deployments;
     assert_eq!(deployments[0].provider, Provider::Anthropic);
     assert_eq!(deployments[0].model, "claude-haiku-5-5");
     assert_eq!((deployments[0].priority, deployments[0].weight), (0, 3));
@@ -943,13 +1186,13 @@ fn snapshot_builders_cover_every_entity() {
     let enabled = |_| ProviderEnablement::Enabled;
     build::check_alias_providers(&catalog, enabled).unwrap();
     let error = build::check_alias_providers(&catalog, |provider| match provider {
-        DeploymentProvider::OpenAi => ProviderEnablement::Disabled {
+        Provider::OpenAi => ProviderEnablement::Disabled {
             missing_settings: "NARADA_OPENAI_API_KEY",
         },
-        DeploymentProvider::Anthropic => ProviderEnablement::Enabled,
+        _ => ProviderEnablement::Enabled,
     })
     .unwrap_err();
-    assert_eq!(error.provider, DeploymentProvider::OpenAi);
+    assert_eq!(error.provider, Provider::OpenAi);
     assert_eq!(
         error.to_string(),
         "model alias \"fast\" requires NARADA_OPENAI_API_KEY"

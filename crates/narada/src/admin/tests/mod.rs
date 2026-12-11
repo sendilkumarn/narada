@@ -36,7 +36,9 @@ use crate::{
     },
     metering::sink::UsageSink,
     observability::metrics::Metrics,
-    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
+    providers::{
+        Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi, registry::Registry,
+    },
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
     storage::{
@@ -202,7 +204,7 @@ impl Harness {
     async fn open(database: TestDatabase, upstream: Upstream, anthropic: bool) -> Self {
         let storage: Storage = database.open(Settings::default()).await;
         let loaded = storage.load_catalog().await.unwrap();
-        let mut stored: Stored = rows::load(loaded.rows).unwrap();
+        let mut stored: Stored = rows::load(loaded.rows, &Registry::default()).unwrap();
         stored.version = loaded.version;
         let snapshot = Snapshot::build(stored.catalog.clone(), breaker()).unwrap();
         seed(
@@ -215,11 +217,9 @@ impl Harness {
         .unwrap();
         let live = Live::swappable(snapshot);
         let enablement = move |provider| match provider {
-            crate::catalog::DeploymentProvider::Anthropic if !anthropic => {
-                ProviderEnablement::Disabled {
-                    missing_settings: "NARADA_ANTHROPIC_API_KEY",
-                }
-            }
+            Provider::Anthropic if !anthropic => ProviderEnablement::Disabled {
+                missing_settings: "NARADA_ANTHROPIC_API_KEY",
+            },
             _ => ProviderEnablement::Enabled,
         };
         let metrics = Arc::new(Metrics::default());
@@ -228,6 +228,7 @@ impl Harness {
             live.clone(),
             stored,
             AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
+            Registry::default(),
             enablement,
             Arc::clone(&metrics),
         ));
@@ -268,6 +269,7 @@ impl Harness {
             } else {
                 vec![Provider::OpenAi]
             },
+            custom_providers: Vec::new(),
         });
         let inference = Inference::from_live(
             GatewayKeys::new([GATEWAY_KEY]),

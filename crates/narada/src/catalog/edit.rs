@@ -181,6 +181,7 @@ mod tests {
         spec::{KeySpec, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     };
     use super::*;
+    use crate::providers::registry::Registry;
 
     fn organization(catalog: &Catalog, id: &str) -> Organization {
         let spec: OrganizationSpec = serde_json::from_value(json!({"id": id})).unwrap();
@@ -250,8 +251,8 @@ mod tests {
             "name": "fast", "deployments": [{"provider": "openai", "model": "a"}],
         }))
         .unwrap();
-        assert!(!catalog.put_model(entity::model(spec.clone()).unwrap()));
-        assert!(catalog.put_model(entity::model(spec).unwrap()));
+        assert!(!catalog.put_model(entity::model(spec.clone(), &Registry::default()).unwrap()));
+        assert!(catalog.put_model(entity::model(spec, &Registry::default()).unwrap()));
         assert_eq!(catalog.models().len(), 1);
         assert!(catalog.remove_model("fast"));
         assert!(!catalog.remove_model("fast"));
@@ -261,7 +262,7 @@ mod tests {
             "input_per_million": "1", "output_per_million": "2",
         }))
         .unwrap();
-        catalog.push_pricing(entity::pricing(&catalog, spec).unwrap());
+        catalog.push_pricing(entity::pricing(&catalog, spec, &Registry::default()).unwrap());
         assert!(!catalog.remove_pricing(1));
         assert!(catalog.remove_pricing(0));
         assert!(catalog.pricing().is_empty());

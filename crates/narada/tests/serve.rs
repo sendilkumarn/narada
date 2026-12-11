@@ -1429,6 +1429,35 @@ fn an_unopenable_usage_file_fails_startup_without_its_path() {
     assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
 }
 
+#[test]
+fn a_plugin_with_imports_fails_startup_naming_the_plugin() {
+    let directory = TempDirectory::new("plugin");
+    let module = directory.0.join("sentinel.wasm");
+    let wasm = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "fd_write" (func)) (memory (export "memory") 1))"#,
+    )
+    .unwrap();
+    std::fs::write(&module, wasm).unwrap();
+    let config = RoutingConfigFile::new(&format!(
+        "[[plugins]]\nname = \"guard\"\npath = {:?}\nhooks = [\"request\"]\n",
+        module.to_str().unwrap()
+    ));
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server =
+        Server::spawn_with_config(occupied.local_addr().unwrap().port(), &[], Some(&config.0));
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    let expected = if cfg!(feature = "wasm") {
+        "plugin guard must not import anything"
+    } else {
+        "plugins require the wasm feature"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
+    assert!(!stderr.contains("sentinel"), "{stderr}");
+    assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
+}
+
 const ADMIN_KEY: &str = "placeholder-admin-key-sentinel";
 
 /// Sends an admin request with `ADMIN_KEY` to `address`.
@@ -1847,4 +1876,129 @@ fn exports_request_spans_over_otlp_and_flushes_them_on_sigterm() {
         "{log_text}"
     );
     assert!(!log_text.contains(&endpoint), "{log_text}");
+}
+
+#[test]
+fn routes_an_alias_to_a_custom_provider_and_lists_it_in_status() {
+    const CUSTOM_KEY: &str = "placeholder-custom-key-sentinel";
+    const HEADER_VALUE: &str = "static-header-sentinel";
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.custom.groq]
+dialect = "openai"
+base_url = "http://{}/v1"
+auth = "x-api-key"
+headers = {{ "x-team" = "{HEADER_VALUE}" }}
+
+[providers.custom.relay]
+dialect = "anthropic"
+base_url = "https://relay.test"
+auth = "bearer"
+
+[[models]]
+name = "fast"
+
+[[models.deployments]]
+provider = "groq"
+model = "compatible-model"
+
+[[pricing]]
+provider = "groq"
+model = "*"
+effective_from = "2026-01-01T00:00:00Z"
+input_per_million = "1"
+output_per_million = "2"
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    let mut server = Server::start_with_config(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+            ("NARADA_PROVIDER_GROQ_API_KEY", CUSTOM_KEY),
+            ("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY))),
+            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+        ],
+        Some(&config.0),
+    );
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+
+    let mock = answer_chat_once(upstream);
+    let response = server.send(&chat_request(GATEWAY_KEY, "fast"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let head = mock.join().unwrap();
+    assert!(
+        head.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("x-api-key: {CUSTOM_KEY}\r\n")),
+        "{head}"
+    );
+    assert!(
+        head.contains(&format!("x-team: {HEADER_VALUE}\r\n")),
+        "{head}"
+    );
+    assert!(!head.contains("authorization"), "{head}");
+
+    let status = admin_request(admin, "GET", "/admin/v1/status", None).json();
+    assert_eq!(status["providers"], serde_json::json!(["groq"]));
+    assert_eq!(
+        status["custom_providers"],
+        serde_json::json!([
+            {"name": "groq", "dialect": "openai", "enabled": true},
+            {"name": "relay", "dialect": "anthropic", "enabled": false},
+        ])
+    );
+    let metrics = admin_request(admin, "GET", "/metrics", None).body;
+    assert_eq!(
+        sample(
+            &metrics,
+            r#"narada_upstream_attempts_total{provider="groq",mode="native",result="2xx"}"#
+        )
+        .as_deref(),
+        Some("1"),
+        "{metrics}"
+    );
+    assert_eq!(
+        sample(&metrics, r#"narada_cost_usd_total{provider="groq"}"#).as_deref(),
+        Some("0.000018"),
+        "{metrics}"
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+    let events = json_lines(&log);
+    let configured: Vec<_> = provider_configured(&events)
+        .iter()
+        .map(|event| {
+            let fields = &event["fields"];
+            (
+                fields["provider"].clone(),
+                fields["dialect"].clone(),
+                fields["enabled"].clone(),
+            )
+        })
+        .filter(|(_, dialect, _)| !dialect.is_null())
+        .collect();
+    assert_eq!(
+        configured,
+        [
+            ("groq".into(), "openai".into(), true.into()),
+            ("relay".into(), "anthropic".into(), false.into()),
+        ]
+    );
+    let log_text = log.join("\n");
+    assert!(log_text.contains(r#""provider":"groq""#), "{log_text}");
+    for secret in [CUSTOM_KEY, HEADER_VALUE, "relay.test"] {
+        assert!(!log_text.contains(secret), "{secret} in {log_text}");
+    }
 }

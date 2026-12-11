@@ -33,7 +33,7 @@ use crate::{
             node::LimitFlusher, postgres::PostgresLimitStore,
         },
     },
-    config::{Config, ProviderEnablement, Secret, StorageBackend},
+    config::{Config, CustomProviderConfig, ProviderEnablement, Secret, StorageBackend},
     control::{
         AdminKeys, Control,
         rows::{self, Stored},
@@ -42,19 +42,25 @@ use crate::{
     limits::admission::{LedgerKind, SpendQuery},
     metering::sink::{FileSettings, UsageSink, UsageWriter},
     observability::{metrics::Metrics, tracing::Tracing},
-    providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
+    plugins,
+    providers::{
+        Adapter, Endpoint, anthropic::Anthropic, capabilities::Provider, openai::OpenAi,
+        registry::Registry,
+    },
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
     shutdown,
     storage::{self, Storage, postgres, retention::RetentionTask, usage::DatabaseWriter},
     transport::{Transport, TransportSettings},
+    webhooks::Webhooks,
 };
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
 pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     config.check_serve()?;
-    let metrics = Arc::new(Metrics::default());
+    let registry = config.provider_registry();
+    let metrics = Arc::new(Metrics::new(registry.iter()));
     let storage = open_storage(&config, &metrics).await?;
     let node = match &storage {
         Some(storage) if storage.kind() == StorageBackend::Postgres => {
@@ -75,7 +81,7 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     };
     let (snapshot, stored) = match &storage {
         Some(storage) => {
-            let stored = load_catalog(storage).await?;
+            let stored = load_catalog(storage, &registry).await?;
             check_admin_keys(&config, &stored.catalog)?;
             let snapshot =
                 build_snapshot(&config, stored.catalog.clone(), breaker, cluster_limits)?;
@@ -103,6 +109,11 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     log_catalog(&snapshot);
     let (sink, writers) =
         configure_metering(&config, storage.as_ref(), snapshot.catalog(), &metrics)?;
+    let webhooks = Webhooks::start(&config.webhooks, &metrics)?;
+    let sink = match webhooks.usage_recorder() {
+        Some(recorder) => sink.with_recorder(recorder),
+        None => sink,
+    };
     let retention = match (&storage, config.storage().usage_retention_days()) {
         (Some(storage), Some(days)) => {
             Some(storage.spawn_retention(Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)))
@@ -122,9 +133,14 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
                 live.clone(),
                 stored,
                 AdminKeys::new(config.admin().keys()),
+                registry.clone(),
                 |provider| config.enablement(provider),
                 Arc::clone(&metrics),
             );
+            let control = match webhooks.audit_publisher() {
+                Some(publisher) => control.with_audit_publisher(publisher),
+                None => control,
+            };
             (live, Some(Arc::new(control)))
         }
         _ => (Live::fixed(snapshot), None),
@@ -143,7 +159,13 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     let heartbeat = node
         .as_ref()
         .map(|node| node.spawn_heartbeat(Arc::clone(&metrics)));
-    let inference = configure_inference(&config, live.clone(), sink, &metrics)?;
+    let plugins = plugins::load(
+        &config.plugins,
+        config.server.max_request_body_bytes,
+        &metrics,
+    )?;
+    let inference = configure_inference(&config, live.clone(), sink, &metrics)?
+        .map(|inference| inference.with_plugins(plugins));
 
     let server = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
@@ -186,6 +208,13 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
             metrics: Arc::clone(&metrics),
             metrics_public: config.admin().metrics_public(),
             providers: enabled_providers(&config),
+            custom_providers: config
+                .custom_providers()
+                .map(|(provider, _)| {
+                    let enabled = config.enablement(provider) == ProviderEnablement::Enabled;
+                    (provider, enabled)
+                })
+                .collect(),
         });
         Some(tokio::spawn(serve_admin(
             TcpAcceptor::new(listener),
@@ -235,7 +264,12 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     if let Some(watcher) = watcher {
         watcher.stop(deadline).await;
     }
-    writers.shutdown(retention, deadline).await;
+    // No more usage or audit events arrive once both servers and the catalog
+    // watcher have stopped.
+    tokio::join!(
+        writers.shutdown(retention, deadline),
+        webhooks.shutdown(deadline)
+    );
     // Settled spend and holds are written, and this node's leases and holds
     // released, before the node leaves the registry.
     if let Some(flusher) = flusher {
@@ -330,15 +364,16 @@ async fn register_node(config: &Config, storage: &Storage) -> Result<Node> {
     Ok(node)
 }
 
-/// Reads and validates the stored catalog.
-async fn load_catalog(storage: &Storage) -> Result<Stored> {
+/// Reads and validates the stored catalog, whose deployments and prices
+/// name providers of `registry`.
+async fn load_catalog(storage: &Storage, registry: &Registry) -> Result<Stored> {
     let loaded = storage.load_catalog().await.with_context(|| {
         format!(
             "cannot read the catalog from the database at {}",
             setting(storage)
         )
     })?;
-    let mut stored = rows::load(loaded.rows)?;
+    let mut stored = rows::load(loaded.rows, registry)?;
     stored.version = loaded.version;
     let catalog = &stored.catalog;
     tracing::info!(
@@ -542,16 +577,55 @@ fn configure_metering(
     Ok((sink, Writers { file, database }))
 }
 
-/// The providers whose settings enable them.
+/// The providers whose settings enable them, built-ins first.
 fn enabled_providers(config: &Config) -> Vec<Provider> {
-    [
-        (Provider::OpenAi, config.openai_enablement()),
-        (Provider::Anthropic, config.anthropic_enablement()),
-    ]
-    .into_iter()
-    .filter(|(_, enablement)| *enablement == ProviderEnablement::Enabled)
-    .map(|(provider, _)| provider)
-    .collect()
+    config
+        .provider_registry()
+        .iter()
+        .filter(|provider| config.enablement(*provider) == ProviderEnablement::Enabled)
+        .collect()
+}
+
+/// The adapter and transport of an enabled custom provider. Logs only the
+/// name, dialect, and enablement: never the URL, credential, or headers.
+fn configure_custom(
+    config: &Config,
+    provider: Provider,
+    settings: &CustomProviderConfig,
+) -> Result<Option<(Adapter, Transport)>> {
+    let dialect = provider.dialect().name();
+    if let ProviderEnablement::Disabled { missing_settings } = config.enablement(provider) {
+        tracing::info!(
+            provider = provider.name(),
+            dialect,
+            enabled = false,
+            missing_settings,
+            "Inference provider configured"
+        );
+        return Ok(None);
+    }
+    let adapter = Adapter::new(&Endpoint {
+        provider,
+        base_url: settings.base_url(),
+        auth: settings.auth(),
+        api_key: settings.api_key().map(Secret::expose),
+        headers: settings.headers(),
+    })
+    .with_context(|| format!("cannot configure the {} provider", provider.name()))?;
+    let transport = Transport::new(&TransportSettings {
+        connect_timeout: settings.connect_timeout(),
+        response_header_timeout: settings.response_header_timeout(),
+        pool_idle_timeout: settings.pool_idle_timeout(),
+        pool_max_idle_per_host: settings.pool_max_idle_per_host(),
+    })
+    .with_context(|| format!("cannot initialize {} upstream transport", provider.name()))?;
+    tracing::info!(
+        provider = provider.name(),
+        dialect,
+        enabled = true,
+        "Inference provider configured"
+    );
+    Ok(Some((adapter, transport)))
 }
 
 fn configure_inference(
@@ -589,11 +663,11 @@ fn configure_inference(
             .expose();
         let base_url = settings.base_url();
         let adapter = match provider {
-            Provider::OpenAi => Adapter::OpenAi(
-                OpenAi::new(base_url, key).context("cannot configure OpenAI adapter")?,
-            ),
             Provider::Anthropic => Adapter::Anthropic(
                 Anthropic::new(base_url, key).context("cannot configure Anthropic adapter")?,
+            ),
+            _ => Adapter::OpenAi(
+                OpenAi::new(base_url, key).context("cannot configure OpenAI adapter")?,
             ),
         };
         let transport = Transport::new(&TransportSettings {
@@ -610,6 +684,11 @@ fn configure_inference(
             "Inference provider configured"
         );
         providers.push((adapter, transport));
+    }
+    for (provider, settings) in config.custom_providers() {
+        if let Some(upstream) = configure_custom(config, provider, settings)? {
+            providers.push(upstream);
+        }
     }
     let static_keys = GatewayKeys::new(config.gateway.api_keys.iter().map(Secret::expose));
     Ok((!providers.is_empty()).then(|| {

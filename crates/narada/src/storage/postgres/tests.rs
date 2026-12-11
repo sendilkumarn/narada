@@ -355,6 +355,37 @@ async fn duplicate_attempts_are_ignored_within_and_across_batches() {
 }
 
 #[tokio::test]
+async fn usage_events_keep_their_routing_rule() {
+    let Some(schema) = Schema::create().await else {
+        return;
+    };
+    let storage = schema.open(StorageSettings::default()).await;
+    let mut routed = event(1, 1, 0);
+    routed.alias = Some(std::sync::Arc::from("fast"));
+    routed.rule = Some(2);
+    storage
+        .insert_usage(&[routed, event(2, 1, 0)])
+        .await
+        .unwrap();
+    let client = storage.postgres().unwrap().client().await.unwrap();
+    let rules: Vec<Option<i32>> = client
+        .query("SELECT rule FROM usage_events ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(rules, [Some(2), None]);
+    // Negative rules are refused like in SQLite.
+    assert!(
+        client
+            .execute("UPDATE usage_events SET rule = -1", &[])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn copies_a_sqlite_database_into_an_empty_one_only() {
     let Some(schema) = Schema::create().await else {
         return;
@@ -381,7 +412,9 @@ async fn copies_a_sqlite_database_into_an_empty_one_only() {
         .apply(vec![Change::DeletePricing { id: 1 }], record("1"), None)
         .await
         .unwrap();
-    let events: Vec<_> = (1..=2_500).map(|request| event(request, 1, 5)).collect();
+    let mut events: Vec<_> = (1..=2_500).map(|request| event(request, 1, 5)).collect();
+    events[0].alias = Some(std::sync::Arc::from("fast"));
+    events[0].rule = Some(3);
     sqlite.insert_usage(&events).await.unwrap();
     let source = dir.sqlite();
 
@@ -391,6 +424,19 @@ async fn copies_a_sqlite_database_into_an_empty_one_only() {
     assert_eq!(copied.pricing, 0);
     assert_eq!(copied.usage_events, 2_500);
     assert_eq!(copied.audit_events, 2);
+    let rules: Vec<Option<i32>> = target
+        .postgres()
+        .unwrap()
+        .client()
+        .await
+        .unwrap()
+        .query("SELECT rule FROM usage_events ORDER BY id LIMIT 2", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(rules, [Some(3), None]);
     assert_eq!(
         target.load_catalog().await.unwrap().rows,
         sqlite.load_catalog().await.unwrap().rows
