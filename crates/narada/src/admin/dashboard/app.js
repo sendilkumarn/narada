@@ -540,8 +540,8 @@
         limitBody[name] = Number(value);
       }
       if (budget.value.trim()) limitBody.budget_usd = budget.value.trim();
-      if (budgetPeriod.value) limitBody.budget_period = budgetPeriod.value;
-      if (quotaPeriod.value) limitBody.token_quota_period = quotaPeriod.value;
+      if (limitBody.budget_usd && budgetPeriod.value) limitBody.budget_period = budgetPeriod.value;
+      if (limitBody.token_quota !== undefined && quotaPeriod.value) limitBody.token_quota_period = quotaPeriod.value;
       const hasLimits = Object.keys(limitBody).length > 0;
       if (hasLimits || entity) body.limits = hasLimits ? limitBody : null;
       return body;

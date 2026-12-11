@@ -173,8 +173,9 @@ impl<F: StreamFormat> Extract for SseExtractor<F> {
             let event = match self.parser.next_event(&mut bytes) {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
-                // Past the event bound or on invalid UTF-8, keep what was seen.
+                // Past the event bound or on invalid UTF-8, usage is unknown.
                 Err(_) => {
+                    self.extracted.usage = None;
                     self.stopped = true;
                     return;
                 }
@@ -183,6 +184,7 @@ impl<F: StreamFormat> Extract for SseExtractor<F> {
                 continue;
             }
             let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+                self.extracted.usage = None;
                 self.stopped = true;
                 return;
             };
@@ -563,16 +565,27 @@ mod tests {
             extracted(None, Some("gpt-5"))
         );
 
-        // Invalid UTF-8 after usage was seen keeps it.
+        // Unparsable event data after partial usage clears it and stops extraction.
+        let start = ANTHROPIC_SSE.find("event: ping").unwrap_or(0);
+        let mut wire = ANTHROPIC_SSE.as_bytes()[..start].to_vec();
+        wire.extend_from_slice(
+            b"data: {not json\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+        );
+        assert_eq!(
+            run(extractor(Format::AnthropicMessages, true), &[&wire]),
+            extracted(None, Some("claude-haiku-5-5"))
+        );
+
+        // Invalid UTF-8 after usage was seen clears it and stops extraction.
         let mut wire = OPENAI_SSE.replace("data: [DONE]\n\n", "").into_bytes();
         wire.extend_from_slice(b"data: \xff\n\n");
         wire.extend_from_slice(b"data: {\"usage\":{\"prompt_tokens\":999}}\n\n");
         assert_eq!(
             run(extractor(Format::OpenAiChat, true), &[&wire]),
-            extracted(Some(usage(12, 40, 0, 0)), Some("gpt-5-mini-2026-01-01"))
+            extracted(None, Some("gpt-5-mini-2026-01-01"))
         );
 
-        // An event past the SSE bound stops extraction; partial usage is kept.
+        // An event past the SSE bound clears partial usage and stops extraction.
         let start = ANTHROPIC_SSE.find("event: ping").unwrap_or(0);
         let mut wire = ANTHROPIC_SSE.as_bytes()[..start].to_vec();
         wire.extend_from_slice(b"data: ");
@@ -582,7 +595,7 @@ mod tests {
         );
         assert_eq!(
             run(extractor(Format::AnthropicMessages, true), &[&wire]),
-            extracted(Some(usage(12, 1, 300, 7)), Some("claude-haiku-5-5"))
+            extracted(None, Some("claude-haiku-5-5"))
         );
     }
 
