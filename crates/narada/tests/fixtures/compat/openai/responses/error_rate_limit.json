@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Rate limit reached for placeholder-model. Please try again in 1s.",
+    "type": "requests",
+    "param": null,
+    "code": "rate_limit_exceeded"
+  }
+}

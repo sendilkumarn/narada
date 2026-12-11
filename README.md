@@ -3,7 +3,7 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 9 implemented on this branch, in
+> **Status: early development (Milestone 10 implemented on this branch, in
 > review).** Narada provides native OpenAI Chat Completions and Anthropic
 > Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
 > routing with aliases, weighted and priority selection, retries, fallbacks,
@@ -14,11 +14,14 @@
 > added request and token rate limits, concurrency limits, budgets with
 > reservations and reconciliation, and token quotas, on top of Milestone 7
 > metering (token usage, versioned pricing, cost, and usage events). Milestone
-> 9 adds optional SQLite storage as the source of truth for the tenancy
+> 9 added optional SQLite storage as the source of truth for the tenancy
 > catalog, a management API on a separate admin listener that changes it
 > without a restart, persisted usage with query endpoints, budgets and quotas
-> that survive restarts, and an audit log. The dashboard, metrics, and
-> distributed operation are still planned. See the [roadmap](ROADMAP.md).
+> that survive restarts, and an audit log. Milestone 10 adds Prometheus
+> metrics, opt-in OpenTelemetry trace export, an embedded admin dashboard,
+> connection hardening (timeouts and a connection limit), SDK compatibility
+> tests, and a reproducible benchmark harness. Distributed operation is still
+> planned. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -32,8 +35,9 @@ provider-specific error dialects, native OpenAI Chat
 Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
 translation, and model routing with aliases, retries, fallbacks, and circuit
 breakers, plus token and cost metering with usage events, rate limits,
-concurrency limits, budgets, and token quotas, and optional SQLite storage with
-a management API. Use this
+concurrency limits, budgets, and token quotas, optional SQLite storage with
+a management API, Prometheus metrics, opt-in trace export, and an admin
+dashboard. Use this
 build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
@@ -75,6 +79,9 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `server.port` | `NARADA_SERVER_PORT` | `4000` | Integer 1–65535 |
 | `server.shutdown_timeout_seconds` | `NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Integer 1–86400 seconds |
 | `server.max_request_body_bytes` | `NARADA_SERVER_MAX_REQUEST_BODY_BYTES` | `1048576` | Positive integer representable as a byte count on the target |
+| `server.header_read_timeout_seconds` | `NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS` | `30` | Integer 1–300 seconds; also closes idle keep-alive connections (both listeners) |
+| `server.request_body_timeout_seconds` | `NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS` | `60` | Integer 1–3600 seconds (both listeners) |
+| `server.max_connections` | `NARADA_SERVER_MAX_CONNECTIONS` | `10000` | Integer 1–1000000; applies to each listener |
 | `logging.level` | `NARADA_LOGGING_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `logging.format` | `NARADA_LOGGING_FORMAT` | `json` | `json`, `text` |
 | — (environment-only) | `NARADA_GATEWAY_API_KEYS` | unset | Comma-separated unique static keys; each 16–256 visible ASCII characters (`0x21`–`0x7E`) other than `,` |
@@ -105,6 +112,11 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `admin.host` | `NARADA_ADMIN_HOST` | `127.0.0.1` | IPv4 or IPv6 address literal |
 | `admin.port` | `NARADA_ADMIN_PORT` | `9090` | Integer 1–65535, different from `server.port` when the hosts overlap |
 | `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id` and `sha256`. Environment: comma-separated `id:sha256` |
+| `admin.metrics_public` | `NARADA_ADMIN_METRICS_PUBLIC` | `false` | `true` or `false`; `true` serves `/metrics` without an admin key |
+| `telemetry.otlp_endpoint` | `NARADA_TELEMETRY_OTLP_ENDPOINT` | unset | Absolute `http` or `https` OTLP/HTTP traces URL (used as given, for example `http://127.0.0.1:4318/v1/traces`) without credentials, query, or fragment; empty or unset disables export |
+| `telemetry.otlp_headers` | `NARADA_TELEMETRY_OTLP_HEADERS` | unset | Secret. Comma-separated `name=value` pairs with valid header names and visible ASCII values; set it through the environment |
+| `telemetry.service_name` | `NARADA_TELEMETRY_SERVICE_NAME` | `narada` | 1–128 visible ASCII characters |
+| `telemetry.sample_ratio` | `NARADA_TELEMETRY_SAMPLE_RATIO` | `1.0` | Decimal from 0.0 to 1.0, the share of new traces sampled |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -112,7 +124,9 @@ Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
 
 Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
 `NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
-TOML fails as an unknown field. Organizations, teams, and virtual keys are
+TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
+(collectors often take a token there): Narada redacts it from `Debug` output
+and logs, and you should set it through the environment rather than a file. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
 [Virtual keys](#virtual-keys)). Model pricing and limits are also TOML only (see
 [Metering](#metering) and [Limits and budgets](#limits-and-budgets)) unless
@@ -1036,10 +1050,11 @@ restore, stop Narada and replace the database file with the backup.
 ### Admin listener and keys
 
 The management API is served on a separate listener, `127.0.0.1:9090` by
-default, never on the inference port. It runs only when at least one admin key
-is configured and, in this milestone, only with storage: configuring
-`admin.keys` without `storage.sqlite_path` fails at startup with
-`admin.keys requires storage.sqlite_path`. Admin keys are generated like
+default, never on the inference port. It runs whenever at least one admin key
+is configured, with or without storage. Without `storage.sqlite_path`, the
+management, usage, and audit paths answer `409 storage_disabled` for every
+method, while `/metrics`, `GET /admin/v1/status`, and the
+[dashboard](#dashboard) still work. Admin keys are generated like
 virtual keys with `narada keys generate`; configure only the hash. An admin
 key `id` is 1–64 characters from `a–z`, `0–9`, `-`, and `_`; ids and hashes are
 unique, and an admin key may not equal a virtual or static gateway key. Gateway keys are
@@ -1048,7 +1063,10 @@ inference. From the environment:
 `NARADA_ADMIN_KEYS=ops:<sha256>,ci:<sha256>`.
 
 Requests authenticate with `Authorization: Bearer <admin key>`. Requests with a
-body need `content-type: application/json` and are limited to 1 MiB.
+body need `content-type: application/json` and are limited to 1 MiB. Every
+admin response, including errors and the dashboard's assets, carries
+`x-content-type-options: nosniff` and `cache-control: no-store`. Failed
+authentications are throttled per client address (see [Hardening](#hardening)).
 
 ### Endpoints
 
@@ -1073,6 +1091,7 @@ with `400`.
 | `GET`, `POST /pricing`; `DELETE /pricing/{id}` | Price entries; replace one by adding a newer `effective_from` |
 | `GET /usage` | Aggregated usage |
 | `GET /audit` | Audit events, newest first |
+| `GET /status` | Version, uptime, storage state, enabled providers, and catalog counts (works without storage) |
 
 `POST` returns `201` and `DELETE` returns `204`. `PUT /models/{name}` returns
 `201` when it creates the alias and `200` when it replaces it; the body's
@@ -1082,8 +1101,8 @@ fields present in the body, and `null` clears an optional field (`routes`,
 immutable.
 
 Creating a key without `sha256` makes Narada generate one (`nk_` plus 64 hex
-characters) and return it once as `key` in the `201` response, with
-`cache-control: no-store`. With `sha256`, Narada stores the given hash.
+characters) and return it once as `key` in the `201` response (like every
+admin response, with `cache-control: no-store`). With `sha256`, Narada stores the given hash.
 Afterward, responses show only `sha256_prefix`, the first 8 hex characters.
 Key material and hashes appear in no response after creation, log, or audit
 row.
@@ -1154,9 +1173,12 @@ admin key.
 | 401 | `unauthorized` | Missing, unknown, or non-admin credential |
 | 404 | `not_found` | Unknown entity or route |
 | 405 | `method_not_allowed` | Method not supported by the route |
+| 408 | `request_timeout` | The body did not arrive within `server.request_body_timeout_seconds` |
 | 409 | `conflict` | Duplicate id or hash, deleting a non-empty organization or team, or an alias whose provider is not enabled |
+| 409 | `storage_disabled` | A catalog, usage, or audit path without `storage.sqlite_path` |
 | 413 | `payload_too_large` | Body over 1 MiB |
 | 415 | `unsupported_media_type` | Body without `content-type: application/json` |
+| 429 | `rate_limited` | Too many failed authentications from the client address; see `retry-after` |
 | 500 | `internal_error` | Nothing about the database is exposed |
 
 ### Persisted usage and budgets
@@ -1201,7 +1223,193 @@ counts, and `"Admin listener bound"` with the address. Each change logs an
 `info` `"Admin change"` with `actor`, `action`, and `target`. Admin HTTP
 requests log `"HTTP request completed"` with `listener = "admin"`, the matched
 route template, status, and duration; never bodies, path ids, query strings, or
-tokens. Failed authentication logs `"Admin request denied"` without the token.
+tokens. Failed authentication logs `"Admin request denied"` without the token,
+and a throttled request logs `"Admin request throttled"`.
+
+## Observability
+
+Narada has three observability surfaces: structured logs (see the sections
+above), Prometheus metrics on the admin listener, and opt-in OpenTelemetry
+traces. None of them records prompts, completions, request or response bodies,
+keys, raw URLs, query strings, or arbitrary header values.
+
+### Metrics
+
+`GET /metrics` on the admin listener serves the Prometheus text format
+(version 0.0.4, `content-type: text/plain; version=0.0.4; charset=utf-8`).
+It is available whenever the admin listener runs, with or without storage, and
+requires an admin key like every other admin path:
+
+```sh
+curl -sS -H "authorization: Bearer $ADMIN_KEY" http://127.0.0.1:9090/metrics
+```
+
+To let a Prometheus server scrape it without a key, set
+`admin.metrics_public = true` (`NARADA_ADMIN_METRICS_PUBLIC=true`) and keep the
+listener on a trusted network. The setting exposes only `/metrics`; all other
+admin paths still need a key. Metrics are kept in memory, are per process, and
+reset on restart.
+
+Labels come only from fixed sets and from configuration. No metric has a
+tenant (organization, team, or key) label, a model label, or a label derived
+from request data; use the [usage API](#usage-and-audit-queries) for
+per-tenant analysis. `listener` is `inference` or `admin`, and `route` is the
+matched route template (or `unmatched`).
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `narada_build_info` | gauge | `version` | Always 1 |
+| `process_start_time_seconds` | gauge | none | Process start, seconds since the Unix epoch |
+| `narada_http_requests_total` | counter | `listener`, `route`, `method`, `status_class` | Completed HTTP requests; `method` is a standard method or `OTHER`, `status_class` is `1xx` to `5xx` |
+| `narada_http_request_duration_seconds` | histogram | `listener`, `route` | Time until the response body ends |
+| `narada_http_requests_in_flight` | gauge | `listener` | Requests whose response has not ended |
+| `narada_upstream_attempts_total` | counter | `provider`, `mode`, `result` | Upstream attempts; `mode` is `native` or `translated`, `result` is `2xx`, `3xx`, `4xx`, `5xx`, `transport_error`, or `timeout` |
+| `narada_upstream_response_header_seconds` | histogram | `provider` | Time from sending an upstream request to its response headers |
+| `narada_tokens_total` | counter | `provider`, `kind` | Metered tokens; `kind` is `input`, `output`, `cache_read`, or `cache_write` |
+| `narada_cost_usd_total` | counter | `provider` | Metered cost in US dollars |
+| `narada_limit_rejections_total` | counter | `level`, `limit` | Limit rejections; `level` is `key`, `team`, or `organization`, `limit` is `rate_limited`, `concurrency_limited`, `budget_exceeded`, or `quota_exceeded` |
+| `narada_auth_failures_total` | counter | `listener` | Missing or invalid credentials |
+| `narada_permission_denials_total` | counter | `reason` | Authenticated requests denied by policy; `reason` is `route` or `model` |
+| `narada_circuit_breakers_open` | gauge | `provider` | Deployment circuit breakers currently open |
+| `narada_usage_events_dropped_total` | counter | `sink` | Usage events dropped from a full queue; `sink` is `file` or `database` |
+| `narada_catalog_swaps_total` | counter | none | Live catalog snapshots swapped in by management changes |
+
+Both histograms use the same fixed buckets, in seconds: 0.005, 0.01, 0.025,
+0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, and 300, plus `+Inf`. The
+HTTP duration histogram observes the full response, so a stream's duration is
+the stream's length.
+
+`GET /admin/v1/status` returns a small JSON summary (`version`,
+`uptime_seconds`, `storage`, `providers`, and `catalog` counts) and also works
+without storage.
+
+### Tracing
+
+Trace export is off unless `telemetry.otlp_endpoint` is set. Narada then sends
+OTLP/HTTP with protobuf bodies to that URL through a batch processor. The
+processor's queue is bounded: when the collector is slow or down, Narada drops
+spans rather than delay requests, logs a rate-limited warning, and flushes what
+it can within the shutdown window.
+
+```toml
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+service_name = "narada"
+sample_ratio = 0.1
+```
+
+```sh
+# Credentials for the collector belong in the environment.
+export NARADA_TELEMETRY_OTLP_HEADERS='authorization=Bearer replace-me'
+```
+
+Narada creates two span kinds for inference requests:
+
+| Span | Kind | Attributes |
+| --- | --- | --- |
+| `narada.request` | server | `http.request.method`, `http.route` (the route template), `http.response.status_code`, `narada.request_id`, and, once authenticated, `narada.key_id`, `narada.organization`, `narada.team` |
+| `narada.upstream_attempt` | client, a child of the request span | `narada.attempt_id`, `narada.attempt`, `narada.provider`, `narada.mode`, `narada.alias` and `narada.deployment_model` (routed requests), `http.response.status_code`, `narada.result`, `narada.input_tokens`, `narada.output_tokens`, `narada.cache_read_tokens`, `narada.cache_write_tokens`, `narada.cost_usd` |
+
+Sampling is parent-based: when a request carries a W3C `traceparent` header,
+its sampling decision applies, and Narada's span joins that trace. Otherwise
+Narada samples new traces with probability `telemetry.sample_ratio`. Narada
+never forwards `traceparent` or `tracestate` to providers; upstream requests
+carry only allowlisted headers. Spans carry no prompts, completions, bodies,
+URLs, query strings, header values, key material, or client model strings.
+Identifiers come from configuration, so do not put secrets in them. Only
+inference requests produce spans, not admin requests. `otlp_headers` values
+are secret and never logged.
+
+## Dashboard
+
+The admin listener serves a small administration dashboard at
+`http://127.0.0.1:9090/dashboard/`; `/` redirects there. It is a set of
+embedded static assets (no build step and no external resources) that call the
+management API from the browser: an overview from `GET /admin/v1/status`, and,
+with storage, usage, organizations (teams and keys), model aliases, pricing,
+and the audit log. Without storage, the dashboard shows only the overview and
+a note to set `storage.sqlite_path`.
+
+The dashboard's own assets (the page, script, and stylesheet) need no key
+because they hold no data. Every API call, including `/metrics`, needs one. The
+page asks for an admin key and keeps it in the browser tab's `sessionStorage`
+until you sign out or close the tab, then sends it as a bearer token to the
+same origin only. Assets carry a strict content security policy (`default-src
+'none'`; scripts, styles, images, and connections only from the same origin; no
+forms, frames, or base URL changes), `referrer-policy: no-referrer`,
+`x-content-type-options: nosniff`, and `cache-control: no-store`.
+
+Serve the dashboard only to trusted operators. Anyone with an admin key can
+change every tenant's keys and limits, and the listener serves plain HTTP, so
+put a TLS-terminating reverse proxy in front of it for remote access. See the
+[security policy](SECURITY.md).
+
+## Hardening
+
+Both listeners share one connection layer:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `server.header_read_timeout_seconds` | `30` | Time a client has to send request headers. It also closes a keep-alive connection that stays idle for that long. |
+| `server.request_body_timeout_seconds` | `60` | Time a client has to send a request body, counted from the end of the headers. A body that is too slow fails with `408` and the code `request_timeout`. |
+| `server.max_connections` | `10000` | Connections served at once, per listener. Further connections wait in the operating system's listen backlog until one closes. |
+
+Narada also sets `TCP_NODELAY` on accepted connections, so small streamed
+writes are not held back by Nagle's algorithm and delayed acknowledgements
+(see [benchmarks](docs/benchmarks.md)). The body timeout applies to reading the
+request, not to the response, so long streams are unaffected, and shutdown
+still drains in-flight requests within its deadline.
+
+The admin listener also throttles failed authentication. After 10 failed
+authentications from one client IP address within a 60-second window, every
+admin request from that address (even with a valid key) gets `429
+rate_limited` with a `retry-after` header until the window ends, and Narada
+logs an `info` `"Admin request throttled"`. Only requests that present an
+`Authorization` header count as failures, so a browser's automatic requests do
+not trip it. Narada tracks at most 10000 addresses and evicts the oldest window
+beyond that. State is per process and resets on restart. Behind a reverse proxy
+the peer address is the proxy's, so one client's failures throttle all clients
+behind it; apply per-client limits at the proxy as well.
+
+Deterministic robustness tests feed seeded random and mutated inputs to the
+parsers for client, provider, and operator data (SSE, usage extraction, request
+translation, decimals and dates) and check that they neither panic nor grow
+unbounded output, and that results do not depend on how input is chunked.
+They run with `cargo test`.
+
+## Compatibility testing
+
+Narada's native passthrough and translation are tested against the request
+shapes of the official SDKs.
+
+- **Fixtures:** `crates/narada/tests/fixtures/compat/` holds request bodies
+  captured from the OpenAI and Anthropic Python and TypeScript SDKs (sanitized,
+  with placeholder keys) and representative upstream responses written from
+  the providers' documented formats. Offline tests send them through Narada and
+  compare forwarded bodies byte for byte. See the fixtures'
+  [README](crates/narada/tests/fixtures/compat/README.md) for versions,
+  sanitization, and how to refresh them.
+- **Smoke test:** `scripts/compat/smoke.py` runs the official Python SDKs
+  against a local Narada and a local mock provider, with placeholder keys and
+  no network access beyond loopback. It is opt-in (`cargo test` does not run
+  it) and runs in the `compat` CI job. See its
+  [README](scripts/compat/README.md).
+
+## Benchmarks
+
+The `narada-bench` workspace crate provides a mock OpenAI and Anthropic
+provider, a closed-loop load generator, and a suite that measures the latency
+Narada adds over a direct-to-mock baseline.
+
+```sh
+cargo build --release --locked -p narada -p narada-bench
+target/release/narada-bench suite --narada target/release/narada
+```
+
+[docs/benchmarks.md](docs/benchmarks.md) documents the method, how to
+reproduce the runs, and one set of measured results with the environment that
+produced them. Narada makes no performance claims beyond those tables. Results
+depend on hardware and load, so compare only runs on the same machine.
 
 ## Docker
 

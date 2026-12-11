@@ -3,6 +3,11 @@ host = "127.0.0.1"
 port = 4000
 shutdown_timeout_seconds = 30
 max_request_body_bytes = 1048576
+# Both listeners: the time to send request headers (also the idle keep-alive
+# limit) and a request body, and the connections each serves at once.
+header_read_timeout_seconds = 30
+request_body_timeout_seconds = 60
+max_connections = 10000
 
 [logging]
 level = "info"
@@ -50,17 +55,28 @@ usage_queue_capacity = 10000
 # usage_retention_days = 90      # 1-36500; unset keeps all usage.
 # usage_queue_capacity = 10000
 
-# The admin listener serves the management API and runs only when at least one
-# admin key is set; admin keys require [storage] at serve time. Store each key's
-# SHA-256 from `narada keys generate`, never the key. Keep it on localhost, or
-# put TLS in front of it. The hash below is a placeholder.
+# The admin listener serves the management API, /metrics, and the dashboard,
+# and runs only when at least one admin key is set. Without [storage], the
+# management, usage, and audit paths answer 409 storage_disabled. Store each
+# key's SHA-256 from `narada keys generate`, never the key. Keep it on
+# localhost, or put TLS in front of it. The hash below is a placeholder.
+# metrics_public serves /metrics without an admin key.
 # [admin]
 # host = "127.0.0.1"
 # port = 9090
+# metrics_public = false
 #
 # [[admin.keys]]
 # id = "ops"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+
+# Opt-in OpenTelemetry trace export over OTLP/HTTP (protobuf). Unset
+# otlp_endpoint disables it. otlp_headers is a secret (name=value pairs,
+# comma-separated): set NARADA_TELEMETRY_OTLP_HEADERS instead of using a file.
+# [telemetry]
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# service_name = "narada"
+# sample_ratio = 1.0             # 0.0-1.0, the share of new traces sampled.
 
 # Prices are configured in TOML only (or in the database with storage), as decimal strings in USD per million
 # tokens. The entry with the longest matching model pattern applies, then the

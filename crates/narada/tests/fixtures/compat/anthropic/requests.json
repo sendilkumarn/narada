@@ -1,0 +1,223 @@
+{
+  "messages_basic": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_beta": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21",
+      "anthropic-beta": "context-1m-2025-08-07,token-efficient-tools-2025-02-19"
+    }
+  },
+  "messages_image": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_stream": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "NOT_GIVEN",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_system_cache_control": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_thinking": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "NOT_GIVEN",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_tool_result": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "messages_tools": {
+    "sdk": "anthropic-python 2.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "x-stainless-timeout": "600",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "Anthropic/Python 2.19.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "2.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "anthropic-version": "2026-10-21"
+    }
+  },
+  "ts_messages_basic": {
+    "sdk": "anthropic-sdk-typescript 1.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept": "application/json",
+      "user-agent": "Anthropic/JS 1.19.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-timeout": "600",
+      "x-stainless-lang": "js",
+      "x-stainless-package-version": "1.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v24.21.0",
+      "anthropic-version": "2026-10-21",
+      "content-type": "application/json",
+      "accept-language": "*",
+      "sec-fetch-mode": "cors",
+      "accept-encoding": "gzip, deflate"
+    }
+  },
+  "ts_messages_stream": {
+    "sdk": "anthropic-sdk-typescript 1.19.0",
+    "path": "/v1/messages",
+    "credential_header": "authorization",
+    "headers": {
+      "accept": "application/json",
+      "user-agent": "Anthropic/JS 1.19.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-timeout": "600",
+      "x-stainless-lang": "js",
+      "x-stainless-package-version": "1.19.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v24.21.0",
+      "anthropic-version": "2026-10-21",
+      "content-type": "application/json",
+      "accept-language": "*",
+      "sec-fetch-mode": "cors",
+      "accept-encoding": "gzip, deflate"
+    }
+  }
+}

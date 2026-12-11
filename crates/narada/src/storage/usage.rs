@@ -24,7 +24,10 @@ use tokio::{
 };
 
 use super::{Storage, StorageError, millis};
-use crate::metering::{event::UsageEvent, sink::UsageRecorder};
+use crate::{
+    metering::{event::UsageEvent, sink::UsageRecorder},
+    observability::metrics::{Metrics, UsageSinkKind},
+};
 
 /// Events the writer takes from the queue per transaction.
 const BATCH: usize = 256;
@@ -35,6 +38,7 @@ const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) struct DatabaseRecorder {
     sender: mpsc::Sender<UsageEvent>,
     drops: Arc<Mutex<Drops>>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 /// Owns the database usage writer task.
@@ -62,6 +66,7 @@ impl Storage {
         let recorder = DatabaseRecorder {
             sender,
             drops: Arc::clone(&drops),
+            metrics: None,
         };
         Ok((recorder, DatabaseWriter { stop, task, drops }))
     }
@@ -78,11 +83,22 @@ impl Storage {
     }
 }
 
+impl DatabaseRecorder {
+    /// Counts dropped events in `metrics`.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+}
+
 impl UsageRecorder for DatabaseRecorder {
     /// Offers the event to the writer's queue; when the queue is full (or
     /// the writer stopped) the event is dropped and counted.
     fn record(&self, event: &UsageEvent) {
         if self.sender.try_send(event.clone()).is_err() {
+            if let Some(metrics) = &self.metrics {
+                metrics.usage_event_dropped(UsageSinkKind::Database);
+            }
             let dropped = lock(&self.drops).record(Instant::now());
             if let Some(dropped) = dropped {
                 tracing::warn!(dropped, sink = "database", "Usage events dropped");
@@ -315,6 +331,7 @@ pub(crate) mod tests {
         let recorder = DatabaseRecorder {
             sender,
             drops: Arc::default(),
+            metrics: None,
         };
         (recorder, receiver)
     }
@@ -470,12 +487,23 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
+        let metrics = Arc::new(crate::observability::metrics::Metrics::default());
         let (recorder, writer) = storage.spawn_usage_writer().unwrap();
+        let recorder = recorder.with_metrics(Arc::clone(&metrics));
         for request in 1..=1_000 {
             recorder.record(&event(request, 1, 0));
         }
         writer.shutdown(deadline()).await;
         assert_eq!(count(&storage), 2);
+        let text = metrics.render(|_| 0);
+        assert_eq!(
+            crate::observability::metrics::value(
+                &text,
+                r#"narada_usage_events_dropped_total{sink="database"}"#
+            )
+            .as_deref(),
+            Some("998")
+        );
 
         let (recorder, mut receiver) = undrained(1);
         for request in 1..=1_000 {

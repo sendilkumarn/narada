@@ -1,0 +1,1 @@
+{"model":"gpt-4o-mini","messages":[{"role":"system","content":"You are a concise assistant."},{"role":"user","content":"Say hello."}],"max_completion_tokens":256,"stop":["\n\n"],"top_p":0.9}

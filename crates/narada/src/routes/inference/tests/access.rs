@@ -180,6 +180,7 @@ fn gateway(
             )
             .with_clock(clock),
         ),
+        &Arc::default(),
     )
 }
 
@@ -706,4 +707,76 @@ async fn request_logs_carry_the_principal_and_never_key_material_or_denied_model
     }
     assert!(!text.contains(DENIED_MODEL), "{text}");
     assert!(!text.contains("prompt-sentinel"), "{text}");
+}
+
+#[tokio::test]
+async fn auth_failures_and_denials_are_counted_without_request_data() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let meter = log_only_meter();
+    let metrics = Arc::clone(&meter.metrics);
+    let gateway = routes::router(
+        Readiness::default(),
+        4096,
+        Some(Inference::new(
+            GatewayKeys::new([GATEWAY_KEY]),
+            KeyStore::new(tenancy()),
+            upstreams(
+                &[(Provider::OpenAi, address), (Provider::Anthropic, address)],
+                DEADLINE,
+            ),
+            123,
+            no_aliases(),
+            3,
+            meter,
+        )),
+        &metrics,
+    );
+    for (provider, key, model, status) in [
+        (Provider::OpenAi, UNKNOWN_KEY, ALLOWED_MODEL, 401),
+        (Provider::Anthropic, DISABLED_KEY, ALLOWED_MODEL, 401),
+        (Provider::OpenAi, ROUTE_KEY, ALLOWED_MODEL, 403),
+        (Provider::OpenAi, KEY_MODELS_KEY, DENIED_MODEL, 403),
+        (Provider::Anthropic, KEY_MODELS_KEY, DENIED_MODEL, 403),
+    ] {
+        let response = gateway
+            .clone()
+            .oneshot(keyed(provider, key, model_body(model)))
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{key}");
+        drop(to_bytes(response.into_body(), 1024).await.unwrap());
+    }
+    assert_never_contacted(&listener);
+
+    let text = metrics.render(|_| 0);
+    for (series, expected) in [
+        (r#"narada_auth_failures_total{listener="inference"}"#, "2"),
+        (r#"narada_auth_failures_total{listener="admin"}"#, "0"),
+        (r#"narada_permission_denials_total{reason="route"}"#, "1"),
+        (r#"narada_permission_denials_total{reason="model"}"#, "2"),
+        (
+            r#"narada_http_requests_total{listener="inference",route="/v1/chat/completions",method="POST",status_class="4xx"}"#,
+            "3",
+        ),
+        (
+            r#"narada_http_requests_total{listener="inference",route="/v1/messages",method="POST",status_class="4xx"}"#,
+            "2",
+        ),
+        (
+            r#"narada_http_requests_in_flight{listener="inference"}"#,
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            crate::observability::metrics::value(&text, series).as_deref(),
+            Some(expected),
+            "{series}\n{text}"
+        );
+    }
+    // Labels never carry keys, models, or bodies.
+    for request_data in ["sentinel", "placeholder", ALLOWED_MODEL, "messages-only"] {
+        assert!(!text.contains(request_data), "{request_data}\n{text}");
+    }
 }

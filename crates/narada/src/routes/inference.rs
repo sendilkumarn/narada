@@ -39,6 +39,10 @@ use crate::{
     error::{ErrorDialect, GatewayError, apply_dialect},
     limits::Estimate,
     metering::sink::UsageSink,
+    observability::{
+        metrics::{AttemptResult, Denial, Metrics},
+        tracing::{self as traces, Routed},
+    },
     providers::{
         Adapter,
         capabilities::{Operation, Provider},
@@ -72,6 +76,7 @@ pub(crate) struct Inference {
     max_attempts: u32,
     sink: UsageSink,
     default_output_tokens: u32,
+    metrics: Arc<Metrics>,
 }
 
 /// Inference settings that do not change while serving.
@@ -92,6 +97,7 @@ impl Inference {
         live: Live,
         sink: UsageSink,
         settings: InferenceSettings,
+        metrics: Arc<Metrics>,
     ) -> Self {
         Self {
             authenticator: Authenticator::new(static_keys, KeyStore::default()),
@@ -101,6 +107,7 @@ impl Inference {
             max_attempts: settings.max_attempts,
             sink,
             default_output_tokens: settings.default_output_tokens,
+            metrics,
         }
     }
 
@@ -133,6 +140,7 @@ impl Inference {
                 max_attempts,
                 default_output_tokens: DEFAULT_OUTPUT_TOKENS,
             },
+            Arc::clone(&meter.metrics),
         )
     }
 
@@ -163,6 +171,7 @@ impl Inference {
         Meter {
             prices: Arc::clone(snapshot.prices()),
             sink: self.sink.clone(),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 
@@ -252,7 +261,12 @@ impl Inference {
                 }
             };
             let auth = middleware::from_fn_with_state(
-                GatewayAuth::new(inference.authenticator.clone(), credentials, operation),
+                GatewayAuth::new(
+                    inference.authenticator.clone(),
+                    credentials,
+                    operation,
+                    Arc::clone(&inference.metrics),
+                ),
                 require_gateway_key,
             );
             // The snapshot is read once, before authentication, and used
@@ -379,7 +393,12 @@ async fn buffered(
         .then(|| alias_model(&body))
         .flatten();
     if !policy.allows_model(model.as_deref()) {
-        log_denied(Some(&request_id), &principal, "model");
+        log_denied(
+            &inference.metrics,
+            Some(&request_id),
+            &principal,
+            Denial::Model,
+        );
         return GatewayError::ModelNotPermitted.into_response();
     }
 
@@ -388,7 +407,13 @@ async fn buffered(
     } else {
         Estimate::default()
     };
-    let admitted = match Admitted::admit(snapshot.limiter(), request_id, &principal, estimate) {
+    let admitted = match Admitted::admit(
+        &inference.metrics,
+        snapshot.limiter(),
+        request_id,
+        &principal,
+        estimate,
+    ) {
         Ok(admitted) => admitted,
         Err(error) => return error.into_response(),
     };
@@ -555,6 +580,7 @@ async fn forward(
     };
     // Unbuffered routes have no token or cost limits to estimate for.
     let admitted = Admitted::admit(
+        &native.inference.metrics,
         snapshot.limiter(),
         request_id,
         &principal,
@@ -620,14 +646,38 @@ impl ExchangeError {
 async fn send_upstream(
     transport: &Transport,
     request: Request,
-    attempt: Attempt,
+    mut attempt: Attempt,
     exceeded: &UploadLimit,
 ) -> Result<Observed, ExchangeError> {
     let attempt_id = Uuid::new_v4();
+    let span = traces::attempt_span(
+        attempt_id,
+        attempt.number,
+        attempt.provider,
+        attempt.mode,
+        attempt.routed.as_ref().map(|routed| Routed {
+            alias: &routed.alias,
+            deployment_model: &routed.deployment_model,
+        }),
+    );
     let started_at = SystemTime::now();
     let started = Instant::now();
     let result = transport.send(request).await;
-    let upstream_duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    let elapsed = started.elapsed();
+    let upstream_duration_ms = elapsed.as_secs_f64() * 1_000.0;
+    let attempt_result = match &result {
+        Ok(upstream) => AttemptResult::Status(upstream.status().as_u16()),
+        Err(error) => AttemptResult::Transport(*error),
+    };
+    attempt.meter.metrics.upstream_attempt(
+        attempt.provider,
+        attempt.mode,
+        attempt_result,
+        result.is_ok().then_some(elapsed),
+    );
+    traces::record_attempt(&span, attempt_result);
+    // The span ends with the attempt's usage event, or here on failure.
+    attempt.span = span;
     let result = if exceeded.0.load(Ordering::Acquire) {
         Err(ExchangeError::UploadLimit)
     } else {
@@ -737,9 +787,11 @@ impl HttpBody for TrackedUpload {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod compat;
     mod limits;
     mod metering;
     mod routed;
+    mod spans;
 
     use std::{net::SocketAddr, time::Duration};
 
@@ -816,6 +868,7 @@ mod tests {
                 max_attempts,
                 log_only_meter(),
             )),
+            &Arc::default(),
         )
     }
 
@@ -824,6 +877,7 @@ mod tests {
         Arc::new(Meter {
             prices: Arc::default(),
             sink: UsageSink::log_only(),
+            metrics: Arc::default(),
         })
     }
 
@@ -911,6 +965,7 @@ mod tests {
             GatewayError::NotFound => StatusCode::NOT_FOUND,
             GatewayError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             GatewayError::RequestBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            GatewayError::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             GatewayError::Unauthorized => StatusCode::UNAUTHORIZED,
             GatewayError::UpstreamUnavailable | GatewayError::UpstreamError => {
                 StatusCode::BAD_GATEWAY
@@ -951,6 +1006,11 @@ mod tests {
                 "request_body_too_large",
                 "request_too_large",
                 "Request body exceeds the configured limit",
+            ),
+            RequestTimeout => (
+                "request_timeout",
+                "timeout_error",
+                "Request body was not received in time",
             ),
             Unauthorized => (
                 "unauthorized",
@@ -1318,9 +1378,54 @@ mod tests {
         );
     }
 
+    /// A request body that sends a prefix and then nothing more.
+    struct Stalled(Option<&'static str>);
+
+    impl HttpBody for Stalled {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            match self.0.take() {
+                Some(prefix) => {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(prefix.as_bytes())))))
+                }
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_not_sent_in_time_is_a_408_in_the_route_dialect() {
+        // The upstream accepts nothing, so no request can be answered by it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway = app_with_providers(
+            &[(Provider::OpenAi, address), (Provider::Anthropic, address)],
+            1024,
+            DEADLINE,
+        );
+        for provider in PROVIDERS {
+            for prefix in [None, Some("{\"model\":")] {
+                let request = crate::server::with_body_timeout(
+                    request(provider, Body::new(Stalled(prefix))),
+                    Duration::from_millis(50),
+                );
+                let response = timeout(DEADLINE, gateway.clone().oneshot(request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_error(response, provider, GatewayError::RequestTimeout).await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn disabled_inference_falls_back_to_not_found() {
-        let gateway = routes::router(Readiness::default(), 1024, None);
+        let gateway = routes::router(Readiness::default(), 1024, None, &Arc::default());
         for provider in PROVIDERS {
             let response = gateway
                 .clone()

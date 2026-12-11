@@ -159,7 +159,8 @@ async fn organizations_teams_and_keys_are_managed_through_the_api() {
         assert!(!reply.text.contains(key), "{}", reply.text);
         assert!(!reply.text.contains(&hash), "{}", reply.text);
         assert!(!reply.text.contains(&given), "{}", reply.text);
-        assert!(reply.headers.get(header::CACHE_CONTROL).is_none());
+        // Every admin response has `no-store` since Milestone 10.
+        assert_eq!(reply.headers[header::CACHE_CONTROL], "no-store");
     }
     let keys = harness
         .get("/admin/v1/organizations/acme/teams/search/keys")
@@ -534,6 +535,34 @@ impl axum::body::HttpBody for Undeclared {
                 .map(|chunk| Ok(hyper::body::Frame::data(chunk))),
         )
     }
+}
+
+/// A body that never sends anything.
+struct Stalled;
+
+impl axum::body::HttpBody for Stalled {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_body_not_sent_in_time_is_a_408() {
+    let harness = Harness::new().await;
+    let request = Request::post("/admin/v1/organizations")
+        .header(header::AUTHORIZATION, format!("Bearer {ADMIN_KEY}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::new(Stalled))
+        .unwrap();
+    let request = crate::server::with_body_timeout(request, Duration::from_millis(50));
+    let reply = send_request(&harness.admin, request).await;
+    assert_error(&reply, StatusCode::REQUEST_TIMEOUT, "request_timeout");
 }
 
 #[tokio::test]

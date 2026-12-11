@@ -26,6 +26,7 @@ use crate::{
         strip::strip_usage_chunk,
         usage::{Format, extractor},
     },
+    observability::{metrics::Metrics, tracing as traces},
     providers::capabilities::{Operation, Provider},
 };
 
@@ -37,6 +38,7 @@ const EVENT_STREAM: &[u8] = b"text/event-stream";
 pub(crate) struct Meter {
     pub(crate) prices: Arc<PriceTable>,
     pub(crate) sink: UsageSink,
+    pub(crate) metrics: Arc<Metrics>,
 }
 
 /// Called once per attempt when its usage event is emitted, with the
@@ -67,6 +69,9 @@ pub(super) struct Attempt {
     /// Per-attempt completion callback (section 10) that reconciles the
     /// request's limits; none for requests no level limits.
     pub(super) hook: Option<CompletionHook>,
+    /// The attempt's trace span, set when it is sent; it ends with the
+    /// usage event.
+    pub(super) span: tracing::Span,
 }
 
 impl Attempt {
@@ -90,6 +95,7 @@ impl Attempt {
             routed: None,
             strip_usage: false,
             hook: None,
+            span: tracing::Span::none(),
         }
     }
 
@@ -317,6 +323,12 @@ impl Draft {
             pricing_version: priced.map(|priced| priced.effective_from),
         };
         attempt.meter.sink.emit(&event);
+        let cost = priced.map(|priced| priced.cost);
+        attempt
+            .meter
+            .metrics
+            .usage(attempt.provider, extracted.usage.as_ref(), cost);
+        traces::record_usage(&attempt.span, extracted.usage.as_ref(), cost);
         if let Some(hook) = attempt.hook {
             hook(
                 extracted.usage,

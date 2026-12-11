@@ -1,6 +1,7 @@
+mod connection;
+
 use std::{
-    fmt::Debug,
-    future::{Future, IntoFuture},
+    future::Future,
     io,
     pin::pin,
     sync::Arc,
@@ -9,6 +10,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use axum::{Router, serve::Listener};
+pub(crate) use connection::BodyTimeout;
+#[cfg(test)]
+pub(crate) use connection::with_body_timeout;
+use connection::{ConnectionSettings, TcpAcceptor};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
@@ -27,6 +32,7 @@ use crate::{
         snapshot::{Live, Snapshot, seed},
     },
     metering::sink::{FileSettings, UsageSink, UsageWriter},
+    observability::{metrics::Metrics, tracing::Tracing},
     providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
@@ -37,8 +43,9 @@ use crate::{
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
-pub(crate) async fn run(config: Config) -> Result<()> {
+pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     config.check_serve()?;
+    let metrics = Arc::new(Metrics::default());
     let storage = open_storage(&config).await?;
     let breaker = BreakerSettings {
         failure_threshold: config.routing.breaker_failure_threshold(),
@@ -57,13 +64,17 @@ pub(crate) async fn run(config: Config) -> Result<()> {
             (snapshot, Some(stored))
         }
         // Provider enablement still reads the TOML catalog, so it is copied.
-        None => (
-            build_snapshot(&config, config.catalog().clone(), breaker)?,
-            None,
-        ),
+        None => {
+            check_admin_keys(&config, config.catalog())?;
+            (
+                build_snapshot(&config, config.catalog().clone(), breaker)?,
+                None,
+            )
+        }
     };
     log_catalog(&snapshot);
-    let (sink, writers) = configure_metering(&config, storage.as_ref(), snapshot.catalog())?;
+    let (sink, writers) =
+        configure_metering(&config, storage.as_ref(), snapshot.catalog(), &metrics)?;
     let retention = match (&storage, config.storage().usage_retention_days()) {
         (Some(storage), Some(days)) => {
             Some(storage.spawn_retention(Duration::from_secs(u64::from(days) * SECONDS_PER_DAY)))
@@ -81,12 +92,13 @@ pub(crate) async fn run(config: Config) -> Result<()> {
                 stored,
                 AdminKeys::new(config.admin().keys()),
                 |provider| config.enablement(provider),
+                Arc::clone(&metrics),
             );
             (live, Some(Arc::new(control)))
         }
         _ => (Live::fixed(snapshot), None),
     };
-    let inference = configure_inference(&config, live, sink)?;
+    let inference = configure_inference(&config, live.clone(), sink, &metrics)?;
 
     let server = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
@@ -94,27 +106,48 @@ pub(crate) async fn run(config: Config) -> Result<()> {
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("cannot bind HTTP listener to {address}"))?;
+    let connections = ConnectionSettings::new(server);
     let readiness = Readiness::default();
-    let app = routes::router(readiness.clone(), server.max_request_body_bytes, inference);
+    let app = routes::router(
+        readiness.clone(),
+        server.max_request_body_bytes,
+        inference,
+        &metrics,
+    );
     tracing::info!(%address, "HTTP listener bound");
 
     let (stop_admin, admin_stopped) = watch::channel(false);
-    let admin = match control {
-        Some(control) => {
-            let address = config.admin().address();
-            let listener = TcpListener::bind(address)
-                .await
-                .with_context(|| format!("cannot bind admin listener to {address}"))?;
-            tracing::info!(%address, "Admin listener bound");
-            Some(tokio::spawn(serve_admin(
-                listener,
-                admin::router(control),
-                admin_stopped,
-                server.shutdown_timeout(),
-            )))
-        }
-        None => None,
+    // Admin keys start the admin listener, with or without storage.
+    let admin = if config.admin().keys().is_empty() {
+        None
+    } else {
+        let address = config.admin().address();
+        let listener = TcpListener::bind(address)
+            .await
+            .with_context(|| format!("cannot bind admin listener to {address}"))?;
+        tracing::info!(%address, storage = control.is_some(), "Admin listener bound");
+        let router = admin::router(admin::Admin {
+            keys: AdminKeys::new(config.admin().keys()),
+            control,
+            live,
+            metrics: Arc::clone(&metrics),
+            metrics_public: config.admin().metrics_public(),
+            providers: enabled_providers(&config),
+        });
+        Some(tokio::spawn(serve_admin(
+            TcpAcceptor::new(listener),
+            router,
+            connections,
+            admin_stopped,
+            server.shutdown_timeout(),
+        )))
     };
+    if traces.is_some() {
+        tracing::info!(
+            sample_ratio = config.telemetry.sample_ratio(),
+            "Trace export configured"
+        );
+    }
 
     // One signal stops both listeners; readiness covers inference only.
     let signal = async {
@@ -122,7 +155,15 @@ pub(crate) async fn run(config: Config) -> Result<()> {
         stop_admin.send_replace(true);
         result
     };
-    let result = serve(listener, app, readiness, signal, server.shutdown_timeout()).await;
+    let result = serve(
+        TcpAcceptor::new(listener),
+        app,
+        connections,
+        readiness,
+        signal,
+        server.shutdown_timeout(),
+    )
+    .await;
     stop_admin.send_replace(true);
     // Writers drain within the grace period that began with the shutdown
     // signal, after the HTTP servers have finished or given up.
@@ -139,6 +180,9 @@ pub(crate) async fn run(config: Config) -> Result<()> {
         }
     }
     writers.shutdown(retention, deadline).await;
+    if let Some(traces) = traces {
+        traces.shutdown(deadline).await;
+    }
     result.map(drop).context("HTTP server failed")
 }
 
@@ -258,6 +302,7 @@ fn configure_metering(
     config: &Config,
     storage: Option<&Storage>,
     catalog: &Catalog,
+    metrics: &Arc<Metrics>,
 ) -> Result<(UsageSink, Writers)> {
     let metering = &config.metering;
     let (sink, file) = match metering.usage_log_path() {
@@ -274,11 +319,13 @@ fn configure_metering(
         }
         None => (UsageSink::log_only(), None),
     };
+    let sink = sink.with_metrics(Arc::clone(metrics));
     let (sink, database) = match storage {
         Some(storage) => {
             let (recorder, writer) = storage
                 .spawn_usage_writer()
                 .context("cannot open the database at storage.sqlite_path")?;
+            let recorder = recorder.with_metrics(Arc::clone(metrics));
             (sink.with_recorder(Arc::new(recorder)), Some(writer))
         }
         None => (sink, None),
@@ -292,7 +339,24 @@ fn configure_metering(
     Ok((sink, Writers { file, database }))
 }
 
-fn configure_inference(config: &Config, live: Live, sink: UsageSink) -> Result<Option<Inference>> {
+/// The providers whose settings enable them.
+fn enabled_providers(config: &Config) -> Vec<Provider> {
+    [
+        (Provider::OpenAi, config.openai_enablement()),
+        (Provider::Anthropic, config.anthropic_enablement()),
+    ]
+    .into_iter()
+    .filter(|(_, enablement)| *enablement == ProviderEnablement::Enabled)
+    .map(|(provider, _)| provider)
+    .collect()
+}
+
+fn configure_inference(
+    config: &Config,
+    live: Live,
+    sink: UsageSink,
+    metrics: &Arc<Metrics>,
+) -> Result<Option<Inference>> {
     let mut providers = Vec::new();
     for (provider, settings, enablement) in [
         (
@@ -356,6 +420,7 @@ fn configure_inference(config: &Config, live: Live, sink: UsageSink) -> Result<O
                 max_attempts: config.routing.max_attempts(),
                 default_output_tokens: config.limits.default_output_tokens(),
             },
+            Arc::clone(metrics),
         )
     }))
 }
@@ -363,17 +428,16 @@ fn configure_inference(config: &Config, live: Live, sink: UsageSink) -> Result<O
 /// Serves the admin router until `stop`, then drains within
 /// `shutdown_timeout`.
 async fn serve_admin(
-    listener: TcpListener,
+    listener: TcpAcceptor,
     app: Router,
+    connections: ConnectionSettings,
     mut stop: watch::Receiver<bool>,
     shutdown_timeout: Duration,
 ) -> io::Result<()> {
     let mut graceful = stop.clone();
-    let server = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let _ = graceful.wait_for(|stopped| *stopped).await;
-        })
-        .into_future();
+    let server = connection::serve(listener, app, connections, async move {
+        let _ = graceful.wait_for(|stopped| *stopped).await;
+    });
     let mut server = pin!(server);
     let stopped = async move {
         // The guard is not `Send`, so it is dropped here.
@@ -390,22 +454,19 @@ async fn serve_admin(
 async fn serve<L: Listener>(
     listener: L,
     app: Router,
+    connections: ConnectionSettings,
     readiness: Readiness,
     shutdown_signal: impl Future<Output = io::Result<()>>,
     shutdown_timeout: Duration,
 ) -> io::Result<Option<Instant>>
 where
-    L::Addr: Debug,
+    L::Addr: Clone + Send + Sync + 'static,
 {
     let (stop, stop_requested) = oneshot::channel();
     let graceful = async move {
         let _ = stop_requested.await;
     };
-    let mut server = pin!(
-        axum::serve(listener, app)
-            .with_graceful_shutdown(graceful)
-            .into_future()
-    );
+    let mut server = pin!(connection::serve(listener, app, connections, graceful));
 
     readiness.set_ready(true);
     tokio::select! {
@@ -490,6 +551,12 @@ mod tests {
 
     use super::*;
 
+    const CONNECTIONS: ConnectionSettings = ConnectionSettings {
+        header_read_timeout: Duration::from_secs(30),
+        request_body_timeout: Duration::from_secs(60),
+        max_connections: 16,
+    };
+
     #[tokio::test]
     async fn shutdown_marks_unready_and_drains_an_active_request() {
         async fn slow(
@@ -511,6 +578,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             Duration::from_secs(5),
@@ -559,6 +627,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             deadline,
@@ -587,6 +656,7 @@ mod tests {
             serve(
                 listener,
                 Router::new(),
+                CONNECTIONS,
                 readiness.clone(),
                 async { Err(io::Error::other("signal failure")) },
                 Duration::from_secs(5),
@@ -606,11 +676,12 @@ mod tests {
     async fn the_management_router_reports_ready_while_serving() {
         let (mut client, listener, _) = test_transport::connection();
         let readiness = Readiness::default();
-        let app = routes::router(readiness.clone(), 1024, None);
+        let app = routes::router(readiness.clone(), 1024, None, &Arc::default());
         let (stop, signal) = oneshot::channel();
         let server = tokio::spawn(serve(
             listener,
             app,
+            CONNECTIONS,
             readiness.clone(),
             async move { signal.await.map_err(io::Error::other) },
             Duration::from_secs(5),

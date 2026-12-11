@@ -20,7 +20,10 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::metering::event::UsageEvent;
+use crate::{
+    metering::event::UsageEvent,
+    observability::metrics::{Metrics, UsageSinkKind},
+};
 
 /// Lines the writer takes from the queue per blocking write.
 const BATCH: usize = 256;
@@ -50,6 +53,7 @@ pub(crate) trait UsageRecorder: Send + Sync {
 pub(crate) struct UsageSink {
     file: Option<FileQueue>,
     recorder: Option<Arc<dyn UsageRecorder>>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 #[derive(Clone)]
@@ -71,6 +75,7 @@ impl UsageSink {
         Self {
             file: None,
             recorder: None,
+            metrics: None,
         }
     }
 
@@ -91,6 +96,7 @@ impl UsageSink {
                 drops: Arc::clone(&drops),
             }),
             recorder: None,
+            metrics: None,
         };
         Ok((sink, UsageWriter { stop, task, drops }))
     }
@@ -98,6 +104,12 @@ impl UsageSink {
     /// Also hands every event to `recorder`.
     pub(crate) fn with_recorder(mut self, recorder: Arc<dyn UsageRecorder>) -> Self {
         self.recorder = Some(recorder);
+        self
+    }
+
+    /// Counts dropped file events in `metrics`.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
         self
     }
 
@@ -117,6 +129,9 @@ impl UsageSink {
             return;
         }
         if file.sender.try_send(line).is_err() {
+            if let Some(metrics) = &self.metrics {
+                metrics.usage_event_dropped(UsageSinkKind::File);
+            }
             let dropped = lock(&file.drops).record(Instant::now());
             if let Some(dropped) = dropped {
                 tracing::warn!(dropped, "Usage events dropped");
@@ -466,6 +481,7 @@ mod tests {
                 drops: Arc::default(),
             }),
             recorder: None,
+            metrics: None,
         };
         (sink, receiver)
     }
@@ -605,12 +621,24 @@ mod tests {
     async fn full_queue_drops_file_events_without_blocking() {
         let dir = TempDir::new();
         let path = dir.file();
+        let metrics = Arc::new(Metrics::default());
         let (sink, writer) = UsageSink::with_file(settings(path.clone(), 1 << 20, 2, 2)).unwrap();
+        let sink = sink.with_metrics(Arc::clone(&metrics));
         for attempt in 1..=1_000 {
             sink.emit(&event(attempt));
         }
         writer.shutdown(deadline()).await;
         assert_eq!(attempts(&path), [1, 2]);
+        let text = metrics.render(|_| 0);
+        for (series, expected) in [
+            (r#"narada_usage_events_dropped_total{sink="file"}"#, "998"),
+            (r#"narada_usage_events_dropped_total{sink="database"}"#, "0"),
+        ] {
+            assert_eq!(
+                crate::observability::metrics::value(&text, series).as_deref(),
+                Some(expected)
+            );
+        }
 
         let (sink, mut receiver) = undrained(1);
         for attempt in 1..=1_000 {

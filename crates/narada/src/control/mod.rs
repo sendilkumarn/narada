@@ -37,6 +37,7 @@ use crate::{
         spec::{KeyPatch, KeySpec, LevelPatch, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     },
     config::{AdminKey, ProviderEnablement},
+    observability::metrics::Metrics,
     storage::{Storage, StorageError, audit::AuditRecord, catalog::Change, millis},
 };
 
@@ -169,6 +170,7 @@ pub(crate) struct Control {
     /// Serializes changes.
     changes: Mutex<()>,
     view: RwLock<Arc<View>>,
+    metrics: Arc<Metrics>,
 }
 
 impl Control {
@@ -179,6 +181,7 @@ impl Control {
         stored: Stored,
         admin_keys: AdminKeys,
         enablement: impl Fn(DeploymentProvider) -> ProviderEnablement,
+        metrics: Arc<Metrics>,
     ) -> Self {
         let view = View {
             snapshot: live.load(),
@@ -193,11 +196,8 @@ impl Control {
             anthropic: enablement(DeploymentProvider::Anthropic),
             changes: Mutex::new(()),
             view: RwLock::new(Arc::new(view)),
+            metrics,
         }
-    }
-
-    pub(crate) fn admin_keys(&self) -> &AdminKeys {
-        &self.admin_keys
     }
 
     pub(crate) fn storage(&self) -> &Storage {
@@ -743,6 +743,7 @@ impl Control {
             pricing,
         });
         self.live.swap(snapshot);
+        self.metrics.catalog_swapped();
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
 
         let target_id = target_id.or_else(|| pricing_id.map(|id| id.to_string()));

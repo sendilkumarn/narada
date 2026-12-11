@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–9)
+## Implemented architecture (Milestones 1–10)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -27,9 +27,10 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 9 adds an
-optional embedded SQLite database and runs without remote telemetry. The implemented modules preserve clear
-boundaries:
+until multiple crates have a concrete shared responsibility. Milestone 9 added an
+optional embedded SQLite database. Milestone 10 adds a second workspace member,
+the unpublished `narada-bench` crate (see below), plus metrics and opt-in
+trace export. The implemented modules preserve clear boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
   `providers.openai`, `providers.anthropic`, `translation`
@@ -163,7 +164,35 @@ boundaries:
   It owns the admin key store.
 - `admin`: The admin router on a separate listener, admin authentication, the
   handlers for `/admin/v1`, and the JSON shapes. It depends on `control`, not on
-  the inference routes.
+  the inference routes. The listener runs whenever admin keys exist; without
+  storage, `control` is absent and the catalog, usage, and audit handlers
+  answer `409 storage_disabled`, while `/metrics`, `GET /admin/v1/status`, and
+  the dashboard still work. Submodules:
+  - `admin::throttle`: Per-peer-IP throttling of failed authentication (10
+    failures in a 60-second window, at most 10000 tracked addresses), applied
+    before authentication.
+  - `admin::status`: The status endpoint and the `/metrics` handler.
+  - `admin::dashboard`: See below.
+  A response layer adds `nosniff` and `no-store` to every admin response.
+- `server`: Listener binding and startup stay in `server`; the connection loop
+  lives in `server::connection`, described below.
+- `observability`: Metrics and traces with no HTTP-route knowledge of their
+  own:
+  - `observability::metrics`: A hand-rolled registry of atomics with fixed
+    label sets and the Prometheus text exposition (format 0.0.4). Labels come
+    only from fixed enums and configuration, never from tenants or request
+    data, so cardinality is bounded. Route handlers, the limiter, auth, and the
+    usage sinks record into it through narrow methods, and breaker gauges are
+    read from the live snapshot at scrape time.
+  - `observability::tracing`: The opt-in OpenTelemetry export. With
+    `telemetry.otlp_endpoint`, it builds an OTLP/HTTP (protobuf) exporter that
+    sends through Narada's own hyper and rustls transport, behind a bounded
+    batch processor that drops spans when full. The `narada.request` and
+    `narada.upstream_attempt` spans are ordinary `tracing` spans with fixed,
+    non-sensitive attributes; only the OpenTelemetry layer records them, the log
+    layer ignores them, and without an endpoint they are disabled. It extracts
+    an incoming `traceparent` and never forwards it. Shutdown flushes the queue
+    within the shutdown deadline.
 
 ## Data and control planes
 
@@ -172,8 +201,8 @@ plane owns inference HTTP handling, authentication, authorization, policy
 enforcement, routing, provider calls, streaming, and usage metering. The
 control plane is partially implemented in Milestone 9: with storage enabled it
 owns the tenancy catalog, model aliases, pricing, key lifecycle, usage queries,
-the audit log, and the management API. The dashboard and metrics are planned
-for Milestone 10, and PostgreSQL and distributed operation for Milestone 11.
+the audit log, and the management API. Milestone 10 adds the dashboard and metrics
+to it. PostgreSQL and distributed operation are planned for Milestone 11.
 
 ### Live snapshot
 
@@ -210,7 +239,7 @@ flowchart LR
     Adapter -->|Usage events| Control
 ```
 
-The diagram depicts the system, including the Milestone 9 control plane. The HTTP foundation, gateway
+The diagram depicts the system, including the control plane. The HTTP foundation, gateway
 authentication with static and virtual keys, organization, team, and key route
 and model permissions, per-provider upstream transports, provider error dialects,
 capability declarations and validation, native OpenAI Chat Completions and
@@ -220,8 +249,9 @@ are implemented, as are usage metering with versioned pricing, costs, and usage
 events in logs and an optional rotating file, and in-memory per-process rate,
 concurrency, budget, and quota limits with reconciliation. Optional SQLite
 storage, the management API on a separate admin listener, persisted usage and
-budgets, and the audit log are implemented; the dashboard, metrics, and
-distributed operation are planned.
+budgets, and the audit log are implemented, as are the dashboard, Prometheus
+metrics, and opt-in trace export. Distributed operation is planned for
+Milestone 11.
 
 ### Provider protocols and transport
 
@@ -256,6 +286,49 @@ versioned TOML pricing so costs stay attributable to the applicable rules. The
 per-attempt completion hook reconciles reservations with metered usage.
 Coordinated limits across processes are planned.
 
+### Connection layer
+
+`server::connection` serves both listeners with hyper's HTTP/1 connection
+builder directly instead of `axum::serve`, so it can set limits axum does not
+expose. A `TcpAcceptor` wraps each `TcpListener`: it backs off after accept
+errors that are not about one connection (such as running out of file
+descriptors) instead of spinning, and sets `TCP_NODELAY` on accepted sockets.
+The accept loop holds a semaphore of `server.max_connections` permits per
+listener and takes a permit before accepting, so excess connections wait in the
+operating system's backlog, with no queue or task of Narada's own. Each
+connection task holds its permit until the connection closes.
+
+hyper's header read timeout (`server.header_read_timeout_seconds`, which also
+closes idle keep-alive connections) is driven by a Tokio timer. A body wrapper
+enforces `server.request_body_timeout_seconds` from the end of the request
+headers: reads past the deadline fail, and the error layers render that as
+`408 request_timeout` in the dialect of the matched route (the gateway or
+Anthropic format, or the admin format). On shutdown the loop stops accepting,
+signals each connection to finish gracefully, and returns once all are closed;
+the caller bounds that wait with the shutdown deadline.
+
+### Dashboard
+
+`admin::dashboard` holds three embedded static files (`index.html`, `app.js`,
+and `app.css`, included with `include_str!`; no build step, no dependencies, no
+external resources). The router serves them at `/dashboard/` without
+authentication, redirects `/` and `/dashboard` there, and attaches a strict
+content security policy and `referrer-policy: no-referrer`. The script is a
+client of the same `/admin/v1` API and `/metrics` any operator tool would use,
+so the dashboard has no privileges of its own: it asks for an admin key, keeps
+it in `sessionStorage`, and sends it as a bearer token to the same origin.
+
+### Benchmark crate
+
+`narada-bench` is a second, unpublished workspace member with a concrete
+responsibility: reproducible measurement. It depends on neither the `narada`
+library nor its internals, only on a built `narada` binary, so it measures the
+shipped executable. It has a mock OpenAI and Anthropic provider (`mock`), a
+closed-loop load generator with exact percentile statistics (`load`, `stats`),
+and a suite that starts Narada with generated configuration, runs baseline and
+through-Narada scenarios, and writes JSON and Markdown reports (`suite`).
+Results and method are in [benchmarks](benchmarks.md).
+
 ### Storage, observability, and deployment
 
 The standalone executable and container are the initial deployment modes.
@@ -264,10 +337,13 @@ Without storage, runtime state is in memory, plus the optional usage file. With
 the catalog, usage events, and audit rows; an admin listener, off unless admin
 keys exist and on localhost by default, manages it. Distributed operation is
 planned to use a shared PostgreSQL database and coordinated limits and budgets
-(Milestone 11). The current observability
-surface consists of health probes and structured local logs. Future metrics
-and tracing exports should be explicit operator choices and continue to
-exclude sensitive content.
+(Milestone 11). Observability (ADR-012) has three parts: structured local
+logs; Prometheus metrics at `/metrics` on the admin listener, kept in memory
+per process and without tenant labels; and opt-in OTLP trace export. Metrics
+and traces are explicit operator choices and exclude sensitive content.
+Compatibility with the official SDKs is covered by offline fixtures and an
+opt-in smoke test (`scripts/compat/`), and robustness tests feed seeded
+mutated inputs to the parsers.
 
 See the [roadmap](../ROADMAP.md) for milestones and
 [architecture decisions](adr/) for trade-offs.

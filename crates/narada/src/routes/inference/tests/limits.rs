@@ -96,6 +96,7 @@ struct Gateway {
     router: Router,
     upstream: TcpListener,
     probe: std::net::TcpListener,
+    metrics: Arc<Metrics>,
 }
 
 impl Gateway {
@@ -129,7 +130,9 @@ impl Gateway {
                 price(Provider::Anthropic, "claude-test*", 3_000_000, 15_000_000),
             ])),
             sink: UsageSink::log_only(),
+            metrics: Arc::default(),
         });
+        let metrics = Arc::clone(&meter.metrics);
         let inference = Inference::new(
             GatewayKeys::new([GATEWAY_KEY]),
             KeyStore::new(tenancy()),
@@ -153,9 +156,10 @@ impl Gateway {
             u32::try_from(DEFAULT_OUTPUT).unwrap(),
         );
         Self {
-            router: routes::router(Readiness::default(), 1 << 16, Some(inference)),
+            router: routes::router(Readiness::default(), 1 << 16, Some(inference), &metrics),
             upstream,
             probe,
+            metrics,
         }
     }
 
@@ -333,6 +337,23 @@ async fn requests_per_minute_rejects_the_second_request_in_both_dialects() {
             .await;
         // One request per minute refills in 60 seconds, rounded up.
         assert_eq!(retry_after.as_deref(), Some("60"), "{provider:?}");
+        let text = gateway.metrics.render(|_| 0);
+        for (series, expected) in [
+            (
+                r#"narada_limit_rejections_total{level="key",limit="rate_limited"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_rejections_total{level="team",limit="rate_limited"}"#,
+                "0",
+            ),
+        ] {
+            assert_eq!(
+                crate::observability::metrics::value(&text, series).as_deref(),
+                Some(expected),
+                "{series}"
+            );
+        }
     }
 }
 

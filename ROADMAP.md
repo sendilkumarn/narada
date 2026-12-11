@@ -53,17 +53,17 @@ of version 0.1.0.
 - Budget reservations and reconciliation
 - Usage quotas
 
-## Milestone 9 — Control plane (implemented, in review)
+## Milestone 9 — Control plane (implemented)
 
 - SQLite standalone storage and a management API
 - Persistent organizations, teams, virtual keys, model aliases, and pricing with key management
 - Persisted usage and budgets that survive restarts
 - Audit logs
 
-## Milestone 10 — Operations and production hardening
+## Milestone 10 — Operations and production hardening (implemented, in review)
 
-- Administration dashboard, OpenTelemetry, and metrics
-- Security hardening and compatibility testing
+- Administration dashboard, OpenTelemetry traces, and Prometheus metrics
+- Security hardening (timeouts, connection limit, admin throttling) and compatibility testing
 - Reproducible benchmarks
 
 ## Milestone 11 — Distributed deployment

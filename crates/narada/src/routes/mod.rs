@@ -4,25 +4,40 @@ mod inference;
 pub(crate) use inference::{Inference, InferenceSettings};
 
 use std::{
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
     time::Instant,
 };
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, MatchedPath, Request},
+    body::{Body, Bytes, HttpBody},
+    extract::{DefaultBodyLimit, MatchedPath, Request, State},
     http::{HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
+use hyper::body::{Frame, SizeHint};
 use tower_http::limit::RequestBodyLimitLayer;
+use tracing::{Instrument, Span};
 use uuid::Uuid;
 
-use crate::{REQUEST_ID_HEADER, access::principal::Principal, error::GatewayError};
+use crate::{
+    REQUEST_ID_HEADER,
+    access::principal::Principal,
+    error::GatewayError,
+    observability::{
+        metrics::{Listener, Metrics, RequestGuard},
+        tracing as traces,
+    },
+    providers::capabilities::Operation,
+    server::BodyTimeout,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct Readiness(Arc<AtomicBool>);
@@ -41,6 +56,7 @@ pub(crate) fn router(
     readiness: Readiness,
     max_request_body_bytes: usize,
     inference: Option<Inference>,
+    metrics: &Arc<Metrics>,
 ) -> Router {
     let mut app = with_body_limit(
         Router::new()
@@ -55,7 +71,10 @@ pub(crate) fn router(
     if let Some(inference) = inference {
         app = inference.mount(app, max_request_body_bytes);
     }
-    app.layer(middleware::from_fn(observe_request))
+    app.layer(middleware::from_fn_with_state(
+        Arc::clone(metrics),
+        observe_request,
+    ))
 }
 
 fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
@@ -71,8 +90,17 @@ fn with_body_limit(router: Router, max_request_body_bytes: usize) -> Router {
 #[derive(Clone)]
 struct UpstreamResponse;
 
+/// Renders body limit rejections, and failures to read a body that timed
+/// out, as gateway errors.
 async fn normalize_body_limit(request: Request, next: Next) -> Response {
+    let body_timeout = request.extensions().get::<BodyTimeout>().cloned();
     let response = next.run(request).await;
+    // Whatever the handler made of the failed read, the client was too slow.
+    if body_timeout.is_some_and(|timeout| timeout.expired())
+        && response.extensions().get::<UpstreamResponse>().is_none()
+    {
+        return GatewayError::RequestTimeout.into_response();
+    }
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && response.extensions().get::<UpstreamResponse>().is_none()
         && response.extensions().get::<GatewayError>().is_none()
@@ -82,19 +110,33 @@ async fn normalize_body_limit(request: Request, next: Next) -> Response {
     response
 }
 
-async fn observe_request(request: Request, next: Next) -> Response {
-    observe(None, request, next).await
+async fn observe_request(
+    State(metrics): State<Arc<Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    observe(Listener::Inference, &metrics, request, next).await
 }
 
 /// Middleware for the admin listener: like the inference listener's request
 /// log, with `listener = "admin"`.
-pub(crate) async fn observe_admin_request(request: Request, next: Next) -> Response {
-    observe(Some("admin"), request, next).await
+pub(crate) async fn observe_admin_request(
+    State(metrics): State<Arc<Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    observe(Listener::Admin, &metrics, request, next).await
 }
 
-/// Assigns the request id and logs the completed request. Never logs paths,
+/// Assigns the request id, logs the completed request, and records its
+/// metrics and, for inference requests, its server span. Never logs paths,
 /// query strings, headers, or bodies: only the matched route template.
-async fn observe(listener: Option<&'static str>, mut request: Request, next: Next) -> Response {
+async fn observe(
+    listener: Listener,
+    metrics: &Arc<Metrics>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let started = Instant::now();
     let request_id = Uuid::new_v4();
     // The string representation of a UUID is always a valid header value.
@@ -120,17 +162,33 @@ async fn observe(listener: Option<&'static str>, mut request: Request, next: Nex
         _ => "OTHER",
     };
     let route = request.extensions().get::<MatchedPath>().cloned();
+    let template = route.as_ref().map(MatchedPath::as_str);
+    let mut guard = metrics.start_request(listener, method, template);
+    let span = match template {
+        Some(template)
+            if listener == Listener::Inference
+                && [Operation::ChatCompletions, Operation::Messages]
+                    .iter()
+                    .any(|operation| operation.path() == template) =>
+        {
+            traces::request_span(method, template, request_id, request.headers())
+        }
+        _ => Span::none(),
+    };
 
-    let mut response = next.run(request).await;
+    let mut response = next.run(request).instrument(span.clone()).await;
     if let Some(value) = request_id_header {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
 
     // Identifiers are configuration, not secrets; the principal holds no key material.
     let principal = response.extensions().get::<Principal>();
+    let status = response.status().as_u16();
+    guard.set_status(status);
+    traces::record_response(&span, status, principal);
     tracing::info!(
         %request_id,
-        listener,
+        listener = (listener == Listener::Admin).then_some("admin"),
         method,
         route = route.as_ref().map(MatchedPath::as_str).unwrap_or_default(),
         status = response.status().as_u16(),
@@ -140,7 +198,42 @@ async fn observe(listener: Option<&'static str>, mut request: Request, next: Nex
         team = principal.and_then(Principal::team),
         "HTTP request completed",
     );
-    response
+    // The request ends with its response body.
+    response.map(|body| {
+        Body::new(Observed {
+            body,
+            _guard: guard,
+            _span: span,
+        })
+    })
+}
+
+/// A response body that ends its request's metrics and span when it ends
+/// or is dropped.
+struct Observed {
+    body: Body,
+    _guard: RequestGuard,
+    _span: Span,
+}
+
+impl HttpBody for Observed {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 #[cfg(test)]
@@ -191,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn probes_and_version_follow_their_contracts() {
         let readiness = Readiness::default();
-        let app = router(readiness.clone(), 32, None);
+        let app = router(readiness.clone(), 32, None, &Arc::default());
 
         for (path, status, body) in [
             ("/health", StatusCode::OK, json!({"status": "ok"})),
@@ -222,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn routing_errors_include_an_id_and_preserve_allowed_methods() {
-        let app = router(Readiness::default(), 32, None);
+        let app = router(Readiness::default(), 32, None, &Arc::default());
 
         let missing = request(&app, Method::GET, "/absent").await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
@@ -245,7 +338,7 @@ mod tests {
 
     #[tokio::test]
     async fn content_length_limit_applies_before_routing_fallbacks() {
-        let app = router(Readiness::default(), 4, None);
+        let app = router(Readiness::default(), 4, None, &Arc::default());
         for path in ["/health", "/absent"] {
             let request = HttpRequest::get(path)
                 .header(header::CONTENT_LENGTH, "5")
@@ -267,8 +360,9 @@ mod tests {
             StatusCode::NO_CONTENT
         }
 
-        let app = with_body_limit(Router::new().route("/consume", post(consume)), 4)
-            .layer(middleware::from_fn(observe_request));
+        let app = with_body_limit(Router::new().route("/consume", post(consume)), 4).layer(
+            middleware::from_fn_with_state(Arc::<Metrics>::default(), observe_request),
+        );
         for (chunks, expected_status) in [
             ("2\r\n12\r\n2\r\n34\r\n0\r\n\r\n", "204"),
             ("2\r\n12\r\n3\r\n345\r\n0\r\n\r\n", "413"),
@@ -319,8 +413,9 @@ mod tests {
             return;
         }
         let log = LogBuffer::default();
-        let app = with_body_limit(Router::new().route("/items/{item}", post(route)), 128)
-            .layer(middleware::from_fn(observe_request));
+        let app = with_body_limit(Router::new().route("/items/{item}", post(route)), 128).layer(
+            middleware::from_fn_with_state(Arc::<Metrics>::default(), observe_request),
+        );
         let request = HttpRequest::post("/items/path-sentinel?query-sentinel")
             .header(REQUEST_ID_HEADER, "request-id-sentinel")
             .header(header::AUTHORIZATION, "authorization-sentinel")
@@ -366,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn head_requests_to_probes_succeed_without_a_body() {
-        let app = router(Readiness::default(), 32, None);
+        let app = router(Readiness::default(), 32, None, &Arc::default());
         let response = request(&app, Method::HEAD, "/health").await;
         assert_eq!(response.status(), StatusCode::OK);
         response_id(&response);
@@ -380,8 +475,9 @@ mod tests {
             headers[REQUEST_ID_HEADER].to_str().unwrap().to_owned()
         }
 
-        let app = with_body_limit(Router::new().route("/echo", get(echo)), 32)
-            .layer(middleware::from_fn(observe_request));
+        let app = with_body_limit(Router::new().route("/echo", get(echo)), 32).layer(
+            middleware::from_fn_with_state(Arc::<Metrics>::default(), observe_request),
+        );
         let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
             let request = HttpRequest::get("/echo")
@@ -403,7 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_management_route_rejects_other_methods() {
-        let app = router(Readiness::default(), 32, None);
+        let app = router(Readiness::default(), 32, None, &Arc::default());
         for path in ["/health", "/ready", "/version"] {
             for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
                 let response = request(&app, method.clone(), path).await;
@@ -426,7 +522,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_paths_of_any_method_are_not_found() {
-        let app = router(Readiness::default(), 32, None);
+        let app = router(Readiness::default(), 32, None, &Arc::default());
         for (method, path) in [
             (Method::GET, "/"),
             (Method::GET, "/health/"),
@@ -444,7 +540,7 @@ mod tests {
 
     #[tokio::test]
     async fn bodies_within_the_limit_are_accepted() {
-        let app = router(Readiness::default(), 4, None);
+        let app = router(Readiness::default(), 4, None, &Arc::default());
         let request = HttpRequest::get("/health")
             .header(header::CONTENT_LENGTH, "4")
             .body(Body::from("1234"))
@@ -455,7 +551,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_body_response_is_a_consistent_json_document() {
-        let app = router(Readiness::default(), 4, None);
+        let app = router(Readiness::default(), 4, None, &Arc::default());
         let request = HttpRequest::get("/health")
             .header(header::CONTENT_LENGTH, "5")
             .body(Body::from("12345"))

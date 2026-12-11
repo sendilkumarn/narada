@@ -1,0 +1,282 @@
+{
+  "chat_basic": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_image": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_json_schema": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_max_completion_tokens": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_parallel_tool_calls": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_stream": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_stream_tools": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_stream_usage": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_tool_result": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_tools": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_user": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "chat_user_metadata": {
+    "sdk": "openai-python 3.66.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept-encoding": "gzip, deflate",
+      "accept": "application/json",
+      "content-type": "application/json",
+      "user-agent": "OpenAI/Python 3.66.0",
+      "x-stainless-lang": "python",
+      "x-stainless-package-version": "3.66.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "CPython",
+      "x-stainless-runtime-version": "3.12.16",
+      "x-stainless-async": "false",
+      "x-stainless-retry-count": "0",
+      "x-stainless-read-timeout": "600"
+    }
+  },
+  "ts_chat_basic": {
+    "sdk": "openai-node 7.72.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept": "application/json",
+      "user-agent": "OpenAI/JS 7.72.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-lang": "js",
+      "x-stainless-package-version": "7.72.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v24.21.0",
+      "content-type": "application/json",
+      "accept-language": "*",
+      "sec-fetch-mode": "cors",
+      "accept-encoding": "gzip, deflate"
+    }
+  },
+  "ts_chat_stream_usage": {
+    "sdk": "openai-node 7.72.0",
+    "path": "/v1/chat/completions",
+    "credential_header": "authorization",
+    "headers": {
+      "accept": "application/json",
+      "user-agent": "OpenAI/JS 7.72.0",
+      "x-stainless-retry-count": "0",
+      "x-stainless-lang": "js",
+      "x-stainless-package-version": "7.72.0",
+      "x-stainless-os": "Linux",
+      "x-stainless-arch": "x64",
+      "x-stainless-runtime": "node",
+      "x-stainless-runtime-version": "v24.21.0",
+      "content-type": "application/json",
+      "accept-language": "*",
+      "sec-fetch-mode": "cors",
+      "accept-encoding": "gzip, deflate"
+    }
+  }
+}

@@ -26,6 +26,9 @@ const SETTINGS: &[&str] = &[
     "NARADA_SERVER_PORT",
     "NARADA_SERVER_SHUTDOWN_TIMEOUT_SECONDS",
     "NARADA_SERVER_MAX_REQUEST_BODY_BYTES",
+    "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
+    "NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS",
+    "NARADA_SERVER_MAX_CONNECTIONS",
     "NARADA_LOGGING_LEVEL",
     "NARADA_LOGGING_FORMAT",
     "NARADA_GATEWAY_API_KEYS",
@@ -52,6 +55,11 @@ const SETTINGS: &[&str] = &[
     "NARADA_ADMIN_HOST",
     "NARADA_ADMIN_PORT",
     "NARADA_ADMIN_KEYS",
+    "NARADA_ADMIN_METRICS_PUBLIC",
+    "NARADA_TELEMETRY_OTLP_ENDPOINT",
+    "NARADA_TELEMETRY_OTLP_HEADERS",
+    "NARADA_TELEMETRY_SERVICE_NAME",
+    "NARADA_TELEMETRY_SAMPLE_RATIO",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -398,6 +406,24 @@ fn configured_body_limit_is_enforced_over_tcp() {
     assert_eq!(rejected.status, 413);
     rejected.request_id();
     assert_eq!(rejected.json()["error"]["code"], "request_body_too_large");
+}
+
+#[test]
+fn a_client_slow_to_send_headers_is_disconnected() {
+    let server = Server::start(&[("NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS", "1")]);
+    let mut stream = server.connect();
+    let started = Instant::now();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: narada.test\r\nX-Slow: ")
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(!String::from_utf8_lossy(&raw).contains("HTTP/1.1 200"));
+    // The server still serves complete requests and shuts down cleanly.
+    assert_eq!(server.get("/health").status, 200);
+    let (status, log) = server.stop("TERM");
+    assert!(status.success(), "{status}\n{}", log.join("\n"));
 }
 
 #[test]
@@ -1592,18 +1618,233 @@ fn manages_a_key_through_the_admin_listener_and_stores_its_usage() {
     );
 }
 
+/// The value of the sample `series` (name and labels) in an exposition.
+fn sample(text: &str, series: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(series)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(str::to_owned)
+    })
+}
+
 #[test]
-fn admin_keys_without_storage_fail_startup() {
-    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut server = Server::spawn(
-        occupied.local_addr().unwrap().port(),
-        &[("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY)))],
+fn scrapes_metrics_without_storage_after_an_inference_request() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let mut server = Server::start(&[
+        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        (
+            "NARADA_OPENAI_BASE_URL",
+            &format!("http://{}/v1", upstream.local_addr().unwrap()),
+        ),
+        ("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY))),
+        ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+    ]);
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+
+    let mock = answer_chat_once(upstream);
+    let response = server.send(&chat_request(GATEWAY_KEY, "client-model-sentinel"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    mock.join().unwrap();
+    assert_eq!(
+        server
+            .send(&chat_request("wrong-key-sentinel-0000", "m"))
+            .status,
+        401
     );
-    while server.wait_for_line(|_| false).is_some() {}
-    assert_eq!(server.child.wait().unwrap().code(), Some(1));
-    let stderr = server.log.join("\n");
+
+    let metrics = admin_request(admin, "GET", "/metrics", None);
+    assert_eq!(metrics.status, 200, "{}", metrics.body);
+    assert_eq!(
+        metrics.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let text = &metrics.body;
+    for (series, expected) in [
+        (
+            r#"narada_http_requests_total{listener="inference",route="/v1/chat/completions",method="POST",status_class="2xx"}"#,
+            "1",
+        ),
+        (
+            r#"narada_http_requests_total{listener="inference",route="/v1/chat/completions",method="POST",status_class="4xx"}"#,
+            "1",
+        ),
+        (
+            r#"narada_upstream_attempts_total{provider="openai",mode="native",result="2xx"}"#,
+            "1",
+        ),
+        (
+            r#"narada_tokens_total{provider="openai",kind="input"}"#,
+            "12",
+        ),
+        (
+            r#"narada_tokens_total{provider="openai",kind="output"}"#,
+            "3",
+        ),
+        (r#"narada_auth_failures_total{listener="inference"}"#, "1"),
+        (
+            r#"narada_http_requests_in_flight{listener="inference"}"#,
+            "0",
+        ),
+        ("narada_catalog_swaps_total", "0"),
+    ] {
+        assert_eq!(
+            sample(text, series).as_deref(),
+            Some(expected),
+            "{series}\n{text}"
+        );
+    }
+    assert!(!text.contains("sentinel"), "{text}");
+    assert!(!text.contains("gpt-test"), "{text}");
+
+    // Without a key, and without storage for the management API.
+    let mut stream = TcpStream::connect_timeout(&admin, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: narada.test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert_eq!(Response::parse(&raw).status, 401);
+    let disabled = admin_request(admin, "GET", "/admin/v1/organizations", None);
+    assert_eq!(disabled.status, 409);
+    assert_eq!(disabled.json()["error"]["code"], "storage_disabled");
+    let status = admin_request(admin, "GET", "/admin/v1/status", None).json();
+    assert_eq!(status["storage"], false);
+    assert_eq!(status["providers"], serde_json::json!(["openai"]));
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+    let log_text = log.join("\n");
+    assert!(!log_text.contains("narada.request"), "{log_text}");
+}
+
+/// Answers one OpenAI chat request from `upstream` with fixed usage.
+fn answer_chat_once(upstream: TcpListener) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = concat!(
+            r#"{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-test","#,
+            r#""choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}"#,
+        );
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+        head
+    })
+}
+
+#[test]
+fn exports_request_spans_over_otlp_and_flushes_them_on_sigterm() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/traces", collector.local_addr().unwrap());
+    let server = Server::start(&[
+        ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        (
+            "NARADA_OPENAI_BASE_URL",
+            &format!("http://{}/v1", upstream.local_addr().unwrap()),
+        ),
+        ("NARADA_TELEMETRY_OTLP_ENDPOINT", &endpoint),
+        (
+            "NARADA_TELEMETRY_OTLP_HEADERS",
+            "x-collector-token=collector-header-sentinel",
+        ),
+        ("NARADA_TELEMETRY_SERVICE_NAME", "narada-e2e"),
+    ]);
+    let collected = thread::spawn(move || {
+        let (stream, _) = collector.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        (head, body)
+    });
+    let mock = answer_chat_once(upstream);
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let body = r#"{"model":"gpt-test","messages":[{"role":"user","content":"prompt-sentinel"}]}"#;
+    let response = server.send(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {GATEWAY_KEY}\r\n\
+             traceparent: {traceparent}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(response.status, 200, "{}", response.body);
+    let upstream_head = mock.join().unwrap();
+    assert!(!upstream_head.contains("traceparent"), "{upstream_head}");
+
+    // The batch is exported within the shutdown grace period.
+    let (status, log) = server.stop("TERM");
+    let log_text = log.join("\n");
+    assert_eq!(status.code(), Some(0), "{log_text}");
+    let (head, body) = collected.join().unwrap();
+    assert!(head.starts_with("POST /v1/traces HTTP/1.1\r\n"), "{head}");
     assert!(
-        stderr.contains("admin.keys requires storage.sqlite_path"),
-        "{stderr}"
+        head.contains("x-collector-token: collector-header-sentinel\r\n"),
+        "{head}"
     );
+    let body = String::from_utf8_lossy(&body);
+    for expected in ["narada.request", "narada.upstream_attempt", "narada-e2e"] {
+        assert!(body.contains(expected), "{expected}");
+    }
+    assert!(!body.contains("sentinel"));
+    // Trace context arrives in binary form, so its id is not text here.
+    let messages: Vec<_> = json_lines(&log)
+        .into_iter()
+        .filter_map(|event| event["fields"]["message"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "Trace export configured"),
+        "{log_text}"
+    );
+    assert!(
+        messages.iter().any(|message| message == "Traces flushed"),
+        "{log_text}"
+    );
+    assert!(
+        !log_text.contains("collector-header-sentinel"),
+        "{log_text}"
+    );
+    assert!(!log_text.contains(&endpoint), "{log_text}");
 }

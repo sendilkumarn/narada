@@ -142,6 +142,7 @@ impl UsageFile {
             meter: Arc::new(Meter {
                 prices: Arc::new(prices),
                 sink,
+                metrics: Arc::default(),
             }),
         }
     }
@@ -224,6 +225,7 @@ impl Upstreams {
                 3,
                 Arc::clone(meter),
             )),
+            &meter.metrics,
         )
     }
 }
@@ -652,6 +654,46 @@ async fn translated_attempts_record_the_provider_usage_before_translation() {
         virtual_key(),
         anthropic_event("chat_completions", "translated", false),
     );
+    // Metrics count the same attempt, its tokens, and its exact cost.
+    let text = usage.meter.metrics.render(|_| 0);
+    for (series, expected) in [
+        (
+            r#"narada_upstream_attempts_total{provider="anthropic",mode="translated",result="2xx"}"#,
+            "1",
+        ),
+        (
+            r#"narada_upstream_attempts_total{provider="anthropic",mode="native",result="2xx"}"#,
+            "0",
+        ),
+        (
+            r#"narada_tokens_total{provider="anthropic",kind="input"}"#,
+            "3",
+        ),
+        (
+            r#"narada_tokens_total{provider="anthropic",kind="output"}"#,
+            "7",
+        ),
+        (
+            r#"narada_tokens_total{provider="anthropic",kind="cache_read"}"#,
+            "2",
+        ),
+        (
+            r#"narada_tokens_total{provider="anthropic",kind="cache_write"}"#,
+            "1",
+        ),
+        (
+            r#"narada_cost_usd_total{provider="anthropic"}"#,
+            "0.00011835",
+        ),
+        (r#"narada_cost_usd_total{provider="openai"}"#, "0.0"),
+    ] {
+        assert_eq!(
+            crate::observability::metrics::value(&text, series).as_deref(),
+            Some(expected),
+            "{series}"
+        );
+    }
+    assert!(!text.contains(CLIENT_MODEL), "{text}");
 
     let mut usage = UsageFile::new();
     let gateway = upstreams.gateway(&usage.meter);
