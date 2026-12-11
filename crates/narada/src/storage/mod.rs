@@ -43,6 +43,23 @@ use crate::{config::StorageBackend, limits::Scope, observability::metrics::Metri
 
 /// How long a SQLite statement waits for a lock held by another connection.
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much longer than the pool's connect timeout a PostgreSQL operation
+/// may take: the 10 s statement timeout plus a margin. The statement timeout
+/// is enforced by the server, so a server that stops responding without
+/// closing connections would otherwise hold callers indefinitely.
+const POSTGRES_OPERATION_MARGIN: Duration = Duration::from_secs(15);
+
+/// Bounds one PostgreSQL operation; a timeout is [`StorageError::Unavailable`].
+async fn bounded<T>(
+    postgres: &postgres::Postgres,
+    operation: impl Future<Output = Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    let limit = postgres.connect_timeout() + POSTGRES_OPERATION_MARGIN;
+    tokio::time::timeout(limit, operation)
+        .await
+        .unwrap_or(Err(StorageError::Unavailable(None)))
+}
 /// The default `storage.usage_queue_capacity`.
 const DEFAULT_USAGE_QUEUE_CAPACITY: usize = 10_000;
 
@@ -211,7 +228,7 @@ impl Storage {
                 })
                 .await
             }
-            Backend::Postgres(postgres) => postgres.load_catalog().await,
+            Backend::Postgres(postgres) => bounded(postgres, postgres.load_catalog()).await,
         };
         self.observed(Operation::LoadCatalog, result)
     }
@@ -223,7 +240,9 @@ impl Storage {
     pub(crate) async fn catalog_version(&self) -> Result<Option<i64>, StorageError> {
         let result = match &self.backend {
             Backend::Sqlite(_) => Ok(None),
-            Backend::Postgres(postgres) => postgres.catalog_version().await.map(Some),
+            Backend::Postgres(postgres) => bounded(postgres, postgres.catalog_version())
+                .await
+                .map(Some),
         };
         self.observed(Operation::CatalogVersion, result)
     }
@@ -235,7 +254,7 @@ impl Storage {
     pub(crate) async fn catalog_is_empty(&self) -> Result<bool, StorageError> {
         let result = match &self.backend {
             Backend::Sqlite(sqlite) => Self::blocking(sqlite, Sqlite::catalog_is_empty).await,
-            Backend::Postgres(postgres) => postgres.catalog_is_empty().await,
+            Backend::Postgres(postgres) => bounded(postgres, postgres.catalog_is_empty()).await,
         };
         self.observed(Operation::LoadCatalog, result)
     }
@@ -262,7 +281,9 @@ impl Storage {
             Backend::Sqlite(sqlite) => {
                 Self::blocking(sqlite, move |sqlite| sqlite.apply(changes, audit)).await
             }
-            Backend::Postgres(postgres) => postgres.apply(&changes, &audit, expected_version).await,
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.apply(&changes, &audit, expected_version)).await
+            }
         };
         self.observed(Operation::ApplyChange, result)
     }
@@ -307,7 +328,9 @@ impl Storage {
             Backend::Sqlite(sqlite) => {
                 Self::blocking(sqlite, move |sqlite| sqlite.audit_page(limit, before)).await
             }
-            Backend::Postgres(postgres) => postgres.audit_page(limit, before).await,
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.audit_page(limit, before)).await
+            }
         };
         self.observed(Operation::AuditPage, result)
     }
@@ -329,7 +352,7 @@ impl Storage {
             Backend::Sqlite(sqlite) => {
                 Self::blocking(sqlite, move |sqlite| sqlite.usage_summary(&query)).await
             }
-            Backend::Postgres(postgres) => postgres.usage_summary(&query).await,
+            Backend::Postgres(postgres) => bounded(postgres, postgres.usage_summary(&query)).await,
         };
         self.observed(Operation::UsageSummary, result)
     }
@@ -348,7 +371,7 @@ impl Storage {
             Backend::Sqlite(sqlite) => {
                 Self::blocking(sqlite, move |sqlite| sqlite.spend(&scopes)).await
             }
-            Backend::Postgres(postgres) => postgres.spend(&scopes).await,
+            Backend::Postgres(postgres) => bounded(postgres, postgres.spend(&scopes)).await,
         };
         self.observed(Operation::Spend, result)
     }
@@ -375,7 +398,9 @@ impl Storage {
                 })
                 .await
             }
-            Backend::Postgres(postgres) => postgres.prune_usage(before_ms, batch_size).await,
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.prune_usage(before_ms, batch_size)).await
+            }
         };
         self.observed(Operation::Retention, result)
     }
@@ -393,7 +418,7 @@ impl Storage {
             }
             Backend::Postgres(postgres) => {
                 let records: Vec<_> = events.iter().map(usage::UsageRecord::from).collect();
-                postgres.insert_usage(&records).await
+                bounded(postgres, postgres.insert_usage(&records)).await
             }
         }
     }

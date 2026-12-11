@@ -75,6 +75,33 @@ snapshot before answering; other nodes follow within moments through
 is lost. A change that races with one on another node reloads and validates
 again, up to three attempts, then answers `409 catalog_conflict`.
 
+## Cluster limits
+
+With PostgreSQL, rate, token, concurrency, budget, and quota limits are
+shared by all live nodes.
+
+- **Requests and tokens per minute** use windows aligned to the UTC minute.
+  Each node claims allowance in blocks (see `cluster.lease_fraction` under
+  [Sizing](#sizing)), so a window never exceeds its limit. Tokens used beyond
+  a request's estimate are added to the window afterwards, as on a single
+  node.
+- **Concurrency** slots are leased in blocks the same way; slots a node has
+  not used for one heartbeat are returned.
+- **Budgets and token quotas** are exact: each request reserves its estimate
+  against the shared ledger in one transaction. Settled spend is written every
+  `cluster.flush_millis` and at graceful shutdown.
+- A request within allowance its node already holds never waits on the
+  database. One that needs a new block, lease, or reservation waits at most
+  10 seconds, then fails with `503 limits_unavailable`.
+- Changing a scope's limits starts fresh shared state for it on every node,
+  and its ledger is reseeded from stored usage.
+- When several levels fail at once, rate and concurrency rejections are
+  reported before budget and quota rejections (a single node reports the
+  first failing level).
+- `narada_limit_claims_total{kind,result}` counts claims from the database
+  (`kind`: `requests`, `tokens`, `concurrency`, `budget`, `quota`; `result`:
+  `granted`, `partial`, `exhausted`, `error`).
+
 ## Failures
 
 - **Database unreachable.** Nodes keep serving their last catalog. Requests

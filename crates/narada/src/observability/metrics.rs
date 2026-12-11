@@ -75,6 +75,19 @@ const LIMITS: [&str; 4] = [
     "budget_exceeded",
     "quota_exceeded",
 ];
+const CLAIM_KINDS: [LimitClaimKind; 5] = [
+    LimitClaimKind::Requests,
+    LimitClaimKind::Tokens,
+    LimitClaimKind::Concurrency,
+    LimitClaimKind::Budget,
+    LimitClaimKind::Quota,
+];
+const CLAIM_RESULTS: [LimitClaimResult; 4] = [
+    LimitClaimResult::Granted,
+    LimitClaimResult::Partial,
+    LimitClaimResult::Exhausted,
+    LimitClaimResult::Error,
+];
 const DENIALS: [Denial; 2] = [Denial::Route, Denial::Model];
 const SINKS: [UsageSinkKind; 2] = [UsageSinkKind::File, UsageSinkKind::Database];
 const BACKENDS: [StorageBackend; 2] = [StorageBackend::Sqlite, StorageBackend::Postgres];
@@ -147,6 +160,52 @@ impl Denial {
         match self {
             Self::Route => "route",
             Self::Model => "model",
+        }
+    }
+}
+
+/// A shared limit a node claims from the cluster's limit store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimKind {
+    Requests,
+    Tokens,
+    Concurrency,
+    Budget,
+    Quota,
+}
+
+impl LimitClaimKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Concurrency => "concurrency",
+            Self::Budget => "budget",
+            Self::Quota => "quota",
+        }
+    }
+}
+
+/// How a claim on the shared limit store ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimResult {
+    /// Everything asked for was granted.
+    Granted,
+    /// Less than asked for, but something, was granted.
+    Partial,
+    /// Nothing was granted: the limit is used up.
+    Exhausted,
+    /// The store could not be reached or failed.
+    Error,
+}
+
+impl LimitClaimResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Partial => "partial",
+            Self::Exhausted => "exhausted",
+            Self::Error => "error",
         }
     }
 }
@@ -332,6 +391,7 @@ pub(crate) struct Metrics {
     /// Exact costs, in picodollars.
     cost: [Mutex<Picodollars>; PROVIDERS.len()],
     limit_rejections: [[AtomicU64; LIMITS.len()]; LEVELS.len()],
+    limit_claims: [[AtomicU64; CLAIM_RESULTS.len()]; CLAIM_KINDS.len()],
     auth_failures: [AtomicU64; 2],
     permission_denials: [AtomicU64; DENIALS.len()],
     usage_drops: [AtomicU64; SINKS.len()],
@@ -361,6 +421,7 @@ impl Default for Metrics {
             tokens: Default::default(),
             cost: Default::default(),
             limit_rejections: Default::default(),
+            limit_claims: Default::default(),
             auth_failures: Default::default(),
             permission_denials: Default::default(),
             usage_drops: Default::default(),
@@ -475,6 +536,11 @@ impl Metrics {
     pub(crate) fn limit_rejected(&self, level: Level, rejection: Rejection) {
         self.limit_rejections[level_index(level)][limit_index(rejection)]
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one claim on the cluster's shared limit store.
+    pub(crate) fn limit_claim(&self, kind: LimitClaimKind, result: LimitClaimResult) {
+        self.limit_claims[kind as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn auth_failed(&self, listener: Listener) {
@@ -690,6 +756,23 @@ impl Metrics {
                     &mut out,
                     "narada_limit_rejections_total",
                     &[("level", level.as_str()), ("limit", limit)],
+                    load(counter),
+                );
+            }
+        }
+
+        family(
+            &mut out,
+            "narada_limit_claims_total",
+            "counter",
+            "Claims on the cluster's shared limit store, by kind and result.",
+        );
+        for (kind, by_result) in CLAIM_KINDS.iter().zip(&self.limit_claims) {
+            for (result, counter) in CLAIM_RESULTS.iter().zip(by_result) {
+                sample(
+                    &mut out,
+                    "narada_limit_claims_total",
+                    &[("kind", kind.as_str()), ("result", result.as_str())],
                     load(counter),
                 );
             }
@@ -929,6 +1012,7 @@ mod tests {
                 "narada_tokens_total",
                 "narada_cost_usd_total",
                 "narada_limit_rejections_total",
+                "narada_limit_claims_total",
                 "narada_auth_failures_total",
                 "narada_permission_denials_total",
                 "narada_circuit_breakers_open",
@@ -1240,5 +1324,40 @@ mod tests {
             .as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn limit_claims_count_by_kind_and_result() {
+        let metrics = Metrics::default();
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Concurrency, LimitClaimResult::Partial);
+        metrics.limit_claim(LimitClaimKind::Budget, LimitClaimResult::Exhausted);
+        metrics.limit_claim(LimitClaimKind::Quota, LimitClaimResult::Error);
+        let text = render(&metrics);
+        for (series, expected) in [
+            (
+                r#"narada_limit_claims_total{kind="requests",result="granted"}"#,
+                "2",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="concurrency",result="partial"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="budget",result="exhausted"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="quota",result="error"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="tokens",result="granted"}"#,
+                "0",
+            ),
+        ] {
+            assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
+        }
     }
 }

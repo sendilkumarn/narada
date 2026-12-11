@@ -151,15 +151,8 @@ impl Node {
     }
 
     /// The shared pool; every wait for a connection is bounded.
-    #[allow(dead_code, reason = "the interface of the cluster limit store")]
     pub(crate) fn pool(&self) -> &Pool {
         self.inner.postgres.pool()
-    }
-
-    /// The storage facade, for reporting failed operations.
-    #[allow(dead_code, reason = "the interface of the cluster limit store")]
-    pub(crate) fn storage(&self) -> &Storage {
-        &self.inner.storage
     }
 
     pub(crate) fn node_id(&self) -> &str {
@@ -167,7 +160,6 @@ impl Node {
     }
 
     /// How long a node stays live after its last heartbeat.
-    #[allow(dead_code, reason = "the interface of the cluster limit store")]
     pub(crate) fn node_ttl(&self) -> Duration {
         self.inner.node_ttl
     }

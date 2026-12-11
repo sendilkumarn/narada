@@ -64,6 +64,8 @@ struct Inner {
     tls: MakeRustlsConnect,
     settings: StorageSettings,
     schema_version: u32,
+    /// The bound on waiting for and creating a pooled connection.
+    connect_timeout: Duration,
 }
 
 impl fmt::Debug for Postgres {
@@ -140,6 +142,7 @@ impl Postgres {
                 tls,
                 settings: settings.storage,
                 schema_version,
+                connect_timeout: settings.connect_timeout,
             }),
         })
     }
@@ -150,6 +153,11 @@ impl Postgres {
 
     pub(crate) fn settings(&self) -> StorageSettings {
         self.inner.settings
+    }
+
+    /// The bound on waiting for and creating a pooled connection.
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.inner.connect_timeout
     }
 
     /// The shared pool. Every wait for a connection is bounded.

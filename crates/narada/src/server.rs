@@ -25,13 +25,21 @@ use crate::{
     admin,
     auth::GatewayKeys,
     catalog::{Catalog, build},
-    cluster::{Node, NodeSettings, catalog::CatalogWatcher},
+    cluster::{
+        Node, NodeSettings,
+        catalog::CatalogWatcher,
+        limits::{
+            BoxFuture, ClusterLimitSettings, SpendSource, StoreError, node::ClusterLimits,
+            node::LimitFlusher, postgres::PostgresLimitStore,
+        },
+    },
     config::{Config, ProviderEnablement, Secret, StorageBackend},
     control::{
         AdminKeys, Control,
         rows::{self, Stored},
         snapshot::{Live, Snapshot, seed},
     },
+    limits::admission::{LedgerKind, SpendQuery},
     metering::sink::{FileSettings, UsageSink, UsageWriter},
     observability::{metrics::Metrics, tracing::Tracing},
     providers::{Adapter, anthropic::Anthropic, capabilities::Provider, openai::OpenAi},
@@ -54,6 +62,13 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         }
         _ => None,
     };
+    let (cluster_limits, flusher) = match (&node, &storage) {
+        (Some(node), Some(storage)) => {
+            let (limits, flusher) = start_cluster_limits(&config, node, storage, &metrics).await?;
+            (Some(limits), Some(flusher))
+        }
+        _ => (None, None),
+    };
     let breaker = BreakerSettings {
         failure_threshold: config.routing.breaker_failure_threshold(),
         cooldown: config.routing.breaker_cooldown(),
@@ -62,7 +77,8 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         Some(storage) => {
             let stored = load_catalog(storage).await?;
             check_admin_keys(&config, &stored.catalog)?;
-            let snapshot = build_snapshot(&config, stored.catalog.clone(), breaker)?;
+            let snapshot =
+                build_snapshot(&config, stored.catalog.clone(), breaker, cluster_limits)?;
             // Budgets and quotas continue from the usage stored for their
             // current periods.
             seed(storage, snapshot.limiter(), None, SystemTime::now())
@@ -79,7 +95,7 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         None => {
             check_admin_keys(&config, config.catalog())?;
             (
-                build_snapshot(&config, config.catalog().clone(), breaker)?,
+                build_snapshot(&config, config.catalog().clone(), breaker, None)?,
                 None,
             )
         }
@@ -220,6 +236,15 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         watcher.stop(deadline).await;
     }
     writers.shutdown(retention, deadline).await;
+    // Settled spend and holds are written, and this node's leases and holds
+    // released, before the node leaves the registry.
+    if let Some(flusher) = flusher {
+        match timeout_at(deadline, flusher.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("Cluster limits final flush failed"),
+            Err(_) => tracing::warn!("Cluster limits flush deadline reached"),
+        }
+    }
     if let Some(heartbeat) = heartbeat {
         heartbeat.shutdown(deadline).await;
     }
@@ -350,9 +375,67 @@ fn check_admin_keys(config: &Config, catalog: &Catalog) -> Result<()> {
 
 /// Builds the first snapshot, after checking that every alias names an
 /// enabled provider.
-fn build_snapshot(config: &Config, catalog: Catalog, breaker: BreakerSettings) -> Result<Snapshot> {
+fn build_snapshot(
+    config: &Config,
+    catalog: Catalog,
+    breaker: BreakerSettings,
+    cluster: Option<ClusterLimits>,
+) -> Result<Snapshot> {
     build::check_alias_providers(&catalog, |provider| config.enablement(provider))?;
-    Ok(Snapshot::build(catalog, breaker)?)
+    Ok(Snapshot::build_with(catalog, breaker, cluster)?)
+}
+
+/// Starts this node's share of the cluster-wide limits (Milestone 11,
+/// sections 6 and 7), after the node registered.
+async fn start_cluster_limits(
+    config: &Config,
+    node: &Node,
+    storage: &Storage,
+    metrics: &Arc<Metrics>,
+) -> Result<(ClusterLimits, LimitFlusher)> {
+    let cluster = config.cluster();
+    let settings = ClusterLimitSettings {
+        lease_fraction: cluster.lease_fraction(),
+        flush_interval: cluster.flush_interval(),
+        node_ttl: node.node_ttl(),
+        heartbeat: cluster.heartbeat(),
+    };
+    let store = Arc::new(PostgresLimitStore::new(node.pool().clone(), node.node_id()));
+    let spend = Arc::new(StoredSpend(storage.clone()));
+    ClusterLimits::start(store, spend, settings, Arc::clone(metrics))
+        .await
+        .with_context(|| {
+            format!(
+                "cannot start cluster limits with the database at {}",
+                setting(storage)
+            )
+        })
+}
+
+/// Seeds cluster ledgers from the usage stored for their periods.
+struct StoredSpend(Storage);
+
+impl SpendSource for StoredSpend {
+    fn spend<'a>(
+        &'a self,
+        queries: &'a [SpendQuery],
+    ) -> BoxFuture<'a, Result<Vec<u128>, StoreError>> {
+        Box::pin(async move {
+            let request = queries
+                .iter()
+                .map(|query| (query.scope.clone(), query.since.map(storage::millis)))
+                .collect();
+            let spends = self.0.spend(request).await.map_err(|_| StoreError::Spend)?;
+            Ok(queries
+                .iter()
+                .zip(spends)
+                .map(|(query, spend)| match query.kind {
+                    LedgerKind::Budget => spend.cost,
+                    LedgerKind::Quota => spend.tokens,
+                })
+                .collect())
+        })
+    }
 }
 
 fn log_catalog(snapshot: &Snapshot) {

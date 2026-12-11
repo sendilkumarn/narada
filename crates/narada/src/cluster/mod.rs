@@ -7,6 +7,7 @@
 //! in-flight request state stay per node.
 
 pub(crate) mod catalog;
+pub(crate) mod limits;
 pub(crate) mod node;
 
 pub(crate) use self::node::{Node, NodeSettings};

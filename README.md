@@ -3,7 +3,7 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 10 implemented on this branch, in
+> **Status: early development (Milestone 11 implemented on this branch, in
 > review).** Narada provides native OpenAI Chat Completions and Anthropic
 > Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
 > routing with aliases, weighted and priority selection, retries, fallbacks,
@@ -20,8 +20,10 @@
 > that survive restarts, and an audit log. Milestone 10 adds Prometheus
 > metrics, opt-in OpenTelemetry trace export, an embedded admin dashboard,
 > connection hardening (timeouts and a connection limit), SDK compatibility
-> tests, and a reproducible benchmark harness. Distributed operation is still
-> planned. See the [roadmap](ROADMAP.md).
+> tests, and a reproducible benchmark harness. Milestone 11 adds PostgreSQL
+> storage for running several nodes behind a load balancer, with catalog
+> changes propagated between nodes and limits, budgets, and quotas enforced
+> across the cluster. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,

@@ -565,7 +565,6 @@ impl ClusterConfig {
     }
 
     /// The interval between flushes of settled spend and holds.
-    #[allow(dead_code, reason = "read by the cluster limit store")]
     pub(crate) fn flush_interval(&self) -> Duration {
         Duration::from_millis(self.flush_millis.unwrap_or(1_000))
     }
