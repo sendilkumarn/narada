@@ -165,11 +165,10 @@ pub(crate) fn rfc3339_millis(time: SystemTime) -> String {
     format!("{date}.{millis:03}Z")
 }
 
-/// Formats a time as RFC 3339 UTC with whole seconds (truncated), such as
-/// `2026-01-01T00:00:00Z`. Times before the Unix epoch format as the epoch.
+/// Formats a pricing version as RFC 3339, preserving fractional seconds.
+/// Times before the Unix epoch format as the epoch.
 pub(crate) fn rfc3339_seconds(time: SystemTime) -> String {
-    let (date, _) = civil(time);
-    format!("{date}Z")
+    crate::catalog::time::format_rfc3339(time.max(UNIX_EPOCH))
 }
 
 /// Returns `YYYY-MM-DDTHH:MM:SS` and the millisecond part.
