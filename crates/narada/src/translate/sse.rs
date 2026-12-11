@@ -54,7 +54,7 @@ impl SseParser {
     }
 
     /// Consume through the next dispatch so the caller can stop at a terminal event.
-    pub(super) fn next_event(&mut self, bytes: &mut &[u8]) -> Result<Option<SseEvent>, SseError> {
+    pub(crate) fn next_event(&mut self, bytes: &mut &[u8]) -> Result<Option<SseEvent>, SseError> {
         while let Some((&byte, rest)) = bytes.split_first() {
             *bytes = rest;
             if std::mem::take(&mut self.after_cr) && byte == b'\n' {

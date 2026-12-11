@@ -1,9 +1,13 @@
+use std::sync::Arc;
+
 use axum::http::HeaderMap;
 
 use super::{
-    Adapter, Body, BufferedInference, Bytes, ExchangeError, GatewayError, IntoResponse, Operation,
-    REQUEST_ID_HEADER, Request, Response, RoutedExchange, UploadLimit, Uuid, mark_upstream,
-    model_not_on_route, native_response, send_upstream, translate,
+    Adapter, Body, BufferedInference, Bytes, Caller, ExchangeError, GatewayError, IntoResponse,
+    Operation, REQUEST_ID_HEADER, Request, Response, UploadLimit, mark_upstream,
+    metered::{Attempt, RoutedAttempt},
+    model_not_on_route, native_response, request_stream_usage_for, send_upstream, translate,
+    translation_streams,
 };
 use crate::{
     providers::{anthropic, openai},
@@ -21,37 +25,49 @@ impl BufferedInference {
         alias: String,
         headers: HeaderMap,
         body: Bytes,
-        request_id: Uuid,
+        caller: &Caller,
         exceeded: &UploadLimit,
     ) -> Response {
-        let mut plan = match self.inference.aliases.plan(
+        // Whether any attempt was sent; until then, a failure releases the
+        // request's reservations with nothing spent.
+        let mut sent = false;
+        let not_sent = |response: Response| {
+            caller.admitted.not_sent();
+            response
+        };
+        let mut plan = match caller.snapshot.aliases().plan(
             &alias,
             self.operation,
             &mut OsRng,
             self.inference.max_attempts,
         ) {
             Ok(plan) => plan,
-            Err(PlanError::NotEligible) => return model_not_on_route(self.operation),
+            Err(PlanError::NotEligible) => return not_sent(model_not_on_route(self.operation)),
             Err(PlanError::NoneAvailable | PlanError::UnknownAlias) => {
-                return GatewayError::NoAvailableDeployment.into_response();
+                return not_sent(GatewayError::NoAvailableDeployment.into_response());
             }
         };
         // Another request can acquire a probe permit before this plan starts.
         let Some(mut attempt) = plan.next_attempt() else {
-            return GatewayError::NoAvailableDeployment.into_response();
+            return not_sent(GatewayError::NoAvailableDeployment.into_response());
+        };
+        let unsent = |sent: bool, response: Response| {
+            if sent { response } else { not_sent(response) }
         };
 
+        let alias_name: Arc<str> = Arc::from(alias.as_str());
         let mut chat: Option<ChatRequest> = None;
         loop {
             let deployment = &attempt.deployment;
             let provider = deployment.provider;
             let Some((adapter, transport)) = self.inference.provider(provider) else {
-                return GatewayError::NoAvailableDeployment.into_response();
+                return unsent(sent, GatewayError::NoAvailableDeployment.into_response());
             };
             if !attempt.backoff.is_zero() {
                 tokio::time::sleep(attempt.backoff).await;
             }
 
+            let mut strip_usage = false;
             let (request, translated) = match adapter {
                 Adapter::Anthropic(anthropic) if self.operation == Operation::ChatCompletions => {
                     let chat = match &mut chat {
@@ -62,7 +78,7 @@ impl BufferedInference {
                             provider.capabilities(),
                         ) {
                             Ok(decoded) => chat.insert(decoded),
-                            Err(error) => return error.into_response(),
+                            Err(error) => return unsent(sent, error.into_response()),
                         },
                     };
                     chat.model = deployment.model.to_string();
@@ -79,35 +95,42 @@ impl BufferedInference {
                         Adapter::OpenAi(_) => openai::with_model(&body, &deployment.model),
                         Adapter::Anthropic(_) => anthropic::with_model(&body, &deployment.model),
                     };
-                    let Some(rewritten) = rewritten else {
-                        return GatewayError::UpstreamError.into_response();
+                    let Some(mut rewritten) = rewritten else {
+                        return unsent(sent, GatewayError::UpstreamError.into_response());
                     };
+                    if let Some(requested) = request_stream_usage_for(provider, &rewritten) {
+                        rewritten = requested;
+                        strip_usage = true;
+                    }
                     let mut request = Request::new(Body::from(rewritten));
                     *request.headers_mut() = headers.clone();
                     (adapter.request(request), None)
                 }
             };
 
-            let result = send_upstream(
-                transport,
-                request,
-                request_id,
+            let metered = Attempt {
+                meter: caller.meter.clone(),
+                request_id: caller.request_id,
+                principal: caller.principal.clone(),
+                operation: self.operation,
                 provider,
-                if translated.is_some() {
+                mode: if translated.is_some() {
                     "translated"
                 } else {
                     "native"
                 },
-                exceeded,
-                Some(RoutedExchange {
-                    alias: &alias,
-                    deployment_model: &deployment.model,
-                    attempt: attempt.number,
+                number: attempt.number,
+                routed: Some(RoutedAttempt {
+                    alias: Arc::clone(&alias_name),
+                    deployment_model: Arc::clone(&deployment.model),
                 }),
-            )
-            .await;
+                strip_usage,
+                hook: caller.admitted.hook(),
+            };
+            let result = send_upstream(transport, request, metered, exceeded).await;
+            sent = true;
             let outcome = match &result {
-                Ok(upstream) => outcome::classify_status(upstream.status()),
+                Ok(observed) => outcome::classify_status(observed.response.status()),
                 Err(ExchangeError::Transport(error)) => outcome::classify_transport(error),
                 Err(ExchangeError::UploadLimit) => {
                     return GatewayError::RequestBodyTooLarge.into_response();
@@ -130,16 +153,26 @@ impl BufferedInference {
             if outcome == Outcome::Retryable
                 && let Some(next) = plan.next_attempt()
             {
+                if let Ok(observed) = result {
+                    observed.discard();
+                }
                 attempt = next;
                 continue;
             }
 
             return match result {
-                Ok(upstream) => match translated {
+                Ok(observed) => match translated {
                     Some(chat) => {
-                        mark_upstream(translate::response_with_model(upstream, chat, alias).await)
+                        let watch = translation_streams(&observed, chat);
+                        let (upstream, report) = observed.into_parts();
+                        let response = translate::response_with_model(upstream, chat, alias).await;
+                        mark_upstream(if watch {
+                            report.watch(response)
+                        } else {
+                            response
+                        })
                     }
-                    None => native_response(adapter, upstream),
+                    None => native_response(adapter, observed.response),
                 },
                 Err(error) => error.gateway_error().into_response(),
             };

@@ -30,6 +30,51 @@ max_attempts = 3
 breaker_failure_threshold = 5
 breaker_cooldown_seconds = 30
 
+# Output tokens estimated for a request that sets no positive output limit.
+[limits]
+default_output_tokens = 4096
+
+# Usage events always go to the structured log. Set a path to also append
+# them as JSON lines to a rotating file; rotated files are path.1 to path.N.
+[metering]
+usage_log_max_bytes = 104857600
+usage_log_max_files = 5
+usage_queue_capacity = 10000
+# usage_log_path = "/var/lib/narada/usage.jsonl"
+
+# Optional SQLite storage. When set, the database is the source of truth for
+# organizations, models, and pricing: remove those sections from this file and
+# seed the database once with `narada db import`. Unset keeps TOML-only behavior.
+# [storage]
+# sqlite_path = "/var/lib/narada/narada.db"
+# usage_retention_days = 90      # 1-36500; unset keeps all usage.
+# usage_queue_capacity = 10000
+
+# The admin listener serves the management API and runs only when at least one
+# admin key is set; admin keys require [storage] at serve time. Store each key's
+# SHA-256 from `narada keys generate`, never the key. Keep it on localhost, or
+# put TLS in front of it. The hash below is a placeholder.
+# [admin]
+# host = "127.0.0.1"
+# port = 9090
+#
+# [[admin.keys]]
+# id = "ops"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+
+# Prices are configured in TOML only (or in the database with storage), as decimal strings in USD per million
+# tokens. The entry with the longest matching model pattern applies, then the
+# latest effective_from at or before the attempt. Cache prices default to
+# input_per_million.
+# [[pricing]]
+# provider = "openai"            # openai | anthropic
+# model = "gpt-5-mini*"          # Exact, or a prefix ending in '*'.
+# effective_from = 2026-01-01T00:00:00Z
+# input_per_million = "0.25"     # Uncached input tokens.
+# output_per_million = "2.00"
+# # cache_read_per_million = "0.025"
+# # cache_write_per_million = "0.3125"
+
 # Model aliases are configured in TOML. Enable each provider used by an alias.
 # [[models]]
 # name = "fast"
@@ -49,19 +94,41 @@ breaker_cooldown_seconds = 30
 # SHA-256 from `narada keys generate` or `narada keys hash`, never the key.
 # Organizations, teams, and keys may each set `routes` and `models`
 # allowlists; a request must satisfy every level that sets one.
-# Rotate by adding a new key, restarting, moving clients, and then expiring,
-# disabling, or removing the old key. The hashes below are placeholders.
+# Each level may also set a `limits` table; every field is optional, and a
+# request must fit every level's limits. Rate buckets and concurrency are kept
+# in memory and reset on restart; with storage, budget and quota spend persist. Budget and quota periods are UTC calendar days or
+# months, or `total`, which never resets.
+# Rotate by adding a new key, restarting (or, with storage, using the
+# management API), moving clients, and then expiring, disabling, or removing
+# the old key. The hashes below are placeholders.
 # [[organizations]]
 # id = "acme"
 # routes = ["chat_completions", "messages"]
+#
+# [organizations.limits]
+# requests_per_minute = 600
+# tokens_per_minute = 200000
+# max_concurrent_requests = 20
+# budget_usd = "500.00"          # A decimal string in USD.
+# budget_period = "monthly"      # daily | monthly | total (default monthly)
+# token_quota = 50000000
+# token_quota_period = "monthly" # daily | monthly | total (default monthly)
 #
 # [[organizations.teams]]
 # id = "search"
 # models = ["fast", "anthropic/*", "gpt-5*"] # `*` may only end a pattern.
 #
+# [organizations.teams.limits]
+# budget_usd = "100.00"
+# budget_period = "daily"
+#
 # [[organizations.teams.keys]]
 # id = "search-prod-2027-03"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+#
+# [organizations.teams.keys.limits]
+# requests_per_minute = 60
+# max_concurrent_requests = 4
 #
 # [[organizations.teams.keys]]
 # id = "search-prod-2026-12"

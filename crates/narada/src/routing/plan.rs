@@ -22,9 +22,11 @@ pub(crate) struct DeploymentSpec {
     pub(crate) weight: u16,
 }
 
-/// Built once at startup, with breakers shared per (provider, model).
+/// Built at startup and on each configuration swap, with breakers shared per
+/// (provider, model).
 pub(crate) struct AliasTable {
     aliases: HashMap<String, Vec<Deployment>>,
+    breaker: BreakerSettings,
 }
 
 #[derive(Clone)]
@@ -50,7 +52,39 @@ impl AliasTable {
         aliases: Vec<(String, Vec<DeploymentSpec>)>,
         breaker: BreakerSettings,
     ) -> Self {
-        let mut breakers = HashMap::new();
+        Self::build(aliases, breaker, HashMap::new())
+    }
+
+    /// Builds the table for a new configuration with the same breaker
+    /// settings. A (provider, model) keeps its breaker state when some alias
+    /// keeps a deployment of it; otherwise its breaker starts closed. Plans
+    /// and permits from this table keep working, and outcomes recorded on a
+    /// kept breaker count in the new table.
+    pub(crate) fn reconfigure(&self, aliases: Vec<(String, Vec<DeploymentSpec>)>) -> Self {
+        let mut kept = HashMap::new();
+        for (alias, specs) in &aliases {
+            let Some(previous) = self.aliases.get(alias) else {
+                continue;
+            };
+            for spec in specs {
+                if let Some(deployment) = previous.iter().find(|deployment| {
+                    deployment.provider == spec.provider && *deployment.model == *spec.model
+                }) {
+                    kept.entry((deployment.provider, deployment.model.clone()))
+                        .or_insert_with(|| deployment.breaker.clone());
+                }
+            }
+        }
+        Self::build(aliases, self.breaker, kept)
+    }
+
+    /// Builds the table, starting from `breakers` and adding a closed breaker
+    /// for every other (provider, model).
+    fn build(
+        aliases: Vec<(String, Vec<DeploymentSpec>)>,
+        breaker: BreakerSettings,
+        mut breakers: HashMap<(Provider, Arc<str>), Breaker>,
+    ) -> Self {
         let aliases = aliases
             .into_iter()
             .map(|(alias, specs)| {
@@ -74,7 +108,7 @@ impl AliasTable {
                 (alias, deployments)
             })
             .collect();
-        Self { aliases }
+        Self { aliases, breaker }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -91,6 +125,21 @@ impl AliasTable {
             .values()
             .flatten()
             .any(|deployment| deployment.serves(operation))
+    }
+
+    /// The provider and model of each deployment of `alias` eligible for the
+    /// operation, whatever its breaker state.
+    pub(crate) fn eligible_models(
+        &self,
+        alias: &str,
+        operation: Operation,
+    ) -> impl Iterator<Item = (Provider, &str)> {
+        self.aliases
+            .get(alias)
+            .into_iter()
+            .flatten()
+            .filter(move |deployment| deployment.serves(operation))
+            .map(|deployment| (deployment.provider, &*deployment.model))
     }
 
     pub(crate) fn plan(
@@ -497,5 +546,137 @@ mod tests {
             Some(PlanError::NoneAvailable)
         );
         assert!(table.plan("different-provider", CHAT, &mut rng, 1).is_ok());
+    }
+
+    /// Opens the breaker of the first deployment `alias` would attempt.
+    fn open_first(table: &AliasTable, alias: &str) {
+        let attempt = table
+            .plan(alias, CHAT, &mut Scripted::new([]), 1)
+            .unwrap()
+            .next_attempt()
+            .unwrap();
+        assert_eq!(
+            attempt.permit.record(Outcome::Retryable),
+            Some(Transition::Opened)
+        );
+    }
+
+    fn states(table: &AliasTable, alias: &str) -> Vec<(String, BreakerState)> {
+        table.aliases[alias]
+            .iter()
+            .map(|deployment| (deployment.model.to_string(), deployment.breaker.state()))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconfiguring_keeps_breakers_of_unchanged_alias_provider_and_model() {
+        let old = AliasTable::new(
+            vec![
+                (
+                    ALIAS.to_owned(),
+                    vec![
+                        spec(Provider::OpenAi, "kept", 0, 1),
+                        spec(Provider::Anthropic, "moved", 1, 1),
+                        spec(Provider::Anthropic, "removed", 2, 1),
+                    ],
+                ),
+                (
+                    "other".to_owned(),
+                    vec![spec(Provider::OpenAi, "provider-changed", 0, 1)],
+                ),
+            ],
+            settings(),
+        );
+        for _ in 0..3 {
+            open_first(&old, ALIAS);
+        }
+        open_first(&old, "other");
+        assert_eq!(
+            old.plan(ALIAS, CHAT, &mut Scripted::new([]), 1).err(),
+            Some(PlanError::NoneAvailable)
+        );
+
+        let new = old.reconfigure(vec![
+            (
+                ALIAS.to_owned(),
+                vec![
+                    // Priority and weight changes keep the breaker.
+                    spec(Provider::OpenAi, "kept", 5, 9),
+                    spec(Provider::OpenAi, "added", 6, 1),
+                ],
+            ),
+            (
+                "other".to_owned(),
+                vec![
+                    spec(Provider::Anthropic, "provider-changed", 0, 1),
+                    // Moved to another alias: a different deployment.
+                    spec(Provider::Anthropic, "moved", 1, 1),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            states(&new, ALIAS),
+            [
+                ("kept".to_owned(), BreakerState::Open),
+                ("added".to_owned(), BreakerState::Closed),
+            ]
+        );
+        assert_eq!(
+            states(&new, "other"),
+            [
+                ("provider-changed".to_owned(), BreakerState::Closed),
+                ("moved".to_owned(), BreakerState::Closed),
+            ]
+        );
+        // The old table keeps working with its own state.
+        assert_eq!(
+            old.plan("other", CHAT, &mut Scripted::new([]), 1).err(),
+            Some(PlanError::NoneAvailable)
+        );
+        assert_eq!(new.breaker.failure_threshold, 1);
+        assert_eq!(new.breaker.cooldown, COOLDOWN);
+
+        // The kept breaker is shared: a probe through the old table closes it
+        // in the new one too.
+        advance(COOLDOWN).await;
+        let probe = old
+            .plan(ALIAS, CHAT, &mut Scripted::new([]), 1)
+            .unwrap()
+            .next_attempt()
+            .unwrap();
+        assert_eq!(probe.deployment.model.as_ref(), "kept");
+        assert_eq!(states(&new, ALIAS)[0].1, BreakerState::HalfOpen);
+        assert!(new.aliases[ALIAS][0].breaker.try_acquire().is_none());
+        assert_eq!(
+            probe.permit.record(Outcome::Final),
+            Some(Transition::Closed)
+        );
+        assert_eq!(states(&new, ALIAS)[0].1, BreakerState::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_breakers_are_shared_by_provider_and_model_across_aliases() {
+        let old = table(vec![spec(Provider::OpenAi, "model", 0, 1)]);
+        open_first(&old, ALIAS);
+        let new = old.reconfigure(vec![
+            (
+                "added".to_owned(),
+                vec![spec(Provider::OpenAi, "model", 0, 1)],
+            ),
+            (
+                ALIAS.to_owned(),
+                vec![spec(Provider::OpenAi, "model", 0, 1)],
+            ),
+        ]);
+        assert_eq!(states(&new, ALIAS)[0].1, BreakerState::Open);
+        assert_eq!(states(&new, "added")[0].1, BreakerState::Open);
+
+        // Without the original alias, the deployment starts closed.
+        let new = old.reconfigure(vec![(
+            "added".to_owned(),
+            vec![spec(Provider::OpenAi, "model", 0, 1)],
+        )]);
+        assert_eq!(states(&new, "added")[0].1, BreakerState::Closed);
+        assert_eq!(states(&old, ALIAS)[0].1, BreakerState::Open);
     }
 }

@@ -41,6 +41,17 @@ const SETTINGS: &[&str] = &[
     "NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS",
     "NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS",
     "NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST",
+    "NARADA_METERING_USAGE_LOG_PATH",
+    "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+    "NARADA_METERING_USAGE_LOG_MAX_FILES",
+    "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+    "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+    "NARADA_STORAGE_SQLITE_PATH",
+    "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+    "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+    "NARADA_ADMIN_HOST",
+    "NARADA_ADMIN_PORT",
+    "NARADA_ADMIN_KEYS",
 ];
 
 /// A running `narada serve` process whose stderr is read line by line.
@@ -452,7 +463,8 @@ fn assert_stream(
     credential_header: &'static str,
     provider_credential: String,
     upstream_id_header: &'static str,
-    (first_event, last_event): (&'static str, &'static str),
+    // The upload the upstream receives, then the two events it sends.
+    (upstream_upload, first_event, last_event): (&'static str, &'static str, &'static str),
 ) -> String {
     const UPLOAD: &str = r#"{"model":"request-body-sentinel","stream":true}"#;
 
@@ -471,9 +483,9 @@ fn assert_stream(
         assert!(head.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
         assert!(head.contains(&format!("{credential_header}: {provider_credential}\r\n")));
         assert!(!head.contains(GATEWAY_KEY));
-        let mut upload = vec![0; UPLOAD.len()];
+        let mut upload = vec![0; upstream_upload.len()];
         stream.read_exact(&mut upload).unwrap();
-        assert_eq!(upload, UPLOAD.as_bytes());
+        assert_eq!(upload, upstream_upload.as_bytes());
         let stream = stream.get_mut();
         write!(
             stream,
@@ -565,7 +577,12 @@ fn streams_chat_completions_and_messages_over_tcp_and_exits_cleanly_on_sigterm()
         "authorization",
         format!("Bearer {OPENAI_KEY}"),
         "x-request-id",
-        ("data: response-body-sentinel\n\n", "data: [DONE]\n\n"),
+        (
+            // Narada requests stream usage from OpenAI.
+            r#"{"model":"request-body-sentinel","stream":true,"stream_options":{"include_usage":true}}"#,
+            "data: response-body-sentinel\n\n",
+            "data: [DONE]\n\n",
+        ),
     );
     let anthropic_id = assert_stream(
         &server,
@@ -575,6 +592,7 @@ fn streams_chat_completions_and_messages_over_tcp_and_exits_cleanly_on_sigterm()
         ANTHROPIC_KEY.to_owned(),
         "request-id",
         (
+            r#"{"model":"request-body-sentinel","stream":true}"#,
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"response-body-sentinel\"}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
         ),
@@ -1109,4 +1127,483 @@ expires_at = 2999-01-01T00:00:00Z
     ] {
         assert!(!log.contains(secret), "{log}");
     }
+}
+
+#[test]
+fn limits_a_virtual_key_to_one_request_per_minute() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hash = key_hash(VIRTUAL_KEY);
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.openai]
+base_url = "http://{}/v1"
+
+[[organizations]]
+id = "acme"
+
+[[organizations.teams]]
+id = "search"
+
+[[organizations.teams.keys]]
+id = "search-prod-2026-12"
+sha256 = "{hash}"
+
+[organizations.teams.keys.limits]
+requests_per_minute = 1
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    let server =
+        Server::start_with_config(&[("NARADA_OPENAI_API_KEY", OPENAI_KEY)], Some(&config.0));
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = r#"{"served":true}"#;
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+        upstream
+    });
+
+    let first = server.send(&chat_request(VIRTUAL_KEY, "gpt-test"));
+    assert_eq!(first.status, 200);
+    assert_eq!(first.json(), serde_json::json!({"served": true}));
+    let upstream = mock.join().unwrap();
+
+    let second = server.send(&chat_request(VIRTUAL_KEY, "gpt-test"));
+    assert_eq!(second.status, 429);
+    assert_eq!(
+        second.json(),
+        serde_json::json!({"error": {
+            "code": "rate_limited",
+            "message": "Rate limit exceeded",
+        }})
+    );
+    let retry_after: u64 = second.header("retry-after").unwrap().parse().unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    let limited_id = second.request_id().to_owned();
+
+    // The rejected request never reached the provider.
+    upstream.set_nonblocking(true).unwrap();
+    assert_eq!(
+        upstream.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{log:?}");
+    let events = json_lines(&log);
+    let configured = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Limits configured")
+        .unwrap();
+    assert_eq!(configured["level"], "INFO");
+    assert_eq!(configured["fields"]["levels"], 1);
+    let limited = events
+        .iter()
+        .find(|event| event["fields"]["message"] == "Request limited")
+        .unwrap();
+    assert_eq!(limited["level"], "INFO");
+    assert_eq!(
+        limited["fields"],
+        serde_json::json!({
+            "message": "Request limited",
+            "request_id": limited_id,
+            "key_id": "search-prod-2026-12",
+            "level": "key",
+            "limit": "rate_limited",
+        })
+    );
+    let completed = completed_requests(&events);
+    assert_eq!(completed.len(), 2, "{log:?}");
+    assert_eq!(completed[0]["status"], 200);
+    assert_eq!(completed[1]["status"], 429);
+
+    let log = log.join("\n");
+    for secret in [VIRTUAL_KEY, hash.as_str(), OPENAI_KEY, "hello"] {
+        assert!(!log.contains(secret), "{log}");
+    }
+}
+
+#[test]
+fn writes_a_priced_usage_line_and_flushes_it_on_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = TempDirectory::new("usage");
+    let usage_path = directory.0.join("usage.jsonl");
+    let config = RoutingConfigFile::new(&format!(
+        r#"
+[providers.openai]
+base_url = "http://{}/v1"
+
+[[pricing]]
+provider = "openai"
+model = "gpt-test*"
+effective_from = 2020-01-01T00:00:00Z
+input_per_million = "1.25"
+output_per_million = "10"
+cache_read_per_million = "0.125"
+"#,
+        upstream.local_addr().unwrap(),
+    ));
+    let server = Server::start_with_config(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+            (
+                "NARADA_METERING_USAGE_LOG_PATH",
+                usage_path.to_str().unwrap(),
+            ),
+        ],
+        Some(&config.0),
+    );
+    assert_eq!(
+        std::fs::metadata(&usage_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = concat!(
+            r#"{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-test-2026","#,
+            r#""choices":[{"index":0,"message":{"role":"assistant","content":"completion-sentinel"},"finish_reason":"stop"}],"#,
+            r#""usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200,"#,
+            r#""prompt_tokens_details":{"cached_tokens":400}}}"#,
+        );
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    });
+    let body = r#"{"model":"client-model-sentinel","messages":[{"role":"user","content":"prompt-sentinel"}]}"#;
+    let response = server.send(
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {GATEWAY_KEY}\r\n\
+             Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .as_bytes(),
+    );
+    assert_eq!(response.status, 200);
+    let request_id = response.request_id().to_owned();
+    mock.join().unwrap();
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{log:?}");
+    let log_text = log.join("\n");
+    assert!(!log_text.contains("sentinel"), "{log_text}");
+    let events = json_lines(&log);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["fields"]["message"] == "Usage file drained"),
+        "{log_text}"
+    );
+    let recorded: Vec<_> = events
+        .iter()
+        .filter(|event| event["fields"]["message"] == "Usage recorded")
+        .collect();
+    assert_eq!(recorded.len(), 1, "{log_text}");
+
+    let usage = std::fs::read_to_string(&usage_path).unwrap();
+    assert!(!usage.contains("sentinel"), "{usage}");
+    let lines: Vec<_> = usage.lines().collect();
+    assert_eq!(lines.len(), 1, "{usage}");
+    let mut event: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(event["request_id"], request_id);
+    assert_eq!(event["attempt_id"], recorded[0]["fields"]["attempt_id"]);
+    let fields = event.as_object_mut().unwrap();
+    for name in ["timestamp", "request_id", "attempt_id"] {
+        assert!(fields.remove(name).unwrap().is_string());
+    }
+    assert_eq!(
+        event,
+        serde_json::json!({
+            "type": "usage", "version": 1, "attempt": 1,
+            "key_id": "static", "organization": null, "team": null,
+            "route": "chat_completions", "provider": "openai", "mode": "native",
+            "model": "gpt-test-2026", "status": 200, "stream": false, "outcome": "completed",
+            "usage": {"input_tokens": 600, "output_tokens": 200,
+                "cache_read_tokens": 400, "cache_write_tokens": 0},
+            // 600 × 1.25 + 200 × 10 + 400 × 0.125 microdollars
+            "cost_usd": "0.0028",
+            "pricing_version": "2020-01-01T00:00:00Z",
+        })
+    );
+}
+
+/// A unique directory under Cargo's integration test directory, removed on drop.
+struct TempDirectory(PathBuf);
+
+impl TempDirectory {
+    fn new(prefix: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_unopenable_usage_file_fails_startup_without_its_path() {
+    let directory = TempDirectory::new("usage");
+    let usage_path = directory.0.join("missing-sentinel").join("usage.jsonl");
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Server::spawn(
+        occupied.local_addr().unwrap().port(),
+        &[(
+            "NARADA_METERING_USAGE_LOG_PATH",
+            usage_path.to_str().unwrap(),
+        )],
+    );
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    assert!(
+        stderr.contains("cannot open the usage file at metering.usage_log_path"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sentinel"), "{stderr}");
+    assert!(!stderr.contains("HTTP listener bound"), "{stderr}");
+}
+
+const ADMIN_KEY: &str = "placeholder-admin-key-sentinel";
+
+/// Sends an admin request with `ADMIN_KEY` to `address`.
+fn admin_request(address: SocketAddr, method: &str, path: &str, body: Option<&str>) -> Response {
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {ADMIN_KEY}\r\n\
+         Connection: close\r\n"
+    );
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+    } else {
+        request.push_str("\r\n");
+    }
+    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    Response::parse(&raw)
+}
+
+#[test]
+fn manages_a_key_through_the_admin_listener_and_stores_its_usage() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let directory = TempDirectory::new("control");
+    let database = directory.0.join("narada.db");
+    let admin_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let mut server = Server::start(&[
+        ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+        (
+            "NARADA_OPENAI_BASE_URL",
+            &format!("http://{}/v1", upstream.local_addr().unwrap()),
+        ),
+        ("NARADA_STORAGE_SQLITE_PATH", database.to_str().unwrap()),
+        ("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY))),
+        ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+    ]);
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+    assert_eq!(
+        std::fs::metadata(&database).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Create a tenant and a key through the API.
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations",
+        Some(r#"{"id":"acme"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams",
+        Some(r#"{"id":"search"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let created = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams/search/keys",
+        Some(r#"{"id":"search-prod"}"#),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(created.header("cache-control"), Some("no-store"));
+    let key = created.json()["key"].as_str().unwrap().to_owned();
+    // The admin key never authenticates inference.
+    assert_eq!(
+        server.send(&chat_request(ADMIN_KEY, "gpt-test")).status,
+        401
+    );
+
+    let mock = thread::spawn(move || {
+        let (stream, _) = upstream.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut stream = BufReader::new(stream);
+        let head = read_head(&mut stream);
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).unwrap();
+        let body = concat!(
+            r#"{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-test","#,
+            r#""choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}"#,
+        );
+        write!(
+            stream.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    });
+    let response = server.send(&chat_request(&key, "gpt-test"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    mock.join().unwrap();
+
+    // Usage reaches the database shortly after the response.
+    let deadline = Instant::now() + TIMEOUT;
+    let usage = loop {
+        let usage = admin_request(admin, "GET", "/admin/v1/usage?group_by=key", None);
+        assert_eq!(usage.status, 200, "{}", usage.body);
+        let usage = usage.json();
+        if !usage["rows"].as_array().unwrap().is_empty() {
+            break usage;
+        }
+        assert!(Instant::now() < deadline, "usage was not stored");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        usage["rows"],
+        serde_json::json!([{
+            "key_id": "search-prod", "requests": 1, "attempts": 1,
+            "input_tokens": 12, "output_tokens": 3, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "cost_usd": "0.0", "unpriced_attempts": 1,
+        }])
+    );
+
+    let audit = admin_request(admin, "GET", "/admin/v1/audit", None).json();
+    let actions: Vec<_> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            assert_eq!(event["actor"], "ops");
+            event["action"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        ["key.create", "team.create", "organization.create"]
+    );
+
+    let (status, log) = server.stop("TERM");
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+    let log_text = log.join("\n");
+    for secret in [
+        key.as_str(),
+        &key_hash(&key),
+        ADMIN_KEY,
+        &key_hash(ADMIN_KEY),
+    ] {
+        assert!(!log_text.contains(secret), "{log_text}");
+    }
+    let events = json_lines(&log);
+    let messages: Vec<_> = events
+        .iter()
+        .map(|event| event["fields"]["message"].as_str().unwrap_or_default())
+        .collect();
+    for expected in [
+        "Storage opened",
+        "Catalog loaded",
+        "Admin listener bound",
+        "Admin change",
+        "Usage database drained",
+    ] {
+        assert!(messages.contains(&expected), "{expected}: {log_text}");
+    }
+    let admin_requests: Vec<_> = completed_requests(&events)
+        .into_iter()
+        .filter(|fields| fields["listener"] == "admin")
+        .collect();
+    assert!(admin_requests.len() >= 5, "{log_text}");
+    assert!(
+        admin_requests
+            .iter()
+            .any(|fields| fields["route"] == "/admin/v1/organizations/{organization}/teams"),
+        "{log_text}"
+    );
+}
+
+#[test]
+fn admin_keys_without_storage_fail_startup() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut server = Server::spawn(
+        occupied.local_addr().unwrap().port(),
+        &[("NARADA_ADMIN_KEYS", &format!("ops:{}", key_hash(ADMIN_KEY)))],
+    );
+    while server.wait_for_line(|_| false).is_some() {}
+    assert_eq!(server.child.wait().unwrap().code(), Some(1));
+    let stderr = server.log.join("\n");
+    assert!(
+        stderr.contains("admin.keys requires storage.sqlite_path"),
+        "{stderr}"
+    );
 }

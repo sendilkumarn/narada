@@ -35,28 +35,29 @@ of version 0.1.0.
 - Priority and weighted routing
 - Retries, fallbacks, and circuit breakers
 
-## Milestone 6 — Authentication and authorization (implemented, in review)
+## Milestone 6 — Authentication and authorization (implemented)
 
 - Virtual API keys and key rotation
 - Permissions and model access restrictions
 - Organizations, teams, and tenant isolation
 
-## Milestone 7 — Metering
+## Milestone 7 — Metering (implemented)
 
 - Token usage accounting and versioned model pricing
 - Cost calculation and usage events
 - Request and attempt identifiers
 
-## Milestone 8 — Policies and budgets
+## Milestone 8 — Policies and budgets (implemented)
 
 - Rate limiting and concurrency limits
 - Budget reservations and reconciliation
 - Usage quotas
 
-## Milestone 9 — Control plane
+## Milestone 9 — Control plane (implemented, in review)
 
 - SQLite standalone storage and a management API
-- Persistent provider configuration and API key management
+- Persistent organizations, teams, virtual keys, model aliases, and pricing with key management
+- Persisted usage and budgets that survive restarts
 - Audit logs
 
 ## Milestone 10 — Operations and production hardening

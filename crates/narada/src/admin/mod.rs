@@ -1,0 +1,355 @@
+//! The admin listener's router, authentication, and management handlers.
+//!
+//! See `docs/prompts/009-control-plane.md` and ADR-011.
+//!
+//! Every request, including one for an unknown path, must carry an admin
+//! key; gateway keys (static or virtual) are never accepted. Request bodies
+//! are JSON of at most 1 MiB. Errors use the gateway format with a `type`.
+
+mod handlers;
+mod json;
+mod query;
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    body::to_bytes,
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get},
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tower_http::limit::RequestBodyLimitLayer;
+use uuid::Uuid;
+
+use crate::{
+    auth::{CredentialHeaders, extract_token},
+    catalog::EntityError,
+    control::{Control, ControlError},
+    routes::observe_admin_request,
+    storage::StorageError,
+};
+
+/// The largest accepted request body.
+const MAX_BODY_BYTES: usize = 1 << 20;
+
+/// The admin router. Binding and serving are the server's.
+pub(crate) fn router(control: Arc<Control>) -> Router {
+    use handlers::*;
+
+    let api = Router::new()
+        .route(
+            "/admin/v1/organizations",
+            get(list_organizations).post(create_organization),
+        )
+        .route(
+            "/admin/v1/organizations/{organization}",
+            get(get_organization)
+                .patch(update_organization)
+                .delete(delete_organization),
+        )
+        .route(
+            "/admin/v1/organizations/{organization}/teams",
+            get(list_teams).post(create_team),
+        )
+        .route(
+            "/admin/v1/organizations/{organization}/teams/{team}",
+            get(get_team).patch(update_team).delete(delete_team),
+        )
+        .route(
+            "/admin/v1/organizations/{organization}/teams/{team}/keys",
+            get(list_keys).post(create_key),
+        )
+        .route(
+            "/admin/v1/keys/{key}",
+            get(get_key).patch(update_key).delete(delete_key),
+        )
+        .route("/admin/v1/models", get(list_models))
+        .route(
+            "/admin/v1/models/{name}",
+            get(get_model).put(put_model).delete(delete_model),
+        )
+        .route("/admin/v1/pricing", get(list_pricing).post(create_pricing))
+        .route("/admin/v1/pricing/{id}", delete(delete_pricing))
+        .route("/admin/v1/usage", get(usage))
+        .route("/admin/v1/audit", get(audit))
+        .fallback(|| async { AdminError::NotFound })
+        .method_not_allowed_fallback(|| async { AdminError::MethodNotAllowed })
+        .layer(middleware::from_fn(reject_query))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&control),
+            authenticate,
+        ))
+        .with_state(control);
+    api.layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(normalize_errors))
+        .layer(middleware::from_fn(observe_admin_request))
+}
+
+/// The id of the admin key that authenticated the request: the actor of
+/// the audit log.
+#[derive(Clone)]
+pub(crate) struct Actor(pub(crate) Arc<str>);
+
+/// Requires an admin key as a bearer token and strips it from the request.
+async fn authenticate(
+    axum::extract::State(control): axum::extract::State<Arc<Control>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let actor = extract_token(request.headers(), CredentialHeaders::Bearer)
+        .and_then(|token| control.admin_keys().authenticate(token.as_bytes()));
+    let Some(actor) = actor else {
+        tracing::info!(
+            request_id = request
+                .extensions()
+                .get::<Uuid>()
+                .map(tracing::field::display),
+            "Admin request denied"
+        );
+        return AdminError::Unauthorized.into_response();
+    };
+    request.headers_mut().remove(header::AUTHORIZATION);
+    request.extensions_mut().insert(Actor(actor));
+    next.run(request).await
+}
+
+/// Rejects query strings on endpoints without query parameters, as the
+/// usage and audit endpoints reject parameters they do not know.
+async fn reject_query(request: Request, next: Next) -> Response {
+    let takes_query = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| matches!(path.as_str(), "/admin/v1/usage" | "/admin/v1/audit"));
+    if !takes_query && request.uri().query().is_some_and(|query| !query.is_empty()) {
+        return AdminError::BadRequest("Unknown query parameter".to_owned()).into_response();
+    }
+    next.run(request).await
+}
+
+/// Marks responses rendered from an [`AdminError`].
+#[derive(Clone)]
+struct Rendered;
+
+/// Renders the body limit's own rejection as an admin error.
+async fn normalize_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && response.extensions().get::<Rendered>().is_none()
+    {
+        return AdminError::PayloadTooLarge.into_response();
+    }
+    response
+}
+
+/// A management API error. Messages never echo request values.
+#[derive(Debug)]
+pub(crate) enum AdminError {
+    Unauthorized,
+    NotFound,
+    MethodNotAllowed,
+    Conflict(&'static str),
+    /// A malformed body or query (400).
+    BadRequest(String),
+    /// A well-formed body with an invalid field (422).
+    Unprocessable(String),
+    UnsupportedMediaType,
+    PayloadTooLarge,
+    Internal,
+}
+
+impl AdminError {
+    fn details(&self) -> (StatusCode, &'static str, &'static str, &str) {
+        match self {
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "authentication_error",
+                "Missing or invalid admin key",
+            ),
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "not_found_error",
+                "Not found",
+            ),
+            Self::MethodNotAllowed => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "invalid_request_error",
+                "Method not allowed for this route",
+            ),
+            Self::Conflict(message) => {
+                (StatusCode::CONFLICT, "conflict", "conflict_error", message)
+            }
+            Self::BadRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid_request_error",
+                message,
+            ),
+            Self::Unprocessable(message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                "invalid_request_error",
+                message,
+            ),
+            Self::UnsupportedMediaType => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "invalid_request_error",
+                "Request bodies must be JSON with content-type application/json",
+            ),
+            Self::PayloadTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "invalid_request_error",
+                "Request body exceeds 1 MiB",
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "api_error",
+                "Internal error",
+            ),
+        }
+    }
+}
+
+impl IntoResponse for AdminError {
+    fn into_response(self) -> Response {
+        let (status, code, kind, message) = self.details();
+        let mut response = (
+            status,
+            Json(json!({"error": {"message": message, "type": kind, "code": code}})),
+        )
+            .into_response();
+        if matches!(self, Self::Unauthorized) {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response.extensions_mut().insert(Rendered);
+        response
+    }
+}
+
+impl From<ControlError> for AdminError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Entity(invalid @ EntityError::Invalid { .. }) => {
+                Self::Unprocessable(invalid.to_string())
+            }
+            ControlError::Entity(EntityError::Conflict(message)) => Self::Conflict(message),
+            ControlError::NotFound => Self::NotFound,
+            ControlError::Storage(error) => error.into(),
+            ControlError::Internal => {
+                tracing::warn!("Admin request failed");
+                Self::Internal
+            }
+        }
+    }
+}
+
+impl From<StorageError> for AdminError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::Conflict => Self::Conflict("the change conflicts with stored data"),
+            StorageError::NotFound => Self::NotFound,
+            error => {
+                // Storage errors never contain paths or values.
+                tracing::warn!(
+                    error = %error,
+                    code = error.sqlite_code(),
+                    "Admin request failed"
+                );
+                Self::Internal
+            }
+        }
+    }
+}
+
+/// A JSON request body of type `T`: requires `content-type:
+/// application/json` and at most [`MAX_BODY_BYTES`].
+pub(crate) struct JsonBody<T>(pub(crate) T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonBody<T> {
+    type Rejection = AdminError;
+
+    async fn from_request(request: Request, _: &S) -> Result<Self, Self::Rejection> {
+        if !is_json(request.headers()) {
+            return Err(AdminError::UnsupportedMediaType);
+        }
+        let bytes = to_bytes(request.into_body(), MAX_BODY_BYTES)
+            .await
+            .map_err(|error| {
+                if is_length_limit(&error) {
+                    AdminError::PayloadTooLarge
+                } else {
+                    AdminError::BadRequest("Invalid request body".to_owned())
+                }
+            })?;
+        // serde messages can quote values, so none is returned. Bodies are
+        // objects: serde would also read a struct from an array.
+        let invalid = || {
+            AdminError::BadRequest(
+                "Invalid request body; expected a JSON object with the documented fields"
+                    .to_owned(),
+            )
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value @ Value::Object(_)) => serde_json::from_value(value)
+                .map(JsonBody)
+                .map_err(|_| invalid()),
+            _ => Err(invalid()),
+        }
+    }
+}
+
+fn is_length_limit(error: &axum::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(next) = source {
+        if next.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        source = next.source();
+    }
+    false
+}
+
+/// Whether the single `content-type` is `application/json`, with any
+/// parameters.
+fn is_json(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_TYPE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    value.to_str().is_ok_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+    })
+}
+
+/// Path parameters; a path that does not decode is not found.
+pub(crate) struct AdminPath<T>(pub(crate) T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for AdminPath<T> {
+    type Rejection = AdminError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Path(value)| AdminPath(value))
+            .map_err(|_| AdminError::NotFound)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,10 +1,10 @@
 use std::{
     collections::HashSet,
     env::{self, VarError},
-    fmt, fs, io,
+    fmt, fs, io, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use axum::http::Uri;
@@ -14,6 +14,15 @@ use serde::{
 };
 use thiserror::Error;
 
+use crate::{
+    access::keys::{self, Digest},
+    catalog::{
+        Catalog, DeploymentProvider,
+        spec::{CatalogSpec, ModelSpec, OrganizationSpec, PricingSpec},
+        validate::{TENANT_ID_EXPECTED, valid_tenancy_id},
+    },
+};
+
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
 
 /// A secret string whose debug representation redacts its contents.
@@ -21,6 +30,10 @@ const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
 pub(crate) struct Secret(String);
 
 impl Secret {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -40,8 +53,11 @@ pub(crate) struct Config {
     pub(crate) providers: ProvidersConfig,
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
-    models: Vec<ModelConfig>,
-    organizations: Vec<OrganizationConfig>,
+    pub(crate) metering: MeteringConfig,
+    pub(crate) limits: LimitsConfig,
+    storage: StorageConfig,
+    admin: AdminConfig,
+    catalog: Catalog,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,8 +68,311 @@ struct FileConfig {
     providers: ProvidersConfig,
     translation: TranslationConfig,
     routing: RoutingConfig,
-    models: Vec<FileModelConfig>,
-    organizations: Vec<FileOrganizationConfig>,
+    metering: MeteringConfig,
+    limits: LimitsConfig,
+    storage: StorageConfig,
+    admin: FileAdminConfig,
+    models: Vec<ModelSpec>,
+    organizations: Vec<OrganizationSpec>,
+    pricing: Vec<PricingSpec>,
+}
+
+const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
+
+/// Optional SQLite storage (`[storage]`).
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct StorageConfig {
+    sqlite_path: Option<PathBuf>,
+    usage_retention_days: Option<u32>,
+    usage_queue_capacity: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            sqlite_path: None,
+            usage_retention_days: None,
+            usage_queue_capacity: 10_000,
+        }
+    }
+}
+
+impl StorageConfig {
+    /// The database file; `None` disables storage.
+    pub(crate) fn sqlite_path(&self) -> Option<&Path> {
+        self.sqlite_path.as_deref()
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.sqlite_path.is_some()
+    }
+
+    /// Days of usage events kept; `None` keeps all usage.
+    pub(crate) fn usage_retention_days(&self) -> Option<u32> {
+        self.usage_retention_days
+    }
+
+    /// The capacity of the queue of usage events awaiting the database.
+    pub(crate) fn usage_queue_capacity(&self) -> usize {
+        self.usage_queue_capacity
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        // An empty value unsets a setting from the file.
+        apply_override(
+            &mut self.sqlite_path,
+            &lookup,
+            "NARADA_STORAGE_SQLITE_PATH",
+            "a file path, or empty to disable storage",
+            |value| Ok::<_, std::convert::Infallible>((!value.is_empty()).then(|| value.into())),
+        )?;
+        apply_override(
+            &mut self.usage_retention_days,
+            &lookup,
+            "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+            "an integer from 1 to 36500, or empty to keep all usage",
+            |value| {
+                if value.is_empty() {
+                    Ok(None)
+                } else {
+                    value.parse().map(Some)
+                }
+            },
+        )?;
+        apply_override(
+            &mut self.usage_queue_capacity,
+            &lookup,
+            "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (valid, message) in [
+            (
+                self.sqlite_path
+                    .as_ref()
+                    .is_none_or(|path| !path.as_os_str().is_empty()),
+                "storage.sqlite_path must be a nonempty file path",
+            ),
+            (
+                self.usage_retention_days
+                    .is_none_or(|days| USAGE_RETENTION_DAYS_RANGE.contains(&days)),
+                "storage.usage_retention_days must be between 1 and 36500",
+            ),
+            (
+                USAGE_QUEUE_CAPACITY_RANGE.contains(&self.usage_queue_capacity),
+                "storage.usage_queue_capacity must be between 1 and 1000000",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+const ADMIN_KEYS_ENV: &str = "NARADA_ADMIN_KEYS";
+const ADMIN_KEYS_ENV_EXPECTED: &str = "comma-separated id:sha256 pairs with unique ids of 1 to 64 \
+     characters from a-z, 0-9, '-', or '_' and unique sha256 values of 64 lowercase hexadecimal \
+     characters";
+
+/// The admin listener and its keys (`[admin]`).
+#[derive(Debug)]
+pub(crate) struct AdminConfig {
+    host: IpAddr,
+    port: u16,
+    keys: Vec<AdminKey>,
+    /// Whether `NARADA_ADMIN_KEYS` set the keys, for naming it in errors.
+    keys_from_env: bool,
+}
+
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 9090,
+            keys: Vec::new(),
+            keys_from_env: false,
+        }
+    }
+}
+
+impl AdminConfig {
+    pub(crate) fn address(&self) -> SocketAddr {
+        SocketAddr::new(self.host, self.port)
+    }
+
+    /// The admin keys; the admin listener runs only when there is one.
+    pub(crate) fn keys(&self) -> &[AdminKey] {
+        &self.keys
+    }
+
+    fn validate(&self, server: &ServerConfig) -> Result<(), ConfigError> {
+        if self.port == 0 {
+            return Err(ConfigError::InvalidSetting("admin.port must be nonzero"));
+        }
+        let overlapping_hosts =
+            self.host == server.host || self.host.is_unspecified() || server.host.is_unspecified();
+        if overlapping_hosts && self.port == server.port {
+            return Err(ConfigError::InvalidSetting(
+                "admin.port must differ from server.port when admin.host and server.host overlap",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An admin key: its public id and the SHA-256 digest of the key.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AdminKey {
+    id: String,
+    digest: Digest,
+}
+
+impl AdminKey {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn digest(&self) -> &Digest {
+        &self.digest
+    }
+}
+
+impl fmt::Debug for AdminKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The hash is derived from key material, so debug output omits it.
+        formatter
+            .debug_struct("AdminKey")
+            .field("id", &self.id)
+            .field("sha256", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileAdminConfig {
+    host: IpAddr,
+    port: u16,
+    keys: Vec<FileAdminKey>,
+}
+
+impl Default for FileAdminConfig {
+    fn default() -> Self {
+        let defaults = AdminConfig::default();
+        Self {
+            host: defaults.host,
+            port: defaults.port,
+            keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileAdminKey {
+    id: String,
+    sha256: String,
+}
+
+impl fmt::Debug for FileAdminKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FileAdminKey")
+            .field("id", &self.id)
+            .field("sha256", &"<redacted>")
+            .finish()
+    }
+}
+
+impl FileAdminConfig {
+    fn validate(self) -> Result<AdminConfig, ConfigError> {
+        let mut seen = AdminKeySet::default();
+        let keys = self
+            .keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let invalid = |field, expected| ConfigError::InvalidEntry {
+                    path: format!("admin.keys[{index}].{field}"),
+                    expected,
+                };
+                seen.insert(&key.id, &key.sha256)
+                    .map_err(|error| match error {
+                        AdminKeyError::InvalidId => invalid("id", TENANT_ID_EXPECTED),
+                        AdminKeyError::DuplicateId => {
+                            invalid("id", "an admin key id unique among admin keys")
+                        }
+                        AdminKeyError::InvalidSha256 => {
+                            invalid("sha256", "64 lowercase hexadecimal characters")
+                        }
+                        AdminKeyError::DuplicateSha256 => {
+                            invalid("sha256", "a sha256 unique among admin keys")
+                        }
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(AdminConfig {
+            host: self.host,
+            port: self.port,
+            keys,
+            keys_from_env: false,
+        })
+    }
+}
+
+enum AdminKeyError {
+    InvalidId,
+    DuplicateId,
+    InvalidSha256,
+    DuplicateSha256,
+}
+
+/// Validates admin keys in order, keeping their ids and hashes unique.
+#[derive(Default)]
+struct AdminKeySet {
+    ids: HashSet<String>,
+    digests: HashSet<Digest>,
+}
+
+impl AdminKeySet {
+    fn insert(&mut self, id: &str, sha256: &str) -> Result<AdminKey, AdminKeyError> {
+        if !valid_tenancy_id(id, 64, false) {
+            return Err(AdminKeyError::InvalidId);
+        }
+        if !self.ids.insert(id.to_owned()) {
+            return Err(AdminKeyError::DuplicateId);
+        }
+        let digest = keys::parse_hex(sha256).ok_or(AdminKeyError::InvalidSha256)?;
+        if !self.digests.insert(digest) {
+            return Err(AdminKeyError::DuplicateSha256);
+        }
+        Ok(AdminKey {
+            id: id.to_owned(),
+            digest,
+        })
+    }
+}
+
+/// Parses `NARADA_ADMIN_KEYS`: comma-separated `id:sha256` pairs.
+fn parse_admin_keys(value: &str) -> Result<Vec<AdminKey>, AdminKeyError> {
+    let mut seen = AdminKeySet::default();
+    value
+        .split(',')
+        .map(str::trim)
+        .map(|pair| {
+            let (id, sha256) = pair.split_once(':').ok_or(AdminKeyError::InvalidId)?;
+            seen.insert(id, sha256)
+        })
+        .collect()
 }
 
 const DEFAULT_MAX_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
@@ -181,568 +500,158 @@ impl RoutingConfig {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ModelConfig {
-    name: String,
-    deployments: Vec<DeploymentConfig>,
-}
-
-impl ModelConfig {
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(crate) fn deployments(&self) -> &[DeploymentConfig] {
-        &self.deployments
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct DeploymentConfig {
-    provider: DeploymentProvider,
-    model: String,
-    priority: u8,
-    weight: u16,
-}
-
-impl DeploymentConfig {
-    pub(crate) fn provider(&self) -> DeploymentProvider {
-        self.provider
-    }
-
-    pub(crate) fn model(&self) -> &str {
-        &self.model
-    }
-
-    pub(crate) fn priority(&self) -> u8 {
-        self.priority
-    }
-
-    pub(crate) fn weight(&self) -> u16 {
-        self.weight
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum DeploymentProvider {
-    OpenAi,
-    Anthropic,
-}
+const USAGE_LOG_MAX_BYTES_RANGE: std::ops::RangeInclusive<u64> = 1_048_576..=10_737_418_240;
+const USAGE_LOG_MAX_FILES_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+const USAGE_QUEUE_CAPACITY_RANGE: std::ops::RangeInclusive<usize> = 1..=1_000_000;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileModelConfig {
-    name: String,
-    #[serde(default)]
-    deployments: Vec<FileDeploymentConfig>,
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct MeteringConfig {
+    usage_log_path: Option<PathBuf>,
+    usage_log_max_bytes: u64,
+    usage_log_max_files: u32,
+    usage_queue_capacity: usize,
 }
 
-impl FileModelConfig {
-    fn validate(
-        self,
-        index: usize,
-        seen: &mut HashSet<String>,
-    ) -> Result<ModelConfig, ConfigError> {
-        if !(1..=128).contains(&self.name.len())
-            || !self.name.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
-            })
-        {
-            return Err(ConfigError::InvalidEntry {
-                path: format!("models[{index}].name"),
-                expected: "1 to 128 characters from A-Z, a-z, 0-9, '.', '_', ':', or '-'",
-            });
+impl Default for MeteringConfig {
+    fn default() -> Self {
+        Self {
+            usage_log_path: None,
+            usage_log_max_bytes: 104_857_600,
+            usage_log_max_files: 5,
+            usage_queue_capacity: 10_000,
         }
-        if !seen.insert(self.name.clone()) {
-            return Err(ConfigError::InvalidEntry {
-                path: format!("models[{index}].name"),
-                expected: "a unique model alias name",
-            });
-        }
-        if !(1..=16).contains(&self.deployments.len()) {
-            return Err(ConfigError::InvalidEntry {
-                path: format!("models[{index}].deployments"),
-                expected: "1 to 16 deployments",
-            });
-        }
-
-        let deployments = self
-            .deployments
-            .into_iter()
-            .enumerate()
-            .map(|(deployment_index, deployment)| deployment.validate(index, deployment_index))
-            .collect::<Result<_, _>>()?;
-        Ok(ModelConfig {
-            name: self.name,
-            deployments,
-        })
     }
 }
 
+impl MeteringConfig {
+    /// The usage file; `None` disables it.
+    pub(crate) fn usage_log_path(&self) -> Option<&Path> {
+        self.usage_log_path.as_deref()
+    }
+
+    pub(crate) fn usage_log_max_bytes(&self) -> u64 {
+        self.usage_log_max_bytes
+    }
+
+    /// The number of rotated files kept besides the active file.
+    pub(crate) fn usage_log_max_files(&self) -> u32 {
+        self.usage_log_max_files
+    }
+
+    pub(crate) fn usage_queue_capacity(&self) -> usize {
+        self.usage_queue_capacity
+    }
+}
+
+impl MeteringConfig {
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        // An empty value unsets a path from the file.
+        apply_override(
+            &mut self.usage_log_path,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "a file path, or empty to disable the usage file",
+            |value| Ok::<_, std::convert::Infallible>((!value.is_empty()).then(|| value.into())),
+        )?;
+        apply_override(
+            &mut self.usage_log_max_bytes,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "an integer from 1048576 to 10737418240",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.usage_log_max_files,
+            &lookup,
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "an integer from 1 to 100",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.usage_queue_capacity,
+            &lookup,
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (valid, message) in [
+            (
+                self.usage_log_path
+                    .as_ref()
+                    .is_none_or(|path| !path.as_os_str().is_empty()),
+                "metering.usage_log_path must be a nonempty file path",
+            ),
+            (
+                USAGE_LOG_MAX_BYTES_RANGE.contains(&self.usage_log_max_bytes),
+                "metering.usage_log_max_bytes must be between 1048576 and 10737418240",
+            ),
+            (
+                USAGE_LOG_MAX_FILES_RANGE.contains(&self.usage_log_max_files),
+                "metering.usage_log_max_files must be between 1 and 100",
+            ),
+            (
+                USAGE_QUEUE_CAPACITY_RANGE.contains(&self.usage_queue_capacity),
+                "metering.usage_queue_capacity must be between 1 and 1000000",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+const DEFAULT_OUTPUT_TOKENS_RANGE: std::ops::RangeInclusive<u32> = 1..=1_000_000;
+
+/// Global limit settings (`[limits]`).
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileDeploymentConfig {
-    provider: String,
-    model: String,
-    #[serde(default)]
-    priority: i64,
-    #[serde(default = "default_deployment_weight")]
-    weight: i64,
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct LimitsConfig {
+    default_output_tokens: u32,
 }
 
-fn default_deployment_weight() -> i64 {
-    1
-}
-
-impl FileDeploymentConfig {
-    fn validate(
-        self,
-        model_index: usize,
-        deployment_index: usize,
-    ) -> Result<DeploymentConfig, ConfigError> {
-        let invalid = |field, expected| ConfigError::InvalidEntry {
-            path: format!("models[{model_index}].deployments[{deployment_index}].{field}"),
-            expected,
-        };
-        let provider =
-            parse_enum(&self.provider).map_err(|_| invalid("provider", "openai or anthropic"))?;
-        if !(1..=256).contains(&self.model.len())
-            || !self.model.as_bytes().iter().all(u8::is_ascii_graphic)
-        {
-            return Err(invalid("model", "1 to 256 visible ASCII characters"));
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            default_output_tokens: 4096,
         }
-        let priority = u8::try_from(self.priority)
-            .ok()
-            .filter(|value| *value <= 100)
-            .ok_or_else(|| invalid("priority", "an integer from 0 to 100"))?;
-        let weight = u16::try_from(self.weight)
-            .ok()
-            .filter(|value| (1..=1000).contains(value))
-            .ok_or_else(|| invalid("weight", "an integer from 1 to 1000"))?;
-
-        Ok(DeploymentConfig {
-            provider,
-            model: self.model,
-            priority,
-            weight,
-        })
     }
 }
 
-const MAX_TENANCY_ENTRIES: usize = 1000;
-const TENANT_ID_EXPECTED: &str = "1 to 64 characters from a-z, 0-9, '-', or '_'";
-const KEY_ID_EXPECTED: &str = "1 to 128 characters from a-z, 0-9, '-', '_', or '.'";
-const EXPIRES_AT_EXPECTED: &str =
-    "an offset date-time with date, time, and offset, at or after 1970-01-01T00:00:00Z";
-
-/// An inference route that a tenancy allowlist may name.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RouteName {
-    ChatCompletions,
-    Messages,
-}
-
-/// Optional route and model allowlists; `None` means the level does not restrict.
-#[derive(Debug)]
-struct Allowlists {
-    routes: Option<Vec<RouteName>>,
-    models: Option<Vec<String>>,
-}
-
-impl Allowlists {
-    fn validate(
-        path: &str,
-        routes: Option<Vec<String>>,
-        models: Option<Vec<String>>,
-    ) -> Result<Self, ConfigError> {
-        Ok(Self {
-            routes: routes
-                .map(|routes| validate_routes(&format!("{path}.routes"), routes))
-                .transpose()?,
-            models: models
-                .map(|models| validate_model_patterns(&format!("{path}.models"), models))
-                .transpose()?,
-        })
+impl LimitsConfig {
+    /// The output token estimate for a request without a positive limit.
+    pub(crate) fn default_output_tokens(&self) -> u32 {
+        self.default_output_tokens
     }
-}
 
-fn validate_routes(path: &str, routes: Vec<String>) -> Result<Vec<RouteName>, ConfigError> {
-    if !(1..=2).contains(&routes.len()) {
-        return Err(invalid_entry(path.to_owned(), "1 to 2 routes"));
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.default_output_tokens,
+            &lookup,
+            "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+            "an integer from 1 to 1000000",
+            str::parse,
+        )
     }
-    let mut parsed = Vec::with_capacity(routes.len());
-    for (index, route) in routes.iter().enumerate() {
-        let route: RouteName = parse_enum(route).map_err(|_| {
-            invalid_entry(format!("{path}[{index}]"), "chat_completions or messages")
-        })?;
-        if parsed.contains(&route) {
-            return Err(invalid_entry(format!("{path}[{index}]"), "a unique route"));
-        }
-        parsed.push(route);
-    }
-    Ok(parsed)
-}
 
-fn validate_model_patterns(path: &str, models: Vec<String>) -> Result<Vec<String>, ConfigError> {
-    if !(1..=64).contains(&models.len()) {
-        return Err(invalid_entry(path.to_owned(), "1 to 64 model patterns"));
-    }
-    let mut seen = HashSet::with_capacity(models.len());
-    for (index, pattern) in models.iter().enumerate() {
-        if !valid_model_pattern(pattern) {
-            return Err(invalid_entry(
-                format!("{path}[{index}]"),
-                "1 to 256 visible ASCII characters with '*' only as the last character",
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !DEFAULT_OUTPUT_TOKENS_RANGE.contains(&self.default_output_tokens) {
+            return Err(ConfigError::InvalidSetting(
+                "limits.default_output_tokens must be between 1 and 1000000",
             ));
         }
-        if !seen.insert(pattern.as_str()) {
-            return Err(invalid_entry(
-                format!("{path}[{index}]"),
-                "a unique model pattern",
-            ));
-        }
-    }
-    Ok(models)
-}
-
-fn valid_model_pattern(pattern: &str) -> bool {
-    let bytes = pattern.as_bytes();
-    (1..=256).contains(&bytes.len())
-        && bytes.iter().all(u8::is_ascii_graphic)
-        && bytes
-            .split_last()
-            .is_some_and(|(_, prefix)| !prefix.contains(&b'*'))
-}
-
-fn valid_tenancy_id(value: &str, max_len: usize, allow_dot: bool) -> bool {
-    (1..=max_len).contains(&value.len())
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'-' | b'_')
-                || (allow_dot && byte == b'.')
-        })
-}
-
-fn invalid_entry(path: String, expected: &'static str) -> ConfigError {
-    ConfigError::InvalidEntry { path, expected }
-}
-
-/// Key identifiers and hashes, which must be unique across the configuration.
-#[derive(Default)]
-struct SeenKeys {
-    ids: HashSet<String>,
-    hashes: HashSet<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileOrganizationConfig {
-    id: String,
-    routes: Option<Vec<String>>,
-    models: Option<Vec<String>>,
-    #[serde(default)]
-    teams: Vec<FileTeamConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileTeamConfig {
-    id: String,
-    routes: Option<Vec<String>>,
-    models: Option<Vec<String>>,
-    #[serde(default)]
-    keys: Vec<FileKeyConfig>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileKeyConfig {
-    id: String,
-    sha256: String,
-    expires_at: Option<toml::value::Datetime>,
-    #[serde(default)]
-    disabled: bool,
-    routes: Option<Vec<String>>,
-    models: Option<Vec<String>>,
-}
-
-fn validate_organizations(
-    organizations: Vec<FileOrganizationConfig>,
-) -> Result<Vec<OrganizationConfig>, ConfigError> {
-    if organizations.len() > MAX_TENANCY_ENTRIES {
-        return Err(invalid_entry(
-            "organizations".to_owned(),
-            "at most 1000 organizations",
-        ));
-    }
-    let mut ids = HashSet::with_capacity(organizations.len());
-    let mut seen_keys = SeenKeys::default();
-    organizations
-        .into_iter()
-        .enumerate()
-        .map(|(index, organization)| {
-            organization.validate(&format!("organizations[{index}]"), &mut ids, &mut seen_keys)
-        })
-        .collect()
-}
-
-impl FileOrganizationConfig {
-    fn validate(
-        self,
-        path: &str,
-        ids: &mut HashSet<String>,
-        seen_keys: &mut SeenKeys,
-    ) -> Result<OrganizationConfig, ConfigError> {
-        if !valid_tenancy_id(&self.id, 64, false) {
-            return Err(invalid_entry(format!("{path}.id"), TENANT_ID_EXPECTED));
-        }
-        if !ids.insert(self.id.clone()) {
-            return Err(invalid_entry(
-                format!("{path}.id"),
-                "an organization id unique among organizations",
-            ));
-        }
-        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
-        if self.teams.len() > MAX_TENANCY_ENTRIES {
-            return Err(invalid_entry(format!("{path}.teams"), "at most 1000 teams"));
-        }
-        let mut team_ids = HashSet::with_capacity(self.teams.len());
-        let teams = self
-            .teams
-            .into_iter()
-            .enumerate()
-            .map(|(index, team)| {
-                team.validate(&format!("{path}.teams[{index}]"), &mut team_ids, seen_keys)
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(OrganizationConfig {
-            id: self.id,
-            allowlists,
-            teams,
-        })
-    }
-}
-
-impl FileTeamConfig {
-    fn validate(
-        self,
-        path: &str,
-        ids: &mut HashSet<String>,
-        seen_keys: &mut SeenKeys,
-    ) -> Result<TeamConfig, ConfigError> {
-        if !valid_tenancy_id(&self.id, 64, false) {
-            return Err(invalid_entry(format!("{path}.id"), TENANT_ID_EXPECTED));
-        }
-        if !ids.insert(self.id.clone()) {
-            return Err(invalid_entry(
-                format!("{path}.id"),
-                "a team id unique within its organization",
-            ));
-        }
-        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
-        if self.keys.len() > MAX_TENANCY_ENTRIES {
-            return Err(invalid_entry(format!("{path}.keys"), "at most 1000 keys"));
-        }
-        let keys = self
-            .keys
-            .into_iter()
-            .enumerate()
-            .map(|(index, key)| key.validate(&format!("{path}.keys[{index}]"), seen_keys))
-            .collect::<Result<_, _>>()?;
-        Ok(TeamConfig {
-            id: self.id,
-            allowlists,
-            keys,
-        })
-    }
-}
-
-impl FileKeyConfig {
-    fn validate(self, path: &str, seen_keys: &mut SeenKeys) -> Result<KeyConfig, ConfigError> {
-        if !valid_tenancy_id(&self.id, 128, true) {
-            return Err(invalid_entry(format!("{path}.id"), KEY_ID_EXPECTED));
-        }
-        if !seen_keys.ids.insert(self.id.clone()) {
-            return Err(invalid_entry(
-                format!("{path}.id"),
-                "a key id unique across the configuration",
-            ));
-        }
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(invalid_entry(
-                format!("{path}.sha256"),
-                "64 lowercase hexadecimal characters",
-            ));
-        }
-        if !seen_keys.hashes.insert(self.sha256.clone()) {
-            return Err(invalid_entry(
-                format!("{path}.sha256"),
-                "a sha256 unique across the configuration",
-            ));
-        }
-        let expires_at = self
-            .expires_at
-            .map(|datetime| {
-                offset_datetime_to_system_time(datetime)
-                    .ok_or_else(|| invalid_entry(format!("{path}.expires_at"), EXPIRES_AT_EXPECTED))
-            })
-            .transpose()?;
-        let allowlists = Allowlists::validate(path, self.routes, self.models)?;
-        Ok(KeyConfig {
-            id: self.id,
-            sha256: self.sha256,
-            expires_at,
-            disabled: self.disabled,
-            allowlists,
-        })
-    }
-}
-
-/// Converts a TOML offset date-time to a system time. Returns `None` for a
-/// local date, time, or date-time, and for instants before the Unix epoch.
-fn offset_datetime_to_system_time(datetime: toml::value::Datetime) -> Option<SystemTime> {
-    let (Some(date), Some(time), Some(offset)) = (datetime.date, datetime.time, datetime.offset)
-    else {
-        return None;
-    };
-    let offset_minutes = match offset {
-        toml::value::Offset::Z => 0,
-        toml::value::Offset::Custom { minutes } => i64::from(minutes),
-    };
-    let days = days_from_civil(
-        i64::from(date.year),
-        i64::from(date.month),
-        i64::from(date.day),
-    );
-    let seconds = days * 86_400
-        + i64::from(time.hour) * 3_600
-        + i64::from(time.minute) * 60
-        + i64::from(time.second.unwrap_or(0))
-        - offset_minutes * 60;
-    let seconds = u64::try_from(seconds).ok()?;
-    let nanoseconds = time.nanosecond.unwrap_or(0);
-    if nanoseconds >= 1_000_000_000 {
-        return None;
-    }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanoseconds))
-}
-
-/// Days from 1970-01-01 to the proleptic Gregorian `year`-`month`-`day`.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    // Count years from March so that the leap day ends the year.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month_from_march = (month + 9) % 12;
-    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-#[derive(Debug)]
-pub(crate) struct OrganizationConfig {
-    id: String,
-    allowlists: Allowlists,
-    teams: Vec<TeamConfig>,
-}
-
-impl OrganizationConfig {
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
-        self.allowlists.routes.as_deref()
-    }
-
-    pub(crate) fn models(&self) -> Option<&[String]> {
-        self.allowlists.models.as_deref()
-    }
-
-    pub(crate) fn teams(&self) -> &[TeamConfig] {
-        &self.teams
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct TeamConfig {
-    id: String,
-    allowlists: Allowlists,
-    keys: Vec<KeyConfig>,
-}
-
-impl TeamConfig {
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
-        self.allowlists.routes.as_deref()
-    }
-
-    pub(crate) fn models(&self) -> Option<&[String]> {
-        self.allowlists.models.as_deref()
-    }
-
-    pub(crate) fn keys(&self) -> &[KeyConfig] {
-        &self.keys
-    }
-}
-
-pub(crate) struct KeyConfig {
-    id: String,
-    sha256: String,
-    expires_at: Option<SystemTime>,
-    disabled: bool,
-    allowlists: Allowlists,
-}
-
-impl KeyConfig {
-    pub(crate) fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// The lowercase hex SHA-256 of the key; the key itself is never stored.
-    pub(crate) fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    pub(crate) fn expires_at(&self) -> Option<SystemTime> {
-        self.expires_at
-    }
-
-    pub(crate) fn disabled(&self) -> bool {
-        self.disabled
-    }
-
-    pub(crate) fn routes(&self) -> Option<&[RouteName]> {
-        self.allowlists.routes.as_deref()
-    }
-
-    pub(crate) fn models(&self) -> Option<&[String]> {
-        self.allowlists.models.as_deref()
-    }
-}
-
-impl fmt::Debug for KeyConfig {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The hash is derived from key material, so debug output omits it.
-        formatter
-            .debug_struct("KeyConfig")
-            .field("id", &self.id)
-            .field("sha256", &"<redacted>")
-            .field("expires_at", &self.expires_at)
-            .field("disabled", &self.disabled)
-            .field("allowlists", &self.allowlists)
-            .finish()
+        Ok(())
     }
 }
 
@@ -1004,10 +913,14 @@ impl ProviderConfig {
         Ok(())
     }
 
-    /// Gateway access is satisfied by static keys or by any configured
-    /// virtual key, enabled or not.
-    fn enablement(&self, gateway: &GatewayConfig, has_virtual_keys: bool) -> ProviderEnablement {
-        let no_gateway_keys = gateway.api_keys.is_empty() && !has_virtual_keys;
+    /// Gateway access is satisfied by static keys, by any configured virtual
+    /// key, enabled or not, or by storage, where keys may be created later.
+    fn enablement(
+        &self,
+        gateway: &GatewayConfig,
+        has_virtual_keys_or_storage: bool,
+    ) -> ProviderEnablement {
+        let no_gateway_keys = gateway.api_keys.is_empty() && !has_virtual_keys_or_storage;
         let missing_settings = match (no_gateway_keys, self.api_key().is_none()) {
             (false, false) => return ProviderEnablement::Enabled,
             (true, false) => "NARADA_GATEWAY_API_KEYS",
@@ -1143,31 +1056,110 @@ pub(crate) enum ConfigError {
 }
 
 impl Config {
-    pub(crate) fn models(&self) -> &[ModelConfig] {
-        &self.models
+    /// Storage settings (`[storage]`).
+    pub(crate) fn storage(&self) -> &StorageConfig {
+        &self.storage
     }
 
-    pub(crate) fn organizations(&self) -> &[OrganizationConfig] {
-        &self.organizations
+    /// Admin listener settings and keys (`[admin]`).
+    pub(crate) fn admin(&self) -> &AdminConfig {
+        &self.admin
     }
 
-    fn has_virtual_keys(&self) -> bool {
-        self.organizations
-            .iter()
-            .flat_map(|organization| &organization.teams)
-            .any(|team| !team.keys.is_empty())
+    /// The catalog from the TOML `organizations`, `models`, and `pricing`.
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Takes the TOML catalog, leaving an empty one.
+    pub(crate) fn take_catalog(&mut self) -> Catalog {
+        mem::take(&mut self.catalog)
+    }
+
+    fn gateway_access_without_static_keys(&self) -> bool {
+        self.storage.is_enabled() || self.catalog.has_virtual_keys()
     }
 
     pub(crate) fn openai_enablement(&self) -> ProviderEnablement {
         self.providers
             .openai
-            .enablement(&self.gateway, self.has_virtual_keys())
+            .enablement(&self.gateway, self.gateway_access_without_static_keys())
     }
 
     pub(crate) fn anthropic_enablement(&self) -> ProviderEnablement {
         self.providers
             .anthropic
-            .enablement(&self.gateway, self.has_virtual_keys())
+            .enablement(&self.gateway, self.gateway_access_without_static_keys())
+    }
+
+    pub(crate) fn enablement(&self, provider: DeploymentProvider) -> ProviderEnablement {
+        match provider {
+            DeploymentProvider::OpenAi => self.openai_enablement(),
+            DeploymentProvider::Anthropic => self.anthropic_enablement(),
+        }
+    }
+
+    /// Checks the rules that apply only to `serve`, so that `narada db
+    /// import` can load a file with both storage and a TOML catalog.
+    ///
+    /// # Errors
+    /// Returns an error when admin keys lack storage, when an admin key hash
+    /// equals a virtual key hash, or when storage is set and the TOML catalog
+    /// is not empty. Messages never hold a value.
+    pub(crate) fn check_serve(&self) -> Result<(), ConfigError> {
+        if !self.admin.keys.is_empty() && !self.storage.is_enabled() {
+            return Err(ConfigError::InvalidSetting(
+                "admin.keys requires storage.sqlite_path",
+            ));
+        }
+        let virtual_digests: HashSet<_> = self
+            .catalog
+            .keys()
+            .map(|(_, _, key)| *key.digest())
+            .collect();
+        if let Some(index) = self
+            .admin
+            .keys
+            .iter()
+            .position(|key| virtual_digests.contains(&key.digest))
+        {
+            const EXPECTED: &str = "a sha256 different from every virtual key sha256";
+            return Err(if self.admin.keys_from_env {
+                ConfigError::InvalidEnv {
+                    name: ADMIN_KEYS_ENV,
+                    expected: EXPECTED,
+                }
+            } else {
+                ConfigError::InvalidEntry {
+                    path: format!("admin.keys[{index}].sha256"),
+                    expected: EXPECTED,
+                }
+            });
+        }
+        if self.storage.is_enabled() {
+            for (empty, message) in [
+                (
+                    self.catalog.organizations().is_empty(),
+                    "organizations must be empty when storage.sqlite_path is set; \
+                     copy them into the database with narada db import",
+                ),
+                (
+                    self.catalog.models().is_empty(),
+                    "models must be empty when storage.sqlite_path is set; \
+                     copy them into the database with narada db import",
+                ),
+                (
+                    self.catalog.pricing().is_empty(),
+                    "pricing must be empty when storage.sqlite_path is set; \
+                     copy it into the database with narada db import",
+                ),
+            ] {
+                if !empty {
+                    return Err(ConfigError::InvalidSetting(message));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
@@ -1242,12 +1234,42 @@ impl Config {
         config.providers.anthropic.apply_env_overrides(&lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
+        config.metering.apply_env_overrides(&lookup)?;
+        config.limits.apply_env_overrides(&lookup)?;
+        config.storage.apply_env_overrides(&lookup)?;
+        apply_override(
+            &mut config.admin.host,
+            &lookup,
+            "NARADA_ADMIN_HOST",
+            "an IPv4 or IPv6 address",
+            str::parse,
+        )?;
+        apply_override(
+            &mut config.admin.port,
+            &lookup,
+            "NARADA_ADMIN_PORT",
+            "an integer from 1 to 65535",
+            str::parse,
+        )?;
+        let keys_from_env = lookup(ADMIN_KEYS_ENV).is_ok();
+        apply_override(
+            &mut config.admin.keys,
+            &lookup,
+            ADMIN_KEYS_ENV,
+            ADMIN_KEYS_ENV_EXPECTED,
+            parse_admin_keys,
+        )?;
+        config.admin.keys_from_env |= keys_from_env;
 
         config.server.validate()?;
         config.providers.openai.validate()?;
         config.providers.anthropic.validate()?;
         config.translation.validate()?;
         config.routing.validate()?;
+        config.metering.validate()?;
+        config.limits.validate()?;
+        config.storage.validate()?;
+        config.admin.validate(&config.server)?;
         Ok(config)
     }
 
@@ -1272,22 +1294,26 @@ impl Config {
             }
         })?;
 
-        let mut seen = HashSet::new();
-        let models = file
-            .models
-            .into_iter()
-            .enumerate()
-            .map(|(index, model)| model.validate(index, &mut seen))
-            .collect::<Result<_, _>>()?;
-        let organizations = validate_organizations(file.organizations)?;
+        let admin = file.admin.validate()?;
+        let catalog = Catalog::from_spec(
+            CatalogSpec {
+                organizations: file.organizations,
+                models: file.models,
+                pricing: file.pricing,
+            },
+            "",
+        )?;
         Ok(Self {
             server: file.server,
             logging: file.logging,
             providers: file.providers,
             translation: file.translation,
             routing: file.routing,
-            models,
-            organizations,
+            metering: file.metering,
+            limits: file.limits,
+            storage: file.storage,
+            admin,
+            catalog,
             ..Self::default()
         })
     }
@@ -1338,7 +1364,19 @@ fn parse_enum<T: DeserializeOwned>(value: &str) -> Result<T, serde::de::value::E
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::{
+        catalog::{
+            RouteName,
+            validate::{
+                BUDGET_EXPECTED, KEY_ID_EXPECTED, OFFSET_DATE_TIME_EXPECTED, PERIOD_EXPECTED,
+                PRICE_EXPECTED,
+            },
+        },
+        limits::{Limits, Period},
+    };
 
     fn no_env(_: &str) -> Result<String, VarError> {
         Err(VarError::NotPresent)
@@ -1496,7 +1534,13 @@ mod tests {
             defaults.translation.default_max_tokens()
         );
         assert_eq!(routing_values(&example), routing_values(&defaults));
-        assert!(example.models().is_empty());
+        assert_eq!(metering_values(&example), metering_values(&defaults));
+        assert_eq!(
+            example.limits.default_output_tokens(),
+            defaults.limits.default_output_tokens()
+        );
+        assert!(example.catalog().models().is_empty());
+        assert!(example.catalog().pricing().is_empty());
     }
 
     #[test]
@@ -1549,13 +1593,45 @@ mod tests {
             "NARADA_ROUTING_MAX_ATTEMPTS",
             "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
             "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+            "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
+            "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+            "NARADA_ADMIN_HOST",
+            "NARADA_ADMIN_PORT",
+        ];
+        let example_names = [
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "NARADA_STORAGE_SQLITE_PATH",
+            "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+            "NARADA_ADMIN_KEYS",
         ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
-        let mut expected = [secret_names.as_slice(), default_names.as_slice()].concat();
+        let mut expected = [
+            secret_names.as_slice(),
+            default_names.as_slice(),
+            example_names.as_slice(),
+        ]
+        .concat();
         commented_names.sort_unstable();
         expected.sort_unstable();
         assert_eq!(commented_names, expected);
 
+        let examples: Vec<_> = commented
+            .iter()
+            .copied()
+            .filter(|(name, _)| example_names.contains(name))
+            .collect();
+        let with_examples = Config::load_with_env(None, env_from(&examples)).unwrap();
+        assert_eq!(
+            with_examples.metering.usage_log_path(),
+            Some(Path::new("/var/lib/narada/usage.jsonl"))
+        );
+        assert!(with_examples.storage().is_enabled());
+        assert_eq!(with_examples.storage().usage_retention_days(), Some(90));
+        assert_eq!(with_examples.admin().keys().len(), 1);
+        assert!(with_examples.check_serve().is_ok());
         let default_overrides: Vec<_> = commented
             .into_iter()
             .filter(|(name, _)| default_names.contains(name))
@@ -1585,7 +1661,12 @@ mod tests {
             );
             assert!(example.gateway.api_keys.is_empty());
             assert_eq!(routing_values(&example), routing_values(&defaults));
-            assert!(example.models().is_empty());
+            assert_eq!(metering_values(&example), metering_values(&defaults));
+            assert_eq!(
+                example.limits.default_output_tokens(),
+                defaults.limits.default_output_tokens()
+            );
+            assert!(example.catalog().models().is_empty());
         }
     }
 
@@ -1744,7 +1825,7 @@ mod tests {
     fn routing_defaults_and_file_settings() {
         let defaults = Config::load_with_env(None, no_env).unwrap();
         assert_eq!(routing_values(&defaults), (3, 5, Duration::from_secs(30)));
-        assert!(defaults.models().is_empty());
+        assert!(defaults.catalog().models().is_empty());
 
         let config = load_file(
             "routing-settings",
@@ -1843,7 +1924,7 @@ mod tests {
     fn routing_example_alias_can_be_uncommented_and_loaded() {
         let input = uncomment_example_block("# [[models]]");
         let config = load_file("routing-example", &input, no_env).unwrap();
-        let [alias] = config.models() else {
+        let [alias] = config.catalog().models() else {
             panic!("expected one alias");
         };
         assert_eq!(alias.name(), "fast");
@@ -1863,6 +1944,12 @@ mod tests {
     /// Returns the example file with the commented block that starts at
     /// `marker` and ends before the next blank line uncommented.
     fn uncomment_example_block(marker: &str) -> String {
+        uncomment_example_block_levels(marker, 1)
+    }
+
+    /// Like `uncomment_example_block`, but also uncomments optional lines in
+    /// the block that are commented up to `levels` times in total.
+    fn uncomment_example_block_levels(marker: &str, levels: usize) -> String {
         let input = fs::read_to_string(example_path()).unwrap();
         let start = input.find(marker).unwrap();
         let (settings, rest) = input.split_at(start);
@@ -1870,7 +1957,13 @@ mod tests {
         let (block, remainder) = rest.split_at(end);
         let uncommented = block
             .lines()
-            .filter_map(|line| line.strip_prefix("# "))
+            .filter_map(|line| {
+                let mut line = line.strip_prefix("# ")?;
+                for _ in 1..levels {
+                    line = line.strip_prefix("# ").unwrap_or(line);
+                }
+                Some(line)
+            })
             .collect::<Vec<_>>()
             .join("\n");
         format!("{settings}{uncommented}\n{remainder}")
@@ -1899,7 +1992,7 @@ mod tests {
             env_from(&[("NARADA_MODELS", "ignored-placeholder")]),
         )
         .unwrap();
-        let [first, second] = config.models() else {
+        let [first, second] = config.catalog().models() else {
             panic!("expected two aliases");
         };
         assert_eq!(first.name(), "a");
@@ -2510,6 +2603,10 @@ mod tests {
             "NARADA_ROUTING_MAX_ATTEMPTS",
             "NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD",
             "NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS",
+            "NARADA_METERING_USAGE_LOG_PATH",
+            "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+            "NARADA_METERING_USAGE_LOG_MAX_FILES",
+            "NARADA_METERING_USAGE_QUEUE_CAPACITY",
         ] {
             let error = Config::load_with_env(None, |key| {
                 if key == name {
@@ -2846,7 +2943,7 @@ mod tests {
             env_from(&[("NARADA_OPENAI_API_KEY", "openai-key-placeholder")]),
         )
         .unwrap();
-        let [organization] = config.organizations() else {
+        let [organization] = config.catalog().organizations() else {
             panic!("expected one organization");
         };
         assert_eq!(organization.id(), "acme");
@@ -2881,16 +2978,42 @@ mod tests {
         assert_eq!(unix_seconds(old.expires_at()), (1_803_859_200, 0));
         assert!(!old.disabled());
         assert_eq!(old.routes(), Some([RouteName::ChatCompletions].as_slice()));
+        assert_eq!(
+            organization.limits(),
+            Limits {
+                requests_per_minute: Some(600),
+                tokens_per_minute: Some(200_000),
+                max_concurrent_requests: Some(20),
+                budget: Some((500_000_000_000_000, Period::Monthly)),
+                token_quota: Some((50_000_000, Period::Monthly)),
+            }
+        );
+        assert_eq!(
+            team.limits(),
+            Limits {
+                budget: Some((100_000_000_000_000, Period::Daily)),
+                ..Limits::default()
+            }
+        );
+        assert_eq!(
+            new.limits(),
+            Limits {
+                requests_per_minute: Some(60),
+                max_concurrent_requests: Some(4),
+                ..Limits::default()
+            }
+        );
+        assert!(old.limits().is_empty());
         assert_eq!(config.openai_enablement(), ProviderEnablement::Enabled);
         // The alias block stays commented.
-        assert!(config.models().is_empty());
+        assert!(config.catalog().models().is_empty());
     }
 
     #[test]
     fn example_file_has_no_active_tenancy() {
         let config = Config::load_with_env(Some(&example_path()), no_env).unwrap();
-        assert!(config.organizations().is_empty());
-        assert!(Config::default().organizations().is_empty());
+        assert!(config.catalog().organizations().is_empty());
+        assert!(Config::default().catalog().organizations().is_empty());
     }
 
     #[test]
@@ -2913,7 +3036,7 @@ mod tests {
             key_toml("k", 1),
         );
         let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
-        let organization = &config.organizations()[0];
+        let organization = &config.catalog().organizations()[0];
         assert_eq!(organization.id(), tenant_id);
         assert_eq!(
             organization.routes(),
@@ -2941,9 +3064,13 @@ mod tests {
                      [[organizations.teams]]\nid = 'a'\n[[organizations]]\nid = 'c'\n\
                      [[organizations.teams]]\nid = 'a'";
         let config = Config::parse_file(Path::new("test.toml"), input).unwrap();
-        assert_eq!(config.organizations().len(), 3);
-        assert!(config.organizations()[0].teams().is_empty());
-        assert!(config.organizations()[1].teams()[0].keys().is_empty());
+        assert_eq!(config.catalog().organizations().len(), 3);
+        assert!(config.catalog().organizations()[0].teams().is_empty());
+        assert!(
+            config.catalog().organizations()[1].teams()[0]
+                .keys()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2967,11 +3094,14 @@ mod tests {
             )
         };
         let config = Config::parse_file(Path::new("test.toml"), &organizations(1000)).unwrap();
-        assert_eq!(config.organizations().len(), 1000);
+        assert_eq!(config.catalog().organizations().len(), 1000);
         let config = Config::parse_file(Path::new("test.toml"), &teams(1000)).unwrap();
-        assert_eq!(config.organizations()[0].teams().len(), 1000);
+        assert_eq!(config.catalog().organizations()[0].teams().len(), 1000);
         let config = Config::parse_file(Path::new("test.toml"), &keys(1000)).unwrap();
-        assert_eq!(config.organizations()[0].teams()[0].keys().len(), 1000);
+        assert_eq!(
+            config.catalog().organizations()[0].teams()[0].keys().len(),
+            1000
+        );
 
         assert_invalid_entry(
             &organizations(1001),
@@ -3122,56 +3252,41 @@ mod tests {
             "1970-01-01T00:30:00+01:00",
             "1900-03-01T00:00:00Z",
         ] {
-            let input = tenancy(&format!("{}expires_at = {value}", key_toml("k", 1)));
-            assert_invalid_entry(
-                &input,
-                "organizations[0].teams[0].keys[0].expires_at",
-                EXPIRES_AT_EXPECTED,
-                value,
-            );
+            // As a TOML date-time and as a string, which is also accepted.
+            for written in [value.to_owned(), format!("'{value}'")] {
+                let input = tenancy(&format!("{}expires_at = {written}", key_toml("k", 1)));
+                assert_invalid_entry(
+                    &input,
+                    "organizations[0].teams[0].keys[0].expires_at",
+                    OFFSET_DATE_TIME_EXPECTED,
+                    value,
+                );
+            }
         }
-        // Not TOML date-times, or a time with an offset (invalid TOML).
-        for value in ["'2031-04-05T06:07:08Z'", "1", "true", "06:07:08Z"] {
+        let input = tenancy(&format!("{}expires_at = 'date-sentinel'", key_toml("k", 1)));
+        assert_invalid_entry(
+            &input,
+            "organizations[0].teams[0].keys[0].expires_at",
+            OFFSET_DATE_TIME_EXPECTED,
+            "date-sentinel",
+        );
+        // An RFC 3339 string is accepted like a TOML offset date-time.
+        let input = tenancy(&format!(
+            "{}expires_at = '2031-04-05T06:07:08+02:00'",
+            key_toml("k", 1)
+        ));
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        assert_eq!(
+            unix_seconds(config.catalog().organizations()[0].teams()[0].keys()[0].expires_at()),
+            (1_933_128_428, 0)
+        );
+        // Not date-times or strings, or a time with an offset (invalid TOML).
+        for value in ["1", "true", "06:07:08Z"] {
             let input = tenancy(&format!("{}expires_at = {value}", key_toml("k", 1)));
             let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
             assert!(matches!(error, ConfigError::Toml { .. }), "{value}");
             assert_omits_value(&error, "2031");
         }
-    }
-
-    #[test]
-    fn offset_date_times_convert_to_unix_time() {
-        for (value, expected) in [
-            ("1970-01-01T00:00:00Z", (0, 0)),
-            ("1970-01-01T01:00:00+01:00", (0, 0)),
-            ("1969-12-31T23:00:00-01:00", (0, 0)),
-            ("2000-02-29T12:00:00Z", (951_825_600, 0)),
-            // A leap day with a negative offset crosses into March in UTC.
-            ("2024-02-29T23:30:00-02:00", (1_709_256_600, 0)),
-            ("2026-12-10T08:15:30+05:45", (1_796_869_830, 0)),
-            ("2027-03-01T00:00:00Z", (1_803_859_200, 0)),
-            ("2038-01-19T03:14:08.25Z", (2_147_483_648, 250_000_000)),
-            ("2038-01-19 03:14:08Z", (2_147_483_648, 0)),
-            ("9999-12-31T23:59:59Z", (253_402_300_799, 0)),
-        ] {
-            let datetime: toml::value::Datetime = value.parse().unwrap();
-            assert_eq!(
-                unix_seconds(offset_datetime_to_system_time(datetime)),
-                expected,
-                "{value}"
-            );
-        }
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(1969, 12, 31), -1);
-        assert_eq!(days_from_civil(1900, 3, 1), -25_508);
-        assert_eq!(
-            days_from_civil(2000, 3, 1) - days_from_civil(2000, 2, 28),
-            2
-        );
-        assert_eq!(
-            days_from_civil(2100, 3, 1) - days_from_civil(2100, 2, 28),
-            1
-        );
     }
 
     #[test]
@@ -3366,5 +3481,1376 @@ mod tests {
             assert!(debug.contains("key-id"));
             assert!(!debug.contains("feed"));
         }
+    }
+
+    fn metering_values(config: &Config) -> (Option<&Path>, u64, u32, usize) {
+        (
+            config.metering.usage_log_path(),
+            config.metering.usage_log_max_bytes(),
+            config.metering.usage_log_max_files(),
+            config.metering.usage_queue_capacity(),
+        )
+    }
+
+    #[test]
+    fn metering_defaults_file_settings_and_environment_overrides() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(metering_values(&defaults), (None, 104_857_600, 5, 10_000));
+        assert!(defaults.catalog().pricing().is_empty());
+
+        let input = "[metering]\nusage_log_path = 'usage-placeholder.jsonl'\n\
+                     usage_log_max_bytes = 2097152\nusage_log_max_files = 7\n\
+                     usage_queue_capacity = 64";
+        let from_file = load_file("metering-settings", input, no_env).unwrap();
+        assert_eq!(
+            metering_values(&from_file),
+            (Some(Path::new("usage-placeholder.jsonl")), 2_097_152, 7, 64)
+        );
+
+        let partial = load_file(
+            "metering-partial",
+            "[metering]\nusage_log_max_files = 9",
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(metering_values(&partial), (None, 104_857_600, 9, 10_000));
+
+        let overridden = load_file(
+            "metering-override",
+            input,
+            env_from(&[
+                ("NARADA_METERING_USAGE_LOG_PATH", "/override/usage.jsonl"),
+                ("NARADA_METERING_USAGE_LOG_MAX_BYTES", "3145728"),
+                ("NARADA_METERING_USAGE_LOG_MAX_FILES", "11"),
+                ("NARADA_METERING_USAGE_QUEUE_CAPACITY", "128"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            metering_values(&overridden),
+            (Some(Path::new("/override/usage.jsonl")), 3_145_728, 11, 128)
+        );
+
+        // An empty environment value disables a file path from TOML.
+        let unset = load_file(
+            "metering-unset-path",
+            input,
+            env_from(&[("NARADA_METERING_USAGE_LOG_PATH", "")]),
+        )
+        .unwrap();
+        assert_eq!(metering_values(&unset), (None, 2_097_152, 7, 64));
+    }
+
+    #[test]
+    fn metering_example_path_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# usage_log_path");
+        let config = load_file("metering-example", &input, no_env).unwrap();
+        assert_eq!(
+            metering_values(&config),
+            (
+                Some(Path::new("/var/lib/narada/usage.jsonl")),
+                104_857_600,
+                5,
+                10_000
+            )
+        );
+        assert!(config.catalog().pricing().is_empty());
+    }
+
+    #[test]
+    fn metering_accepts_inclusive_bounds_from_toml_and_environment() {
+        for (bytes, files, capacity) in [
+            (1_048_576_u64, 1_u32, 1_usize),
+            (10_737_418_240, 100, 1_000_000),
+        ] {
+            let input = format!(
+                "[metering]\nusage_log_max_bytes = {bytes}\nusage_log_max_files = {files}\n\
+                 usage_queue_capacity = {capacity}"
+            );
+            let from_file = load_file("metering-bounds", &input, no_env).unwrap();
+            let overridden = load_file(
+                "metering-bounds-override",
+                "[metering]\nusage_log_max_bytes = 0\nusage_log_max_files = 0\n\
+                 usage_queue_capacity = 0",
+                env_from(&[
+                    ("NARADA_METERING_USAGE_LOG_MAX_BYTES", &bytes.to_string()),
+                    ("NARADA_METERING_USAGE_LOG_MAX_FILES", &files.to_string()),
+                    (
+                        "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+                        &capacity.to_string(),
+                    ),
+                ]),
+            )
+            .unwrap();
+            for config in [from_file, overridden] {
+                assert_eq!(metering_values(&config), (None, bytes, files, capacity));
+            }
+        }
+    }
+
+    #[test]
+    fn metering_rejects_out_of_range_and_malformed_settings_without_values() {
+        for (field, env, range, below, above) in [
+            (
+                "usage_log_max_bytes",
+                "NARADA_METERING_USAGE_LOG_MAX_BYTES",
+                "1048576 and 10737418240",
+                "1048575",
+                "10737418241",
+            ),
+            (
+                "usage_log_max_files",
+                "NARADA_METERING_USAGE_LOG_MAX_FILES",
+                "1 and 100",
+                "0",
+                "101",
+            ),
+            (
+                "usage_queue_capacity",
+                "NARADA_METERING_USAGE_QUEUE_CAPACITY",
+                "1 and 1000000",
+                "0",
+                "1000001",
+            ),
+        ] {
+            for invalid in [below, above] {
+                let input = format!("[metering]\n{field} = {invalid}");
+                let errors = [
+                    load_file("metering-invalid-bounds", &input, no_env).unwrap_err(),
+                    Config::load_with_env(None, env_from(&[(env, invalid)])).unwrap_err(),
+                ];
+                for error in errors {
+                    assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                    assert_eq!(
+                        error.to_string(),
+                        format!("invalid configuration: metering.{field} must be between {range}")
+                    );
+                    if invalid != "0" {
+                        assert_omits_value(&error, invalid);
+                    }
+                }
+            }
+            let expected = format!(
+                "invalid value for {env}; expected an integer from {}",
+                range.replace(" and ", " to ")
+            );
+            for malformed in ["", "-1", "1.5", " 4", "metering-value-placeholder"] {
+                let error = Config::load_with_env(None, env_from(&[(env, malformed)])).unwrap_err();
+                assert!(matches!(error, ConfigError::InvalidEnv { name, .. } if name == env));
+                assert_eq!(error.to_string(), expected);
+                if !malformed.is_empty() {
+                    assert_omits_value(&error, malformed);
+                }
+            }
+            let input = format!("[metering]\n{field} = 'toml-sentinel'");
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }));
+            assert_omits_value(&error, "toml-sentinel");
+        }
+
+        let error = load_file(
+            "metering-empty-path",
+            "[metering]\nusage_log_path = ''",
+            no_env,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: metering.usage_log_path must be a nonempty file path"
+        );
+        for input in [
+            "[metering]\nusage_log_path = 12345678",
+            "[metering]\nextra = 'toml-sentinel'",
+            "[metering]\nusage_log_path = 'toml-sentinel'\nusage_log_path = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    /// A valid pricing entry; append fields to override or extend it.
+    fn price_toml(provider: &str, model: &str, effective_from: &str) -> String {
+        format!(
+            "[[pricing]]\nprovider = '{provider}'\nmodel = '{model}'\n\
+             effective_from = {effective_from}\ninput_per_million = '1'\n\
+             output_per_million = '2'\n"
+        )
+    }
+
+    #[test]
+    fn pricing_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [[pricing]]");
+        let config = load_file("pricing-example", &input, no_env).unwrap();
+        let [entry] = config.catalog().pricing() else {
+            panic!("expected one pricing entry");
+        };
+        assert_eq!(entry.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(entry.model(), "gpt-5-mini*");
+        assert_eq!(
+            unix_seconds(Some(entry.effective_from())),
+            (1_767_225_600, 0)
+        );
+        assert_eq!(entry.input(), 250_000);
+        assert_eq!(entry.output(), 2_000_000);
+        // Cache prices default to the input price.
+        assert_eq!(entry.cache_read(), 250_000);
+        assert_eq!(entry.cache_write(), 250_000);
+        assert!(config.catalog().models().is_empty());
+        assert!(config.catalog().organizations().is_empty());
+
+        let input = uncomment_example_block_levels("# [[pricing]]", 2);
+        let config = load_file("pricing-example-cache", &input, no_env).unwrap();
+        let [entry] = config.catalog().pricing() else {
+            panic!("expected one pricing entry");
+        };
+        assert_eq!(entry.input(), 250_000);
+        assert_eq!(entry.output(), 2_000_000);
+        assert_eq!(entry.cache_read(), 25_000);
+        assert_eq!(entry.cache_write(), 312_500);
+    }
+
+    #[test]
+    fn pricing_accepts_inclusive_bounds_and_keeps_file_order() {
+        let longest_model = format!("{}*", "!~/".repeat(85));
+        let input = format!(
+            "{}cache_read_per_million = '0'\ncache_write_per_million = '1000000'\n{}{}",
+            price_toml("anthropic", &longest_model, "1970-01-01T00:00:00Z"),
+            price_toml("openai", "*", "9999-12-31T23:59:59.5-01:00"),
+            price_toml("openai", "x", "2026-01-01T00:00:00Z")
+                .replace("'1'", "'0'")
+                .replace("'2'", "'1000000'"),
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        let [first, second, third] = config.catalog().pricing() else {
+            panic!("expected three pricing entries");
+        };
+        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.model(), longest_model);
+        assert_eq!(first.effective_from(), SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            (
+                first.input(),
+                first.output(),
+                first.cache_read(),
+                first.cache_write()
+            ),
+            (1_000_000, 2_000_000, 0, 1_000_000_000_000)
+        );
+        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.model(), "*");
+        assert_eq!(
+            unix_seconds(Some(second.effective_from())),
+            (253_402_304_399, 500_000_000)
+        );
+        assert_eq!(third.model(), "x");
+        assert_eq!(
+            (
+                third.input(),
+                third.output(),
+                third.cache_read(),
+                third.cache_write()
+            ),
+            (0, 1_000_000_000_000, 0, 0)
+        );
+    }
+
+    #[test]
+    fn pricing_accepts_10000_entries_and_rejects_10001() {
+        let entries = |count: usize| {
+            (0..count)
+                .map(|index| price_toml("openai", &format!("m{index}"), "2026-01-01T00:00:00Z"))
+                .collect::<String>()
+        };
+        let config = Config::parse_file(Path::new("test.toml"), &entries(10_000)).unwrap();
+        assert_eq!(config.catalog().pricing().len(), 10_000);
+        assert_invalid_entry(
+            &entries(10_001),
+            "pricing",
+            "at most 10000 pricing entries",
+            "m10000",
+        );
+    }
+
+    #[test]
+    fn pricing_errors_report_the_indexed_field_without_values() {
+        let first = price_toml("openai", "first", "2026-01-01T00:00:00Z");
+        let second = |provider: &str, model: &str, effective_from: &str| {
+            format!("{first}{}", price_toml(provider, model, effective_from))
+        };
+        let input = second("provider-sentinel", "m", "2026-01-01T00:00:00Z");
+        assert_invalid_entry(
+            &input,
+            "pricing[1].provider",
+            "openai or anthropic",
+            "provider-sentinel",
+        );
+        let input = second("OpenAI", "model-sentinel", "2026-01-01T00:00:00Z");
+        assert_invalid_entry(
+            &input,
+            "pricing[1].provider",
+            "openai or anthropic",
+            "OpenAI",
+        );
+
+        let oversized = format!("model-sentinel{}", "x".repeat(243));
+        for model in [
+            "",
+            oversized.as_str(),
+            "model-sentinel space",
+            "model-sentinel*middle*",
+            "*model-sentinel",
+            "model-sentinel**",
+            "model-sentinelé",
+        ] {
+            let input = second("openai", model, "2026-01-01T00:00:00Z");
+            assert_invalid_entry(
+                &input,
+                "pricing[1].model",
+                PATTERN_EXPECTED,
+                "model-sentinel",
+            );
+        }
+        for value in [
+            "2031-04-05T06:07:08",
+            "2031-04-05",
+            "06:07:08",
+            "1969-12-31T23:59:59Z",
+            "1970-01-01T00:30:00+01:00",
+            "1900-03-01T00:00:00Z",
+        ] {
+            let input = second("openai", "m", value);
+            assert_invalid_entry(
+                &input,
+                "pricing[1].effective_from",
+                OFFSET_DATE_TIME_EXPECTED,
+                value,
+            );
+        }
+
+        for field in [
+            "input_per_million",
+            "output_per_million",
+            "cache_read_per_million",
+            "cache_write_per_million",
+        ] {
+            for value in [
+                "7777.",
+                ".7777",
+                "-7777",
+                "+7777",
+                "7777e1",
+                " 7777",
+                "7777.1234567",
+                "7777777",
+            ] {
+                let entry = price_toml("openai", "m", "2026-01-01T00:00:00Z");
+                let entry = match field {
+                    "input_per_million" => entry.replace("input_per_million = '1'", ""),
+                    "output_per_million" => entry.replace("output_per_million = '2'", ""),
+                    _ => entry,
+                };
+                let input = format!("{first}{entry}{field} = '{value}'\n");
+                assert_invalid_entry(
+                    &input,
+                    &format!("pricing[1].{field}"),
+                    PRICE_EXPECTED,
+                    "7777",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_duplicates_report_the_later_entry_without_values() {
+        let input = format!(
+            "{}{}{}",
+            price_toml("openai", "dup-sentinel", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "other", "2026-01-01T00:00:00Z"),
+            // The same instant written with another offset.
+            price_toml("openai", "dup-sentinel", "2026-01-01T05:30:00+05:30"),
+        );
+        assert_invalid_entry(
+            &input,
+            "pricing[2]",
+            "a unique provider, model, and effective_from",
+            "dup-sentinel",
+        );
+
+        // Entries that differ in any one key field are distinct.
+        let input = format!(
+            "{}{}{}{}",
+            price_toml("openai", "m", "2026-01-01T00:00:00Z"),
+            price_toml("anthropic", "m", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "m*", "2026-01-01T00:00:00Z"),
+            price_toml("openai", "m", "2026-01-01T00:00:00.000000001Z"),
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        assert_eq!(config.catalog().pricing().len(), 4);
+    }
+
+    #[test]
+    fn pricing_rejects_unknown_missing_and_mistyped_fields_without_values() {
+        let entry = price_toml("openai", "m", "2026-01-01T00:00:00Z");
+        let mut inputs = vec![
+            format!("{entry}extra = 'toml-sentinel'"),
+            format!("{entry}currency = 'toml-sentinel'"),
+            format!("{entry}cache_read_per_million = 12345678"),
+            format!("{entry}cache_write_per_million = 1.5"),
+            entry.replace("input_per_million = '1'", "input_per_million = 12345678"),
+            entry.replace("2026-01-01T00:00:00Z", "12345678"),
+            "[pricing]\nprovider = 'toml-sentinel'".to_owned(),
+        ];
+        for field in [
+            "provider = 'openai'",
+            "model = 'm'",
+            "effective_from = 2026-01-01T00:00:00Z",
+            "input_per_million = '1'",
+            "output_per_million = '2'",
+        ] {
+            inputs.push(entry.replace(field, "") + "note = 'toml-sentinel'");
+            inputs.push(entry.replace(field, ""));
+        }
+        for input in inputs {
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+        let deserialize_error =
+            toml::from_str::<FileConfig>(&format!("{entry}extra = 'toml-sentinel'")).unwrap_err();
+        assert!(deserialize_error.message().contains("unknown field"));
+
+        // An RFC 3339 string is accepted like a TOML offset date-time.
+        let input = entry.replace("2026-01-01T00:00:00Z", "'2026-01-01T00:00:00Z'");
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        assert_eq!(
+            unix_seconds(Some(config.catalog().pricing()[0].effective_from())),
+            (1_767_225_600, 0)
+        );
+    }
+
+    #[test]
+    fn limits_default_output_tokens_loads_overrides_and_validates() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(defaults.limits.default_output_tokens(), 4096);
+        assert_eq!(Config::default().limits.default_output_tokens(), 4096);
+
+        let input = "[limits]\ndefault_output_tokens = 2048";
+        let from_file = load_file("limits-settings", input, no_env).unwrap();
+        assert_eq!(from_file.limits.default_output_tokens(), 2048);
+
+        for bound in ["1", "1000000"] {
+            let from_file = load_file(
+                "limits-bounds",
+                &format!("[limits]\ndefault_output_tokens = {bound}"),
+                no_env,
+            )
+            .unwrap();
+            let overridden = load_file(
+                "limits-override",
+                input,
+                env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", bound)]),
+            )
+            .unwrap();
+            for config in [from_file, overridden] {
+                assert_eq!(
+                    config.limits.default_output_tokens(),
+                    bound.parse::<u32>().unwrap()
+                );
+            }
+        }
+
+        for out_of_range in ["0", "1000001"] {
+            let input = format!("[limits]\ndefault_output_tokens = {out_of_range}");
+            let errors = [
+                load_file("limits-invalid-bounds", &input, no_env).unwrap_err(),
+                Config::load_with_env(
+                    None,
+                    env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", out_of_range)]),
+                )
+                .unwrap_err(),
+            ];
+            for error in errors {
+                assert!(matches!(error, ConfigError::InvalidSetting(_)));
+                assert_eq!(
+                    error.to_string(),
+                    "invalid configuration: limits.default_output_tokens must be between 1 and 1000000"
+                );
+                if out_of_range != "0" {
+                    assert_omits_value(&error, out_of_range);
+                }
+            }
+        }
+
+        for malformed in ["", "-1", "1.5", " 4096", "limits-placeholder", "4294967296"] {
+            let error = Config::load_with_env(
+                None,
+                env_from(&[("NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS", malformed)]),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid value for NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS; expected an integer from 1 to 1000000"
+            );
+            if !malformed.is_empty() {
+                assert_omits_value(&error, malformed);
+            }
+        }
+
+        for input in [
+            "[limits]\nextra = 'toml-sentinel'",
+            "[limits]\ndefault_output_tokens = 'toml-sentinel'",
+            "[limits]\ndefault_output_tokens = -12345678",
+            "limits = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    /// Each tenancy level's path, its limits table header, and the TOML
+    /// before the header.
+    fn limits_levels() -> [(&'static str, String, String); 3] {
+        let tables = [
+            "[organizations.limits]",
+            "[organizations.teams.limits]",
+            "[organizations.teams.keys.limits]",
+        ];
+        let [organization, team, key] = tenancy_levels();
+        [organization, team, key]
+            .into_iter()
+            .zip(tables)
+            .map(|((path, prefix, _), table)| (path, prefix, format!("{table}\n")))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The limits of the deepest level in `config` that `path` names.
+    fn level_limits(config: &Config, path: &str) -> Limits {
+        let organization = &config.catalog().organizations()[0];
+        match path {
+            "organizations[0]" => organization.limits(),
+            "organizations[0].teams[0]" => organization.teams()[0].limits(),
+            _ => organization.teams()[0].keys()[0].limits(),
+        }
+    }
+
+    #[test]
+    fn limits_tables_are_optional_at_every_level() {
+        for (path, prefix, _) in limits_levels() {
+            let config = Config::parse_file(Path::new("test.toml"), &prefix).unwrap();
+            assert!(level_limits(&config, path).is_empty(), "{path}");
+        }
+        for (path, prefix, table) in limits_levels() {
+            let config =
+                Config::parse_file(Path::new("test.toml"), &format!("{prefix}{table}")).unwrap();
+            assert_eq!(level_limits(&config, path), Limits::default(), "{path}");
+        }
+    }
+
+    #[test]
+    fn limits_accept_inclusive_bounds_and_default_periods_at_every_level() {
+        for (path, prefix, table) in limits_levels() {
+            let input = format!(
+                "{prefix}{table}requests_per_minute = 1\ntokens_per_minute = 1\n\
+                 max_concurrent_requests = 1\nbudget_usd = '0.000001'\ntoken_quota = 1\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            assert_eq!(
+                level_limits(&config, path),
+                Limits {
+                    requests_per_minute: Some(1),
+                    tokens_per_minute: Some(1),
+                    max_concurrent_requests: Some(1),
+                    budget: Some((1_000_000, Period::Monthly)),
+                    token_quota: Some((1, Period::Monthly)),
+                },
+                "{path}"
+            );
+
+            let input = format!(
+                "{prefix}{table}requests_per_minute = 1000000\ntokens_per_minute = 1000000000\n\
+                 max_concurrent_requests = 100000\nbudget_usd = '1000000000'\n\
+                 budget_period = 'total'\ntoken_quota = 1000000000000\n\
+                 token_quota_period = 'daily'\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            assert_eq!(
+                level_limits(&config, path),
+                Limits {
+                    requests_per_minute: Some(1_000_000),
+                    tokens_per_minute: Some(1_000_000_000),
+                    max_concurrent_requests: Some(100_000),
+                    budget: Some((1_000_000_000_000_000_000_000, Period::Total)),
+                    token_quota: Some((1_000_000_000_000, Period::Daily)),
+                },
+                "{path}"
+            );
+        }
+
+        for (value, period) in [
+            ("daily", Period::Daily),
+            ("monthly", Period::Monthly),
+            ("total", Period::Total),
+        ] {
+            let input = format!(
+                "[[organizations]]\nid = 'org'\n[organizations.limits]\nbudget_usd = '1'\n\
+                 budget_period = '{value}'\ntoken_quota = 5\ntoken_quota_period = '{value}'\n"
+            );
+            let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+            let limits = config.catalog().organizations()[0].limits();
+            assert_eq!(limits.budget, Some((1_000_000_000_000, period)));
+            assert_eq!(limits.token_quota, Some((5, period)));
+        }
+    }
+
+    #[test]
+    fn limits_reject_out_of_range_integers_with_the_path_and_without_values() {
+        for (path, prefix, table) in limits_levels() {
+            for (field, expected, above) in [
+                (
+                    "requests_per_minute",
+                    "an integer from 1 to 1000000",
+                    "1000001",
+                ),
+                (
+                    "tokens_per_minute",
+                    "an integer from 1 to 1000000000",
+                    "1000000001",
+                ),
+                (
+                    "max_concurrent_requests",
+                    "an integer from 1 to 100000",
+                    "100001",
+                ),
+                (
+                    "token_quota",
+                    "an integer from 1 to 1000000000000",
+                    "1000000000001",
+                ),
+            ] {
+                for value in ["0", "-7777", above, "9223372036854775807"] {
+                    let input = format!("{prefix}{table}{field} = {value}\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{field}"),
+                        expected,
+                        if value == "0" { "=" } else { value },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_reject_invalid_budgets_and_periods_with_the_path_and_without_values() {
+        for (path, prefix, table) in limits_levels() {
+            for value in [
+                "0",
+                "0.000000",
+                "7777.",
+                ".7777",
+                "-7777",
+                "+7777",
+                "7777e1",
+                " 7777",
+                "7777.1234567",
+                "1000000000.000001",
+                "7777777777",
+                "budget-sentinel",
+            ] {
+                let input = format!("{prefix}{table}budget_usd = '{value}'\n");
+                let sentinel = match value {
+                    "0" | "0.000000" => "'",
+                    "budget-sentinel" => value,
+                    "1000000000.000001" => "000001",
+                    _ => "7777",
+                };
+                assert_invalid_entry(
+                    &input,
+                    &format!("{path}.limits.budget_usd"),
+                    BUDGET_EXPECTED,
+                    sentinel,
+                );
+            }
+
+            for (period, amount) in [
+                ("budget_period", "budget_usd = '1'\n"),
+                ("token_quota_period", "token_quota = 1\n"),
+            ] {
+                for value in ["weekly", "Daily", "", "period-sentinel"] {
+                    let input = format!("{prefix}{table}{amount}{period} = '{value}'\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{period}"),
+                        PERIOD_EXPECTED,
+                        if value.is_empty() { "''" } else { value },
+                    );
+                }
+            }
+
+            // A period requires its amount, even when the period is valid.
+            for (period, expected, other) in [
+                (
+                    "budget_period",
+                    "budget_period only alongside budget_usd",
+                    "token_quota = 1\n",
+                ),
+                (
+                    "token_quota_period",
+                    "token_quota_period only alongside token_quota",
+                    "budget_usd = '1'\n",
+                ),
+            ] {
+                for value in ["total", "period-sentinel"] {
+                    let input = format!("{prefix}{table}{other}{period} = '{value}'\n");
+                    assert_invalid_entry(
+                        &input,
+                        &format!("{path}.limits.{period}"),
+                        expected,
+                        value,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_reject_unknown_fields_and_wrong_types_without_values() {
+        for (_, prefix, table) in limits_levels() {
+            let unknown = format!("{prefix}{table}extra = 'toml-sentinel'\n");
+            let deserialize_error = toml::from_str::<FileConfig>(&unknown).unwrap_err();
+            assert!(deserialize_error.message().contains("unknown field"));
+            let mut inputs = vec![
+                unknown,
+                format!("{prefix}{table}requests_per_hour = 12345678\n"),
+                format!("{prefix}{table}budget_usd = 12345678\n"),
+                format!("{prefix}{table}budget_usd = 1234.5678\n"),
+                format!("{prefix}{table}budget_period = 12345678\n"),
+                format!("{prefix}{table}token_quota_period = ['toml-sentinel']\n"),
+                format!("{prefix}limits = 'toml-sentinel'\n"),
+                format!("{prefix}[[{}]]\n", &table[1..table.len() - 2]),
+            ];
+            for field in [
+                "requests_per_minute",
+                "tokens_per_minute",
+                "max_concurrent_requests",
+                "token_quota",
+            ] {
+                inputs.push(format!("{prefix}{table}{field} = 'toml-sentinel'\n"));
+                inputs.push(format!("{prefix}{table}{field} = 1234.5678\n"));
+                inputs.push(format!("{prefix}{table}{field} = 99999999999999999999\n"));
+            }
+            for input in inputs {
+                let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+                assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+                assert_omits_value(&error, "toml-sentinel");
+                assert_omits_value(&error, "12345678");
+                assert_omits_value(&error, "1234.5678");
+                assert_omits_value(&error, "99999999999999999999");
+            }
+        }
+    }
+
+    #[test]
+    fn limits_errors_name_the_indexed_level() {
+        let input = "[[organizations]]\nid = 'a'\n[[organizations]]\nid = 'b'\n\
+                     [[organizations.teams]]\nid = 't0'\n[[organizations.teams]]\nid = 't1'\n\
+                     [organizations.teams.limits]\nbudget_usd = '0'\n";
+        assert_invalid_entry(
+            input,
+            "organizations[1].teams[1].limits.budget_usd",
+            BUDGET_EXPECTED,
+            "'0'",
+        );
+        let input = format!(
+            "{}{}[organizations.teams.keys.limits]\nmax_concurrent_requests = 100001\n",
+            tenancy(&key_toml("k0", 1)),
+            key_toml("k1", 2)
+        );
+        assert_invalid_entry(
+            &input,
+            "organizations[0].teams[0].keys[1].limits.max_concurrent_requests",
+            "an integer from 1 to 100000",
+            "100001",
+        );
+    }
+
+    #[test]
+    fn config_debug_includes_key_limits_without_hashes() {
+        let input = format!(
+            "{}[organizations.teams.keys.limits]\nrequests_per_minute = 42\n",
+            tenancy(&key_toml("key-id", 0xfeed))
+        );
+        let config = Config::parse_file(Path::new("test.toml"), &input).unwrap();
+        let debug = format!("{config:?}");
+        assert!(debug.contains("requests_per_minute: Some(42)"));
+        assert!(!debug.contains("feed"));
+    }
+
+    fn storage_values(config: &Config) -> (Option<&Path>, Option<u32>, usize) {
+        let storage = config.storage();
+        (
+            storage.sqlite_path(),
+            storage.usage_retention_days(),
+            storage.usage_queue_capacity(),
+        )
+    }
+
+    #[test]
+    fn storage_defaults_file_settings_and_environment_overrides() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(storage_values(&defaults), (None, None, 10_000));
+        assert!(!defaults.storage().is_enabled());
+
+        let input = "[storage]\nsqlite_path = 'narada-placeholder.db'\n\
+                     usage_retention_days = 30\nusage_queue_capacity = 5\n";
+        let from_file = load_file("storage-settings", input, no_env).unwrap();
+        assert_eq!(
+            storage_values(&from_file),
+            (Some(Path::new("narada-placeholder.db")), Some(30), 5)
+        );
+        assert!(from_file.storage().is_enabled());
+
+        let overridden = load_file(
+            "storage-override",
+            input,
+            env_from(&[
+                ("NARADA_STORAGE_SQLITE_PATH", "other-placeholder.db"),
+                ("NARADA_STORAGE_USAGE_RETENTION_DAYS", "7"),
+                ("NARADA_STORAGE_USAGE_QUEUE_CAPACITY", "9"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            storage_values(&overridden),
+            (Some(Path::new("other-placeholder.db")), Some(7), 9)
+        );
+
+        // Empty values unset the path and the retention.
+        let unset = load_file(
+            "storage-unset",
+            input,
+            env_from(&[
+                ("NARADA_STORAGE_SQLITE_PATH", ""),
+                ("NARADA_STORAGE_USAGE_RETENTION_DAYS", ""),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(storage_values(&unset), (None, None, 5));
+    }
+
+    #[test]
+    fn storage_accepts_inclusive_bounds_from_toml_and_environment() {
+        for (days, capacity) in [("1", "1"), ("36500", "1000000")] {
+            let input = format!(
+                "[storage]\nusage_retention_days = {days}\nusage_queue_capacity = {capacity}"
+            );
+            let from_file = load_file("storage-bounds", &input, no_env).unwrap();
+            let from_env = Config::load_with_env(
+                None,
+                env_from(&[
+                    ("NARADA_STORAGE_USAGE_RETENTION_DAYS", days),
+                    ("NARADA_STORAGE_USAGE_QUEUE_CAPACITY", capacity),
+                ]),
+            )
+            .unwrap();
+            for config in [from_file, from_env] {
+                assert_eq!(
+                    storage_values(&config),
+                    (None, Some(days.parse().unwrap()), capacity.parse().unwrap())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn storage_rejects_out_of_range_and_malformed_settings_without_values() {
+        for (field, name, value, message) in [
+            (
+                "usage_retention_days",
+                "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+                "0",
+                "storage.usage_retention_days must be between 1 and 36500",
+            ),
+            (
+                "usage_retention_days",
+                "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+                "36501",
+                "storage.usage_retention_days must be between 1 and 36500",
+            ),
+            (
+                "usage_queue_capacity",
+                "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+                "0",
+                "storage.usage_queue_capacity must be between 1 and 1000000",
+            ),
+            (
+                "usage_queue_capacity",
+                "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+                "1000001",
+                "storage.usage_queue_capacity must be between 1 and 1000000",
+            ),
+        ] {
+            let errors = [
+                load_file(
+                    "storage-invalid",
+                    &format!("[storage]\n{field} = {value}"),
+                    no_env,
+                )
+                .unwrap_err(),
+                Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(
+                    error.to_string(),
+                    format!("invalid configuration: {message}")
+                );
+                if value != "0" {
+                    assert_omits_value(&error, value);
+                }
+            }
+        }
+        let error =
+            load_file("storage-empty-path", "[storage]\nsqlite_path = ''", no_env).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: storage.sqlite_path must be a nonempty file path"
+        );
+
+        for (name, expected) in [
+            (
+                "NARADA_STORAGE_USAGE_RETENTION_DAYS",
+                "an integer from 1 to 36500, or empty to keep all usage",
+            ),
+            (
+                "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+                "an integer from 1 to 1000000",
+            ),
+        ] {
+            for malformed in [
+                "-1",
+                "1.5",
+                " 7",
+                "storage-placeholder",
+                "18446744073709551616",
+            ] {
+                let error =
+                    Config::load_with_env(None, env_from(&[(name, malformed)])).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("invalid value for {name}; expected {expected}")
+                );
+                assert_omits_value(&error, malformed);
+            }
+        }
+        for input in [
+            "[storage]\nextra = 'toml-sentinel'",
+            "[storage]\nusage_retention_days = 'toml-sentinel'",
+            "[storage]\nusage_retention_days = -12345678",
+            "[storage]\nsqlite_path = 12345678",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    fn admin_key_toml(id: &str, sha256: &str) -> String {
+        format!("[[admin.keys]]\nid = '{id}'\nsha256 = '{sha256}'\n")
+    }
+
+    #[test]
+    fn admin_defaults_file_settings_and_environment_overrides() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        assert_eq!(
+            defaults.admin().address(),
+            SocketAddr::from(([127, 0, 0, 1], 9090))
+        );
+        assert!(defaults.admin().keys().is_empty());
+
+        let input = format!(
+            "[admin]\nhost = '::1'\nport = 1\n{}{}",
+            admin_key_toml("ops", &hash(1)),
+            admin_key_toml(&format!("az09-_{}", "a".repeat(58)), &hash(2)),
+        );
+        let from_file = load_file("admin-settings", &input, no_env).unwrap();
+        assert_eq!(
+            from_file.admin().address(),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 1))
+        );
+        let [first, second] = from_file.admin().keys() else {
+            panic!("expected two admin keys");
+        };
+        assert_eq!(first.id(), "ops");
+        assert_eq!(keys::to_hex(first.digest()), hash(1));
+        assert_eq!(second.id().len(), 64);
+
+        let overridden = load_file(
+            "admin-override",
+            &input,
+            env_from(&[
+                ("NARADA_ADMIN_HOST", "10.0.0.1"),
+                ("NARADA_ADMIN_PORT", "65535"),
+                (
+                    "NARADA_ADMIN_KEYS",
+                    &format!(" env-a:{} , env_b:{}", hash(3), hash(4)),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            overridden.admin().address(),
+            SocketAddr::from(([10, 0, 0, 1], 65535))
+        );
+        let ids: Vec<_> = overridden.admin().keys().iter().map(AdminKey::id).collect();
+        assert_eq!(ids, ["env-a", "env_b"]);
+        assert_eq!(keys::to_hex(overridden.admin().keys()[1].digest()), hash(4));
+    }
+
+    #[test]
+    fn admin_debug_output_omits_key_hashes() {
+        let config = Config::load_with_env(
+            None,
+            env_from(&[("NARADA_ADMIN_KEYS", &format!("ops:{}", "feed".repeat(16)))]),
+        )
+        .unwrap();
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(debug.contains("ops"));
+            assert!(!debug.contains("feed"));
+        }
+    }
+
+    #[test]
+    fn admin_listener_must_not_overlap_the_server_listener() {
+        let message = "invalid configuration: admin.port must differ from server.port \
+                       when admin.host and server.host overlap";
+        for (server_host, admin_host) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::", "127.0.0.1"),
+            ("::1", "::"),
+            ("::1", "::1"),
+        ] {
+            let error = Config::load_with_env(
+                None,
+                env_from(&[
+                    ("NARADA_SERVER_HOST", server_host),
+                    ("NARADA_ADMIN_HOST", admin_host),
+                    ("NARADA_ADMIN_PORT", "4000"),
+                ]),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), message, "{server_host} {admin_host}");
+        }
+        let input = "[server]\nport = 4100\n[admin]\nport = 4100";
+        let error = load_file("admin-collision", input, no_env).unwrap_err();
+        assert_eq!(error.to_string(), message);
+
+        // Distinct hosts, or distinct ports, do not collide.
+        for pairs in [
+            [
+                ("NARADA_SERVER_HOST", "127.0.0.1"),
+                ("NARADA_ADMIN_HOST", "127.0.0.2"),
+                ("NARADA_ADMIN_PORT", "4000"),
+            ],
+            [
+                ("NARADA_SERVER_HOST", "0.0.0.0"),
+                ("NARADA_ADMIN_HOST", "0.0.0.0"),
+                ("NARADA_ADMIN_PORT", "4001"),
+            ],
+        ] {
+            Config::load_with_env(None, env_from(&pairs)).unwrap();
+        }
+    }
+
+    #[test]
+    fn admin_settings_reject_invalid_values_without_echoing_them() {
+        let error =
+            Config::load_with_env(None, env_from(&[("NARADA_ADMIN_PORT", "0")])).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: admin.port must be nonzero"
+        );
+        let error = load_file("admin-port-zero", "[admin]\nport = 0", no_env).unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidSetting(_)));
+        for (name, value, expected) in [
+            (
+                "NARADA_ADMIN_HOST",
+                "admin-placeholder",
+                "an IPv4 or IPv6 address",
+            ),
+            ("NARADA_ADMIN_PORT", "65536", "an integer from 1 to 65535"),
+            (
+                "NARADA_ADMIN_PORT",
+                "admin-placeholder",
+                "an integer from 1 to 65535",
+            ),
+        ] {
+            let error = Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid value for {name}; expected {expected}")
+            );
+            assert_omits_value(&error, value);
+        }
+        for input in [
+            "[admin]\nextra = 'toml-sentinel'",
+            "[admin]\nhost = 'toml-sentinel'",
+            "[admin]\nport = 12345678",
+            "[[admin.keys]]\nid = 'toml-sentinel'",
+            "[[admin.keys]]\nsha256 = 'toml-sentinel'",
+            "[[admin.keys]]\nid = 'a'\nsha256 = 'b'\nextra = 'toml-sentinel'",
+            "[admin]\nkeys = 'toml-sentinel'",
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "toml-sentinel");
+            assert_omits_value(&error, "12345678");
+        }
+    }
+
+    #[test]
+    fn admin_keys_in_toml_report_the_indexed_field_without_values() {
+        let first = admin_key_toml("first", &hash(1));
+        let too_long = format!("id-sentinel{}", "a".repeat(54));
+        for id in [
+            "",
+            too_long.as_str(),
+            "id-sentinel-Upper",
+            "id-sentinel.dot",
+            "id-sentinel:colon",
+        ] {
+            assert_invalid_entry(
+                &format!("{first}{}", admin_key_toml(id, &hash(2))),
+                "admin.keys[1].id",
+                TENANT_ID_EXPECTED,
+                "id-sentinel",
+            );
+        }
+        assert_invalid_entry(
+            &format!("{first}{}", admin_key_toml("first", &hash(2))),
+            "admin.keys[1].id",
+            "an admin key id unique among admin keys",
+            "first",
+        );
+        for sha256 in [
+            String::new(),
+            format!("feedface{}", "0".repeat(55)),
+            format!("feedface{}", "A".repeat(56)),
+        ] {
+            assert_invalid_entry(
+                &format!("{first}{}", admin_key_toml("second", &sha256)),
+                "admin.keys[1].sha256",
+                "64 lowercase hexadecimal characters",
+                "feedface",
+            );
+        }
+        let duplicate = format!("feedface{}", "0".repeat(56));
+        assert_invalid_entry(
+            &format!(
+                "{}{}",
+                admin_key_toml("first", &duplicate),
+                admin_key_toml("second", &duplicate)
+            ),
+            "admin.keys[1].sha256",
+            "a sha256 unique among admin keys",
+            "feedface",
+        );
+    }
+
+    #[test]
+    fn admin_keys_from_the_environment_report_only_the_variable() {
+        let valid = format!("feedface{}", "0".repeat(56));
+        for value in [
+            String::new(),
+            ",".to_owned(),
+            format!("ops:{valid},"),
+            format!("ops{valid}"),
+            format!("Ops:{valid}"),
+            format!("ops:{valid},ops:{}", hash(2)),
+            format!("ops:{valid},other:{valid}"),
+            format!("ops:{}", valid.to_uppercase()),
+            format!("ops:{valid}:extra"),
+            format!("{}:{valid}", "o".repeat(65)),
+        ] {
+            let error = Config::load_with_env(None, env_from(&[("NARADA_ADMIN_KEYS", &value)]))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid value for NARADA_ADMIN_KEYS; expected {ADMIN_KEYS_ENV_EXPECTED}"),
+                "{value}"
+            );
+            assert_omits_value(&error, "feedface");
+            assert_omits_value(&error, "FEEDFACE");
+        }
+    }
+
+    #[test]
+    fn serve_requires_storage_for_admin_keys() {
+        let admin = admin_key_toml("ops", &hash(1));
+        let config = load_file("serve-admin-no-storage", &admin, no_env).unwrap();
+        let error = config.check_serve().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: admin.keys requires storage.sqlite_path"
+        );
+        let config = Config::load_with_env(
+            None,
+            env_from(&[("NARADA_ADMIN_KEYS", &format!("ops:{}", hash(1)))]),
+        )
+        .unwrap();
+        assert!(config.check_serve().is_err());
+
+        let with_storage = format!("[storage]\nsqlite_path = 'placeholder.db'\n{admin}");
+        let config = load_file("serve-admin-storage", &with_storage, no_env).unwrap();
+        config.check_serve().unwrap();
+        Config::load_with_env(None, no_env)
+            .unwrap()
+            .check_serve()
+            .unwrap();
+    }
+
+    #[test]
+    fn serve_with_storage_requires_an_empty_toml_catalog() {
+        let storage = "[storage]\nsqlite_path = 'placeholder.db'\n";
+        let price = "[[pricing]]\nprovider = 'openai'\nmodel = 'm'\n\
+                     effective_from = 2026-01-01T00:00:00Z\ninput_per_million = '1'\n\
+                     output_per_million = '2'\n";
+        for (catalog, section, pronoun) in [
+            (tenancy(""), "organizations", "them"),
+            (
+                format!("[[models]]\nname = 'a'\n{MODEL_DEPLOYMENT}"),
+                "models",
+                "them",
+            ),
+            (price.to_owned(), "pricing", "it"),
+        ] {
+            // Loading succeeds, so that `narada db import` can read the file.
+            let config = load_file(
+                "serve-storage-catalog",
+                &format!("{storage}{catalog}"),
+                no_env,
+            )
+            .unwrap();
+            assert!(!config.catalog().is_empty());
+            let error = config.check_serve().unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid configuration: {section} must be empty when storage.sqlite_path \
+                     is set; copy {pronoun} into the database with narada db import"
+                )
+            );
+            // Without storage the TOML catalog serves.
+            load_file("serve-no-storage-catalog", &catalog, no_env)
+                .unwrap()
+                .check_serve()
+                .unwrap();
+        }
+        // Organizations are reported before models and pricing.
+        let config = load_file(
+            "serve-storage-all",
+            &format!(
+                "{storage}{}[[models]]\nname = 'a'\n{MODEL_DEPLOYMENT}{price}",
+                tenancy("")
+            ),
+            no_env,
+        )
+        .unwrap();
+        assert!(
+            config
+                .check_serve()
+                .unwrap_err()
+                .to_string()
+                .contains(": organizations must be empty")
+        );
+    }
+
+    #[test]
+    fn serve_rejects_admin_keys_that_equal_virtual_keys() {
+        let storage = "[storage]\nsqlite_path = 'placeholder.db'\n";
+        let input = format!(
+            "{storage}{}{}{}",
+            admin_key_toml("ops", &hash(2)),
+            admin_key_toml("shared", &hash(1)),
+            tenancy(&key_toml("k", 1)),
+        );
+        let config = load_file("serve-shared-hash", &input, no_env).unwrap();
+        let error = config.check_serve().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid admin.keys[1].sha256; expected a sha256 different from every virtual key sha256"
+        );
+        assert_omits_value(&error, &hash(1));
+
+        let input = format!("{storage}{}", tenancy(&key_toml("k", 1)));
+        let config = load_file(
+            "serve-shared-hash-env",
+            &input,
+            env_from(&[("NARADA_ADMIN_KEYS", &format!("ops:{}", hash(1)))]),
+        )
+        .unwrap();
+        let error = config.check_serve().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value for NARADA_ADMIN_KEYS; expected a sha256 different from every \
+             virtual key sha256"
+        );
+        assert_omits_value(&error, &hash(1));
+    }
+
+    #[test]
+    fn storage_satisfies_gateway_access_for_provider_enablement() {
+        use ProviderEnablement::{Disabled, Enabled};
+
+        let storage = "[storage]\nsqlite_path = 'placeholder.db'\n";
+        let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
+        let config = load_file("storage-enablement", storage, env_from(&[openai])).unwrap();
+        assert_eq!(config.openai_enablement(), Enabled);
+        assert_eq!(config.enablement(DeploymentProvider::OpenAi), Enabled);
+        // Provider credentials are still required, and named alone.
+        assert_eq!(
+            config.anthropic_enablement(),
+            Disabled {
+                missing_settings: "NARADA_ANTHROPIC_API_KEY"
+            }
+        );
+        assert_eq!(
+            config.enablement(DeploymentProvider::Anthropic),
+            config.anthropic_enablement()
+        );
+
+        // Setting the path through the environment counts too; without
+        // storage, Milestone 6 enablement is unchanged.
+        let config = Config::load_with_env(
+            None,
+            env_from(&[openai, ("NARADA_STORAGE_SQLITE_PATH", "placeholder.db")]),
+        )
+        .unwrap();
+        assert_eq!(config.openai_enablement(), Enabled);
+        let config = Config::load_with_env(None, env_from(&[openai])).unwrap();
+        assert_eq!(
+            config.openai_enablement(),
+            Disabled {
+                missing_settings: "NARADA_GATEWAY_API_KEYS"
+            }
+        );
+    }
+
+    #[test]
+    fn the_catalog_can_be_taken_from_the_configuration() {
+        let mut config =
+            Config::parse_file(Path::new("test.toml"), &tenancy(&key_toml("k", 1))).unwrap();
+        let catalog = config.take_catalog();
+        assert_eq!(catalog.organizations().len(), 1);
+        assert!(config.catalog().is_empty());
     }
 }

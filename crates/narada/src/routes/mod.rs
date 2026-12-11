@@ -1,7 +1,7 @@
 mod health;
 mod inference;
 
-pub(crate) use inference::Inference;
+pub(crate) use inference::{Inference, InferenceSettings};
 
 use std::{
     sync::{
@@ -82,7 +82,19 @@ async fn normalize_body_limit(request: Request, next: Next) -> Response {
     response
 }
 
-async fn observe_request(mut request: Request, next: Next) -> Response {
+async fn observe_request(request: Request, next: Next) -> Response {
+    observe(None, request, next).await
+}
+
+/// Middleware for the admin listener: like the inference listener's request
+/// log, with `listener = "admin"`.
+pub(crate) async fn observe_admin_request(request: Request, next: Next) -> Response {
+    observe(Some("admin"), request, next).await
+}
+
+/// Assigns the request id and logs the completed request. Never logs paths,
+/// query strings, headers, or bodies: only the matched route template.
+async fn observe(listener: Option<&'static str>, mut request: Request, next: Next) -> Response {
     let started = Instant::now();
     let request_id = Uuid::new_v4();
     // The string representation of a UUID is always a valid header value.
@@ -118,6 +130,7 @@ async fn observe_request(mut request: Request, next: Next) -> Response {
     let principal = response.extensions().get::<Principal>();
     tracing::info!(
         %request_id,
+        listener,
         method,
         route = route.as_ref().map(MatchedPath::as_str).unwrap_or_default(),
         status = response.status().as_u16(),

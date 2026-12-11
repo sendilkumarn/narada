@@ -1,12 +1,18 @@
 use std::{
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::access::keys;
+use crate::{
+    access::keys,
+    config::Config,
+    control::{AdminKeys, rows},
+    storage::{self, Storage, StorageError, audit::AuditRecord, millis},
+};
 
 /// Longest accepted `keys hash` input: 1 KiB plus a trailing `\r\n`.
 const MAX_HASH_INPUT_BYTES: u64 = 1024 + 2;
@@ -30,6 +36,149 @@ pub(crate) enum Command {
     /// Generate and hash virtual API keys.
     #[command(subcommand)]
     Keys(KeysCommand),
+    /// Manage the SQLite database set by storage.sqlite_path.
+    #[command(subcommand)]
+    Db(DbCommand),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DbCommand {
+    /// Copy the configuration's organizations, models, and pricing into an
+    /// empty database.
+    Import {
+        /// Load configuration from this TOML file before applying environment overrides.
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// Write a consistent copy of the database to a new file.
+    Backup {
+        /// Load configuration from this TOML file before applying environment overrides.
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// The file to create; an existing file is never overwritten.
+        #[arg(value_name = "DESTINATION")]
+        destination: PathBuf,
+    },
+}
+
+impl DbCommand {
+    /// Runs the command synchronously; storage work is blocking.
+    ///
+    /// # Errors
+    /// Returns an error if the configuration, the database, or the
+    /// destination is unusable. Messages name settings, never paths or
+    /// values.
+    pub(crate) fn run(self) -> Result<()> {
+        let stdout = io::stdout();
+        let mut stdout = stdout.lock();
+        match self {
+            Self::Import { config } => {
+                let config = Config::load(Some(&config))?;
+                import(config, &mut stdout)
+            }
+            Self::Backup {
+                config,
+                destination,
+            } => {
+                let config = Config::load(Some(&config))?;
+                backup(&config, &destination, &mut stdout)
+            }
+        }
+    }
+}
+
+/// Copies the TOML catalog into an empty database with one
+/// `catalog.import` audit row, and prints the counts.
+fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
+    let Some(path) = config.storage().sqlite_path().map(Path::to_owned) else {
+        bail!("db import requires storage.sqlite_path");
+    };
+    let catalog = config.take_catalog();
+    if catalog.is_empty() {
+        bail!("the configuration has no organizations, models, or pricing to import");
+    }
+    let admin_keys = AdminKeys::new(config.admin().keys());
+    if catalog
+        .keys()
+        .any(|(_, _, key)| admin_keys.contains(key.digest()))
+    {
+        bail!("invalid admin.keys; an admin key sha256 equals a virtual key sha256");
+    }
+    let storage = open(&path, &config)?;
+    if !storage
+        .catalog_is_empty()
+        .context("cannot read the database at storage.sqlite_path")?
+    {
+        bail!("the database already has catalog rows; db import requires an empty catalog");
+    }
+    let now = millis(SystemTime::now());
+    let rows = rows::import_rows(&catalog, now).context("cannot serialize the catalog")?;
+    let fields = [
+        ("organizations", !catalog.organizations().is_empty()),
+        ("models", !catalog.models().is_empty()),
+        ("pricing", !catalog.pricing().is_empty()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(name, _)| name.to_owned())
+    .collect();
+    let audit = AuditRecord {
+        timestamp_ms: now,
+        actor: "cli".to_owned(),
+        action: "catalog.import".to_owned(),
+        target_type: "catalog".to_owned(),
+        target_id: Some("catalog".to_owned()),
+        fields,
+    };
+    match storage.import(rows, audit) {
+        Ok(_) => {}
+        Err(StorageError::Conflict) => {
+            bail!("the database already has catalog rows; db import requires an empty catalog")
+        }
+        Err(error) => {
+            return Err(error).context("cannot import into the database at storage.sqlite_path");
+        }
+    }
+    writeln!(
+        output,
+        "Imported {} organizations, {} teams, {} keys, {} model aliases, and {} pricing entries",
+        catalog.organizations().len(),
+        catalog.team_count(),
+        catalog.keys().count(),
+        catalog.models().len(),
+        catalog.pricing().len(),
+    )
+    .context("cannot write to standard output")?;
+    output.flush().context("cannot write to standard output")
+}
+
+/// Writes a consistent copy of the database to `destination`.
+fn backup(config: &Config, destination: &Path, output: &mut impl Write) -> Result<()> {
+    let Some(path) = config.storage().sqlite_path() else {
+        bail!("db backup requires storage.sqlite_path");
+    };
+    if !path.exists() {
+        bail!("cannot open the database at storage.sqlite_path; the file does not exist");
+    }
+    let storage = open(path, config)?;
+    match storage.backup_to(destination) {
+        Ok(()) => {}
+        Err(StorageError::DestinationExists) => {
+            bail!("the backup destination already exists; choose a new file")
+        }
+        Err(error) => return Err(error).context("cannot write the backup"),
+    }
+    writeln!(output, "Backup written").context("cannot write to standard output")?;
+    output.flush().context("cannot write to standard output")
+}
+
+/// Opens storage; errors name the setting, not the path.
+fn open(path: &Path, config: &Config) -> Result<Storage> {
+    let settings = storage::Settings {
+        usage_queue_capacity: config.storage().usage_queue_capacity(),
+        ..storage::Settings::default()
+    };
+    Storage::open(path, settings).context("cannot open the database at storage.sqlite_path")
 }
 
 #[derive(Subcommand)]

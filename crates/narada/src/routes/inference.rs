@@ -1,4 +1,9 @@
+mod admitted;
+mod estimate;
+mod metered;
 mod routed;
+
+pub(crate) use metered::Meter;
 
 use std::{
     error::Error,
@@ -8,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use axum::{
@@ -21,7 +26,7 @@ use axum::{
     routing::post,
 };
 use http_body_util::LengthLimitError;
-use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::body::{Frame, SizeHint};
 use uuid::Uuid;
 
 use crate::{
@@ -30,12 +35,14 @@ use crate::{
     auth::{
         Authenticator, CredentialHeaders, GatewayAuth, GatewayKeys, log_denied, require_gateway_key,
     },
+    control::snapshot::{Live, Snapshot},
     error::{ErrorDialect, GatewayError, apply_dialect},
+    limits::Estimate,
+    metering::sink::UsageSink,
     providers::{
         Adapter,
         capabilities::{Operation, Provider},
     },
-    routing::plan::AliasTable,
     translate::{
         self, anthropic,
         error::{TranslationError, TranslationErrorCode},
@@ -44,15 +51,62 @@ use crate::{
     transport::{Transport, TransportError},
 };
 
+#[cfg(test)]
+use crate::{limits::admission::Limiter, routing::plan::AliasTable};
+
+use self::{
+    admitted::Admitted,
+    metered::{Attempt, Observed, request_stream_usage},
+};
+
+/// The output token estimate of an unlimited gateway; never used while no
+/// level sets a token or cost limit.
+#[cfg(test)]
+const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
+
 pub(crate) struct Inference {
     authenticator: Authenticator,
+    live: Live,
     providers: Vec<(Adapter, Transport)>,
     default_max_tokens: u32,
-    aliases: AliasTable,
     max_attempts: u32,
+    sink: UsageSink,
+    default_output_tokens: u32,
+}
+
+/// Inference settings that do not change while serving.
+pub(crate) struct InferenceSettings {
+    pub(crate) default_max_tokens: u32,
+    pub(crate) max_attempts: u32,
+    /// The output token estimate of requests without a positive limit of
+    /// their own.
+    pub(crate) default_output_tokens: u32,
 }
 
 impl Inference {
+    /// Serves `providers` with the catalog of `live`. Each request reads the
+    /// current snapshot at its start; static keys come from `static_keys`.
+    pub(crate) fn from_live(
+        static_keys: GatewayKeys,
+        providers: Vec<(Adapter, Transport)>,
+        live: Live,
+        sink: UsageSink,
+        settings: InferenceSettings,
+    ) -> Self {
+        Self {
+            authenticator: Authenticator::new(static_keys, KeyStore::default()),
+            live,
+            providers,
+            default_max_tokens: settings.default_max_tokens,
+            max_attempts: settings.max_attempts,
+            sink,
+            default_output_tokens: settings.default_output_tokens,
+        }
+    }
+
+    /// Serves a fixed snapshot of `virtual_keys` and `aliases` priced by
+    /// `meter`, without limits.
+    #[cfg(test)]
     pub(crate) fn new(
         static_keys: GatewayKeys,
         virtual_keys: KeyStore,
@@ -60,14 +114,35 @@ impl Inference {
         default_max_tokens: u32,
         aliases: AliasTable,
         max_attempts: u32,
+        meter: Arc<Meter>,
     ) -> Self {
-        Self {
-            authenticator: Authenticator::new(static_keys, virtual_keys),
-            providers,
-            default_max_tokens,
+        let snapshot = Snapshot::from_parts(
+            crate::catalog::Catalog::default(),
+            virtual_keys,
             aliases,
-            max_attempts,
-        }
+            (*meter.prices).clone(),
+            Arc::new(Limiter::new(Vec::new())),
+        );
+        Self::from_live(
+            static_keys,
+            providers,
+            Live::fixed(snapshot),
+            meter.sink.clone(),
+            InferenceSettings {
+                default_max_tokens,
+                max_attempts,
+                default_output_tokens: DEFAULT_OUTPUT_TOKENS,
+            },
+        )
+    }
+
+    /// Enforces `limiter`, estimating `default_output_tokens` output tokens
+    /// for requests without a positive limit of their own.
+    #[cfg(test)]
+    pub(crate) fn with_limits(mut self, limiter: Arc<Limiter>, default_output_tokens: u32) -> Self {
+        self.live = Live::fixed(self.live.load().with_limiter(limiter));
+        self.default_output_tokens = default_output_tokens;
+        self
     }
 
     /// Replaces the clock that decides virtual key expiry.
@@ -83,23 +158,54 @@ impl Inference {
             .find(|(adapter, _)| adapter.provider() == provider)
     }
 
+    /// The prices of `snapshot` and the usage sink, for one request's attempts.
+    fn meter(&self, snapshot: &Snapshot) -> Meter {
+        Meter {
+            prices: Arc::clone(snapshot.prices()),
+            sink: self.sink.clone(),
+        }
+    }
+
+    /// Estimates a buffered request (section 4), pricing it with every
+    /// (provider, model) that could serve it at the current time.
+    fn estimate(&self, snapshot: &Snapshot, operation: Operation, body: &[u8]) -> Estimate {
+        let request = estimate::request(body, operation, self.default_output_tokens);
+        let Some(model) = request.model.as_deref() else {
+            return estimate::estimate(request.tokens, []);
+        };
+        let prices = snapshot.prices();
+        let now = SystemTime::now();
+        let price = |(provider, model): (Provider, &str)| {
+            prices.price(provider, model, now).map(|(price, _)| price)
+        };
+        let aliases = snapshot.aliases();
+        if aliases.contains(model) {
+            return estimate::estimate(
+                request.tokens,
+                aliases.eligible_models(model, operation).filter_map(price),
+            );
+        }
+        let translated = (operation == Operation::ChatCompletions
+            && self.provider(Provider::Anthropic).is_some())
+        .then(|| translation_model(body))
+        .flatten();
+        let target = match &translated {
+            Some(upstream) => (Provider::Anthropic, upstream.as_str()),
+            None => (native_provider(operation), model),
+        };
+        estimate::estimate(request.tokens, price(target))
+    }
+
     pub(super) fn mount(self, mut app: Router, max_request_body_bytes: usize) -> Router {
         let inference = Arc::new(self);
-        let anthropic_enabled = inference.provider(Provider::Anthropic).is_some();
-        // Model allowlists are checked against the buffered body.
-        let restricts_models = inference.authenticator.restricts_models();
+        // Without management changes, the snapshot read here serves every
+        // request, so the buffering decisions are made once.
+        let snapshot = inference.live.load();
+        let swappable = inference.live.is_swappable();
         for operation in [Operation::ChatCompletions, Operation::Messages] {
-            let (credentials, dialect, routes_require_buffer) = match operation {
-                Operation::ChatCompletions => (
-                    CredentialHeaders::Bearer,
-                    ErrorDialect::Narada,
-                    anthropic_enabled || !inference.aliases.is_empty(),
-                ),
-                Operation::Messages => (
-                    CredentialHeaders::BearerOrApiKey,
-                    ErrorDialect::Anthropic,
-                    inference.aliases.serves(operation),
-                ),
+            let (credentials, dialect) = match operation {
+                Operation::ChatCompletions => (CredentialHeaders::Bearer, ErrorDialect::Narada),
+                Operation::Messages => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
             };
             let native = inference.providers.iter().find(|(adapter, _)| {
                 adapter
@@ -107,24 +213,58 @@ impl Inference {
                     .capabilities()
                     .supports_operation(operation)
             });
-            let buffer = routes_require_buffer || (restricts_models && native.is_some());
-            let route = if buffer {
-                post(buffered).with_state(BufferedInference {
-                    inference: Arc::clone(&inference),
-                    operation,
-                    max_request_body_bytes,
-                })
-            } else if let Some(native) = native {
-                post(forward).with_state(native.clone())
-            } else {
-                continue;
+            let buffered_state = BufferedInference {
+                inference: Arc::clone(&inference),
+                operation,
+                max_request_body_bytes,
+            };
+            let route = match (operation, native) {
+                // Streaming chat bodies may need stream usage requested.
+                (Operation::ChatCompletions, _) => post(buffered).with_state(buffered_state),
+                // Changes can add model allowlists, token and cost limits,
+                // and aliases while serving, so each request decides.
+                (Operation::Messages, Some(native)) if swappable => {
+                    post(dispatch).with_state(DispatchInference {
+                        buffered: buffered_state,
+                        native: NativeInference {
+                            upstream: native.clone(),
+                            inference: Arc::clone(&inference),
+                            operation,
+                        },
+                    })
+                }
+                (Operation::Messages, native) => {
+                    // Model allowlists are checked against the buffered
+                    // body, from which token and cost limits also estimate.
+                    let buffer = snapshot.aliases().serves(operation)
+                        || (snapshot.needs_body() && native.is_some());
+                    if buffer {
+                        post(buffered).with_state(buffered_state)
+                    } else if let Some(native) = native {
+                        post(forward).with_state(NativeInference {
+                            upstream: native.clone(),
+                            inference: Arc::clone(&inference),
+                            operation,
+                        })
+                    } else {
+                        continue;
+                    }
+                }
             };
             let auth = middleware::from_fn_with_state(
                 GatewayAuth::new(inference.authenticator.clone(), credentials, operation),
                 require_gateway_key,
             );
+            // The snapshot is read once, before authentication, and used
+            // for the whole request.
+            let route = route
+                .route_layer(auth)
+                .route_layer(middleware::from_fn_with_state(
+                    inference.live.clone(),
+                    with_snapshot,
+                ));
             let router = with_inference_limits(
-                Router::new().route(operation.path(), route.route_layer(auth)),
+                Router::new().route(operation.path(), route),
                 max_request_body_bytes,
             );
             let router = match dialect {
@@ -136,6 +276,50 @@ impl Inference {
             app = app.merge(router);
         }
         app
+    }
+}
+
+/// Carries the current snapshot as a request extension.
+async fn with_snapshot(State(live): State<Live>, mut request: Request, next: Next) -> Response {
+    request.extensions_mut().insert(live.load());
+    next.run(request).await
+}
+
+/// The Messages route of a gateway whose catalog may change while serving.
+#[derive(Clone)]
+struct DispatchInference {
+    buffered: BufferedInference,
+    native: NativeInference,
+}
+
+/// Buffers the request when the request's snapshot needs its body, and
+/// forwards it unbuffered otherwise, as a fixed gateway decides at startup.
+async fn dispatch(
+    State(state): State<DispatchInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
+    request_id: Extension<Uuid>,
+    exceeded: Extension<UploadLimit>,
+    request: Request,
+) -> Response {
+    if snapshot.aliases().serves(state.buffered.operation) || snapshot.needs_body() {
+        buffered(
+            State(state.buffered),
+            Extension(snapshot),
+            request_id,
+            exceeded,
+            request,
+        )
+        .await
+    } else {
+        forward(
+            State(state.native),
+            Extension(snapshot),
+            request_id,
+            exceeded,
+            request,
+        )
+        .await
+        .into_response()
     }
 }
 
@@ -156,6 +340,7 @@ struct BufferedInference {
 
 async fn buffered(
     State(state): State<BufferedInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
@@ -184,27 +369,47 @@ async fn buffered(
     // Authentication inserts the principal before any inference handler
     // runs. Without one the handler was reached unauthenticated, so fail
     // closed rather than skip the model check.
-    let Some(principal) = parts.extensions.get::<Principal>() else {
+    let Some(principal) = parts.extensions.get::<Principal>().cloned() else {
         return GatewayError::Unauthorized.into_response();
     };
     let inference = &state.inference;
     let policy = principal.policy();
     // The client's model as sent, parsed once for the policy and alias routing.
-    let model = (policy.restricts_models() || !inference.aliases.is_empty())
+    let model = (policy.restricts_models() || !snapshot.aliases().is_empty())
         .then(|| alias_model(&body))
         .flatten();
     if !policy.allows_model(model.as_deref()) {
-        log_denied(Some(&request_id), principal, "model");
+        log_denied(Some(&request_id), &principal, "model");
         return GatewayError::ModelNotPermitted.into_response();
     }
 
-    if let Some(alias) = model.filter(|model| inference.aliases.contains(model)) {
+    let estimate = if snapshot.limiter().needs_estimate() {
+        inference.estimate(&snapshot, state.operation, &body)
+    } else {
+        Estimate::default()
+    };
+    let admitted = match Admitted::admit(snapshot.limiter(), request_id, &principal, estimate) {
+        Ok(admitted) => admitted,
+        Err(error) => return error.into_response(),
+    };
+    let meter = inference.meter(&snapshot);
+
+    if let Some(alias) = model.filter(|model| snapshot.aliases().contains(model)) {
         if exceeded.0.load(Ordering::Acquire) {
+            admitted.not_sent();
             return GatewayError::RequestBodyTooLarge.into_response();
         }
-        return state
-            .route_alias(alias, parts.headers, body, request_id, &exceeded)
+        let caller = Caller {
+            request_id,
+            principal,
+            admitted,
+            snapshot,
+            meter,
+        };
+        let response = state
+            .route_alias(alias, parts.headers, body, &caller, &exceeded)
             .await;
+        return caller.admitted.hold(response);
     }
 
     if state.operation == Operation::ChatCompletions
@@ -218,43 +423,104 @@ async fn buffered(
             Provider::Anthropic.capabilities(),
         ) {
             Ok(chat) => chat,
-            Err(error) => return error.into_response(),
+            Err(error) => {
+                admitted.not_sent();
+                return error.into_response();
+            }
         };
         let request = anthropic.translated_request(
             anthropic::request::encode(&chat).into(),
             parts.headers.get(REQUEST_ID_HEADER),
         );
-        return match send_upstream(
-            transport,
-            request,
+        let mut attempt = Attempt::direct(
+            meter,
             request_id,
+            principal.clone(),
+            state.operation,
             Provider::Anthropic,
             "translated",
-            &exceeded,
-            None,
-        )
-        .await
-        {
-            Ok(upstream) => mark_upstream(translate::response(upstream, &chat, model).await),
+        );
+        attempt.hook = admitted.hook();
+        return match send_upstream(transport, request, attempt, &exceeded).await {
+            Ok(observed) => {
+                let watch = translation_streams(&observed, &chat);
+                let (upstream, report) = observed.into_parts();
+                let response = translate::response(upstream, &chat, model).await;
+                admitted.hold(mark_upstream(if watch {
+                    report.watch(response)
+                } else {
+                    response
+                }))
+            }
             Err(error) => error.gateway_error().into_response(),
         };
     }
 
-    let native = match state.operation {
+    let native = native_provider(state.operation);
+    let Some(upstream) = inference.provider(native) else {
+        admitted.not_sent();
+        return model_not_on_route(state.operation);
+    };
+    let mut attempt = Attempt::direct(
+        meter,
+        request_id,
+        principal.clone(),
+        state.operation,
+        native,
+        "native",
+    );
+    attempt.hook = admitted.hook();
+    // Only OpenAI omits stream usage unless asked.
+    let body = match request_stream_usage_for(native, &body) {
+        Some(rewritten) => {
+            attempt.strip_usage = true;
+            Bytes::from(rewritten)
+        }
+        None => body,
+    };
+    match forward_native(
+        upstream,
+        Request::from_parts(parts, Body::from(body)),
+        attempt,
+        &exceeded,
+    )
+    .await
+    {
+        Ok(response) => admitted.hold(response),
+        Err(error) => error.into_response(),
+    }
+}
+
+/// An authenticated and admitted request.
+struct Caller {
+    request_id: Uuid,
+    principal: Principal,
+    admitted: Admitted,
+    /// The snapshot read at the request's start.
+    snapshot: Arc<Snapshot>,
+    meter: Meter,
+}
+
+/// The provider that serves `operation` natively.
+fn native_provider(operation: Operation) -> Provider {
+    match operation {
         Operation::ChatCompletions => Provider::OpenAi,
         Operation::Messages => Provider::Anthropic,
-    };
-    match inference.provider(native) {
-        Some(upstream) => forward(
-            State(upstream.clone()),
-            Extension(request_id),
-            Extension(exceeded),
-            Request::from_parts(parts, Body::from(body)),
-        )
-        .await
-        .into_response(),
-        None => model_not_on_route(state.operation),
     }
+}
+
+/// The rewritten body when Narada must request stream usage from `provider`.
+fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
+    match provider {
+        Provider::OpenAi => request_stream_usage(body),
+        Provider::Anthropic => None,
+    }
+}
+
+/// Whether the translated response streams, so that the translator may drop
+/// the upstream body at its terminal event.
+fn translation_streams(observed: &Observed, chat: &translate::ir::ChatRequest) -> bool {
+    chat.stream && observed.response.status().is_success()
 }
 
 fn model_not_on_route(operation: Operation) -> Response {
@@ -268,29 +534,61 @@ fn model_not_on_route(operation: Operation) -> Response {
     }
 }
 
+/// A route served by one provider without buffering the request body.
+#[derive(Clone)]
+struct NativeInference {
+    upstream: (Adapter, Transport),
+    inference: Arc<Inference>,
+    operation: Operation,
+}
+
 async fn forward(
-    State((adapter, transport)): State<(Adapter, Transport)>,
+    State(native): State<NativeInference>,
+    Extension(snapshot): Extension<Arc<Snapshot>>,
     Extension(request_id): Extension<Uuid>,
     Extension(exceeded): Extension<UploadLimit>,
     request: Request,
 ) -> Result<Response, GatewayError> {
-    let upstream = send_upstream(
-        &transport,
-        adapter.request(request),
+    // Authentication inserts the principal before any inference handler runs.
+    let Some(principal) = request.extensions().get::<Principal>().cloned() else {
+        return Err(GatewayError::Unauthorized);
+    };
+    // Unbuffered routes have no token or cost limits to estimate for.
+    let admitted = Admitted::admit(
+        snapshot.limiter(),
         request_id,
-        adapter.provider(),
+        &principal,
+        Estimate::default(),
+    )?;
+    let mut attempt = Attempt::direct(
+        native.inference.meter(&snapshot),
+        request_id,
+        principal,
+        native.operation,
+        native.upstream.0.provider(),
         "native",
-        &exceeded,
-        None,
-    )
-    .await
-    .map_err(ExchangeError::gateway_error)?;
-    Ok(native_response(&adapter, upstream))
+    );
+    attempt.hook = admitted.hook();
+    forward_native(&native.upstream, request, attempt, &exceeded)
+        .await
+        .map(|response| admitted.hold(response))
 }
 
-fn native_response(adapter: &Adapter, upstream: axum::http::Response<Incoming>) -> Response {
-    let (parts, incoming) = upstream.into_parts();
-    let mut response = Response::new(Body::new(incoming));
+async fn forward_native(
+    (adapter, transport): &(Adapter, Transport),
+    request: Request,
+    attempt: Attempt,
+    exceeded: &UploadLimit,
+) -> Result<Response, GatewayError> {
+    let observed = send_upstream(transport, adapter.request(request), attempt, exceeded)
+        .await
+        .map_err(ExchangeError::gateway_error)?;
+    Ok(native_response(adapter, observed.response))
+}
+
+fn native_response(adapter: &Adapter, upstream: axum::http::Response<Body>) -> Response {
+    let (parts, body) = upstream.into_parts();
+    let mut response = Response::new(body);
     *response.status_mut() = parts.status;
     *response.headers_mut() = adapter.response_headers(&parts.headers);
     mark_upstream(response)
@@ -318,21 +616,15 @@ impl ExchangeError {
     }
 }
 
-struct RoutedExchange<'a> {
-    alias: &'a str,
-    deployment_model: &'a str,
-    attempt: u32,
-}
-
+/// Sends one upstream attempt and observes its response body for metering.
 async fn send_upstream(
     transport: &Transport,
     request: Request,
-    request_id: Uuid,
-    provider: Provider,
-    mode: &'static str,
+    attempt: Attempt,
     exceeded: &UploadLimit,
-    routed: Option<RoutedExchange<'_>>,
-) -> Result<axum::http::Response<Incoming>, ExchangeError> {
+) -> Result<Observed, ExchangeError> {
+    let attempt_id = Uuid::new_v4();
+    let started_at = SystemTime::now();
     let started = Instant::now();
     let result = transport.send(request).await;
     let upstream_duration_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -342,34 +634,42 @@ async fn send_upstream(
         result.map_err(ExchangeError::Transport)
     };
 
-    let alias = routed.as_ref().map(|routed| routed.alias);
-    let deployment_model = routed.as_ref().map(|routed| routed.deployment_model);
-    let attempt = routed.map(|routed| routed.attempt);
+    let request_id = attempt.request_id;
+    let provider = attempt.provider;
+    let mode = attempt.mode;
+    let alias = attempt.routed.as_ref().map(|routed| &*routed.alias);
+    let deployment_model = attempt
+        .routed
+        .as_ref()
+        .map(|routed| &*routed.deployment_model);
+    let number = attempt.routed.as_ref().map(|_| attempt.number);
     match &result {
         Ok(upstream) => tracing::info!(
             %request_id,
+            %attempt_id,
             provider = provider.name(),
             mode,
             alias,
             deployment_model,
-            attempt,
+            attempt = number,
             upstream_status = upstream.status().as_u16(),
             upstream_duration_ms,
             "Upstream exchange completed",
         ),
         Err(error) => tracing::info!(
             %request_id,
+            %attempt_id,
             provider = provider.name(),
             mode,
             alias,
             deployment_model,
-            attempt,
+            attempt = number,
             error = error.gateway_error().code(),
             upstream_duration_ms,
             "Upstream exchange failed",
         ),
     }
-    result
+    result.map(|upstream| attempt.observe(attempt_id, started_at, upstream))
 }
 
 #[derive(Clone, Default)]
@@ -437,6 +737,8 @@ impl HttpBody for TrackedUpload {
 #[cfg(test)]
 mod tests {
     mod access;
+    mod limits;
+    mod metering;
     mod routed;
 
     use std::{net::SocketAddr, time::Duration};
@@ -458,6 +760,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        metering::{pricing::PriceTable, sink::UsageSink},
         providers::{anthropic::Anthropic, openai::OpenAi},
         routes::{self, Readiness},
         routing::breaker::BreakerSettings,
@@ -511,8 +814,17 @@ mod tests {
                 123,
                 aliases,
                 max_attempts,
+                log_only_meter(),
             )),
         )
+    }
+
+    /// Logs usage events without prices or a usage file.
+    fn log_only_meter() -> Arc<Meter> {
+        Arc::new(Meter {
+            prices: Arc::default(),
+            sink: UsageSink::log_only(),
+        })
     }
 
     fn upstreams(
@@ -609,6 +921,10 @@ mod tests {
             GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
                 StatusCode::FORBIDDEN
             }
+            GatewayError::RateLimited { .. }
+            | GatewayError::ConcurrencyLimited
+            | GatewayError::BudgetExceeded { .. }
+            | GatewayError::QuotaExceeded { .. } => StatusCode::TOO_MANY_REQUESTS,
         };
         assert_eq!(response.status(), status);
         if error == GatewayError::Unauthorized {
@@ -672,6 +988,14 @@ mod tests {
                 "permission_error",
                 "API key is not permitted to use this model",
             ),
+            RateLimited { .. } => ("rate_limited", "rate_limit_error", "Rate limit exceeded"),
+            ConcurrencyLimited => (
+                "concurrency_limited",
+                "rate_limit_error",
+                "Too many concurrent requests",
+            ),
+            BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
+            QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
         };
         let expected = match provider {
             Provider::OpenAi => json!({"error": {"code": code, "message": message}}),
@@ -1091,7 +1415,8 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_upload_streams_until_it_crosses_the_limit() {
-        for provider in PROVIDERS {
+        // The chat route always buffers its uploads to request stream usage.
+        for provider in [Provider::Anthropic] {
             let path = path(provider);
             let (credential_header, key) = credential(provider == Provider::OpenAi);
             let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1879,6 +2204,7 @@ mod tests {
                 .filter(|event| {
                     event["fields"]["provider"] == provider.name()
                         && event["fields"]["mode"] == "native"
+                        && event["fields"]["message"] != "Usage recorded"
                 })
                 .collect();
             assert_eq!(exchanges.len(), 2, "{text}");
@@ -1900,7 +2226,9 @@ mod tests {
         let translated: Vec<_> = events
             .iter()
             .map(|event| &event["fields"])
-            .filter(|fields| fields["mode"] == "translated")
+            .filter(|fields| {
+                fields["mode"] == "translated" && fields["message"] != "Usage recorded"
+            })
             .collect();
         assert_eq!(translated.len(), 2);
         assert!(

@@ -1,0 +1,26 @@
+//! The catalog: organizations (with teams and keys), model aliases, and
+//! pricing. Spec types parse from TOML, database rows, and API JSON, and one
+//! validation implementation serves all three.
+//!
+//! - [`spec`]: the unvalidated serde form, with the TOML field names.
+//! - [`Catalog::from_spec`]: validates a whole document.
+//! - [`entity`]: validates one entity of a management API body.
+//! - [`build`]: builds the runtime snapshot pieces from a [`Catalog`].
+//!
+//! See `docs/prompts/009-control-plane.md` and ADR-011.
+
+pub(crate) mod build;
+mod edit;
+pub(crate) mod entity;
+pub(crate) mod spec;
+pub(crate) mod time;
+mod types;
+pub(crate) mod validate;
+
+pub(crate) use entity::EntityError;
+#[cfg(test)]
+pub(crate) use types::RouteName;
+pub(crate) use types::{Catalog, DeploymentProvider, Key, Model, Organization, PricingEntry, Team};
+
+#[cfg(test)]
+mod tests;

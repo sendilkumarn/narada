@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–6)
+## Implemented architecture (Milestones 1–9)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -27,16 +27,17 @@ serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
 The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 6 runs
-without a database or remote telemetry. The implemented modules preserve clear
+until multiple crates have a concrete shared responsibility. Milestone 9 adds an
+optional embedded SQLite database and runs without remote telemetry. The implemented modules preserve clear
 boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
   `providers.openai`, `providers.anthropic`, `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
   `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
-  aliases, and `[[organizations]]` tenancy (teams, keys, and route and model
-  allowlists, validated at startup), with independent per-provider enablement.
+  aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, route and model
+  allowlists, and `limits` tables, validated at startup), `[limits]`
+  (`default_output_tokens`), with independent per-provider enablement.
   Provider and static gateway secrets are loaded only from environment
   variables and redacted in `Debug` output.
 - `access`: Gateway identity and policy with no provider knowledge:
@@ -100,22 +101,97 @@ boundaries:
   checks the client's `model` against the principal's policy (before alias
   resolution) using that same buffered body; denials return `403` and never
   reach a provider. Unrouted requests keep Milestone 2–4 behavior, streaming
-  unbuffered when no inspection is needed. Each upstream attempt emits one `info` event with
+  unbuffered when no inspection is needed, except that the chat route always
+  buffers so it can inject `stream_options.include_usage` on native OpenAI
+  streams. The handler assigns each upstream attempt a UUID (`attempt_id`) and
+  wraps every upstream response body (direct, translated, and routed) in a
+  `metering::observe` observer that reads the provider's native format before
+  translation and hands the finished event to `metering::sink`. When the client
+  did not ask for stream usage, the handler applies `metering::strip`. Each upstream attempt emits one `info` event with
   `mode` (`native` or `translated`), plus `alias`, `deployment_model`, and
   `attempt` on routed requests.
+- `metering`: Token and cost accounting with no routing or HTTP-route knowledge:
+  - `metering::pricing`: Decimal price parsing into integer picodollars, the
+    versioned price table, lookup (provider and model, effective date, longest
+    pattern, then latest `effective_from`), and `u128` cost calculation.
+  - `metering::usage`: Normalized usage (`input_tokens`, `output_tokens`,
+    `cache_read_tokens`, `cache_write_tokens`) and extractors for OpenAI and
+    Anthropic JSON bodies and SSE streams.
+  - `metering::event`: The versioned usage event, its JSON serialization, and
+    RFC 3339 formatting.
+  - `metering::sink`: `"Usage recorded"` log emission and the single writer
+    task that appends JSON lines to the optional usage file through a bounded
+    queue, with rotation, `0600` creation, rate-limited drop warnings, and
+    draining on shutdown.
+  - `metering::observe`: A body wrapper that feeds the extractors while bytes
+    stream to the client and emits exactly one event when the body finishes,
+    fails, or is dropped, then invokes an optional per-attempt completion hook
+    (`routes::inference` registers one to reconcile limits).
+  - `metering::strip`: The filter that removes the OpenAI usage chunk from a
+    stream when the client did not request usage.
+- `limits`: In-memory, per-process limits with no HTTP or provider knowledge:
+  - `limits::bucket`: Token buckets on `tokio::time::Instant` for requests and
+    tokens per minute, refilled continuously, with retry-after arithmetic.
+  - `limits::period`: UTC calendar day and month periods from `SystemTime`, and
+    `total`.
+  - `limits::ledger`: Budgets and token quotas with reservations, spend, and
+    exactly-once release.
+  - `limits::admission`: Request estimates, all-or-nothing admission across the
+    key, team, and organization levels, and the request guard that reconciles
+    and releases through drop semantics.
+  `routes::inference` computes the estimate (buffering the body when any level
+  sets token or cost limits), admits the request after authorization and before
+  routing, and attaches the guard to each attempt's `metering::observe`
+  completion hook and to the response body. The guard reconciles actual usage
+  and cost when the last attempt finishes, and releases the concurrency slot
+  when the body ends or is dropped. Rejections are `429` gateway errors.
 - `cli`: The `keys generate` and `keys hash` subcommands, which never load the
-  server configuration.
+  server configuration, and `db import` and `db backup`, which load it to open
+  storage.
+- `catalog`: Organizations (with teams and keys), model aliases, and pricing as
+  one validated catalog. Spec types serialize to TOML and JSON with the TOML
+  field names, one validation implementation serves TOML, database rows, and
+  API input, and the catalog builds the runtime pieces of a snapshot (key
+  store, policies, alias table, price table, and limiter configuration).
+- `storage`: Optional SQLite (`rusqlite`, bundled) with versioned migrations
+  in `PRAGMA user_version`, catalog rows, the batched usage writer behind a
+  bounded queue, usage and spend queries, audit rows, online backup, and
+  retention. All SQLite work runs off the async runtime, and request paths
+  never wait on it.
+- `control`: The management service. It applies a validated change to storage
+  and its audit row in one transaction, builds a new snapshot, and swaps it in.
+  It owns the admin key store.
+- `admin`: The admin router on a separate listener, admin authentication, the
+  handlers for `/admin/v1`, and the JSON shapes. It depends on `control`, not on
+  the inference routes.
 
-## Planned data and control planes
+## Data and control planes
 
 Both planes are logical boundaries within the modular monolith. The data
-plane will own inference HTTP handling, authentication, authorization,
-policy enforcement, routing, provider calls, streaming, and usage
-metering. The control plane will own provider and model configuration,
-key lifecycle, organization policy, budgets, analytics, management APIs,
-and the dashboard. The data plane should eventually continue serving
-through failures of non-critical control-plane components using a valid
-configuration snapshot.
+plane owns inference HTTP handling, authentication, authorization, policy
+enforcement, routing, provider calls, streaming, and usage metering. The
+control plane is partially implemented in Milestone 9: with storage enabled it
+owns the tenancy catalog, model aliases, pricing, key lifecycle, usage queries,
+the audit log, and the management API. The dashboard and metrics are planned
+for Milestone 10, and PostgreSQL and distributed operation for Milestone 11.
+
+### Live snapshot
+
+The data plane serves from an immutable snapshot built from the catalog: the
+key store, policies, alias table, price table, and limiter configuration.
+Without storage, it is built once from TOML. With storage, a management change
+commits to SQLite first, then `control` builds a new snapshot and swaps it in
+atomically. Each inference request reads one snapshot at its start and uses it
+throughout, so authentication, routing, and limits never wait on the database
+and a request never sees a half-applied change.
+
+Across swaps, circuit breaker state is kept for each deployment whose alias,
+provider, and model are unchanged. Limit state is kept for each scope whose
+limits are unchanged; a changed scope starts with full buckets and recomputes
+budget and quota spend from stored usage, and removed scopes are dropped, while
+requests in flight settle on the state they were admitted with. A deleted,
+disabled, or expired key stops authenticating for requests that start after
+the swap.
 
 ```mermaid
 flowchart LR
@@ -128,20 +204,24 @@ flowchart LR
     Adapter --> Transport["Shared HTTP transport"]
     Transport --> Provider["Model provider"]
     Admin["Operator"] --> Control["Control plane"]
-    Control --> Storage["State storage"]
+    Control --> Storage["SQLite storage"]
     Control -->|Configuration| Ingress
     Control -->|Deployments and aliases| Router
     Adapter -->|Usage events| Control
 ```
 
-The diagram depicts the planned system. The HTTP foundation, gateway
+The diagram depicts the system, including the Milestone 9 control plane. The HTTP foundation, gateway
 authentication with static and virtual keys, organization, team, and key route
 and model permissions, per-provider upstream transports, provider error dialects,
 capability declarations and validation, native OpenAI Chat Completions and
 Anthropic Messages passthrough, OpenAI-to-Anthropic protocol translation, and
 model routing with aliases, retries, fallbacks, and in-memory circuit breakers
-are implemented; rate and budget policy, usage metering, and the control plane
-are planned.
+are implemented, as are usage metering with versioned pricing, costs, and usage
+events in logs and an optional rotating file, and in-memory per-process rate,
+concurrency, budget, and quota limits with reconciliation. Optional SQLite
+storage, the management API on a separate admin listener, persisted usage and
+budgets, and the audit log are implemented; the dashboard, metrics, and
+distributed operation are planned.
 
 ### Provider protocols and transport
 
@@ -166,17 +246,25 @@ will limit repeated attempts against failing deployments.
 
 Gateway authentication establishes the caller's identity as a principal, and
 authorization enforces route and model access across organization, team, and
-key levels. Planned policy enforcement will handle rate and concurrency limits, quotas, and budget
-reservations. Usage events will associate provider-reported token counts
-with request and attempt identifiers. Pricing must be versioned so costs
-stay attributable to the applicable rules.
+key levels. Implemented policy enforcement applies rate and concurrency limits, quotas, and
+budget reservations per organization, team, and key, in memory per process;
+with storage, budget and quota spend are rebuilt from persisted usage at
+startup.
+Implemented usage events associate provider-reported token counts
+with request and attempt identifiers and the principal, and price them with
+versioned TOML pricing so costs stay attributable to the applicable rules. The
+per-attempt completion hook reconciles reservations with metered usage.
+Coordinated limits across processes are planned.
 
 ### Storage, observability, and deployment
 
 The standalone executable and container are the initial deployment modes.
-The current milestone needs only in-memory runtime state. SQLite is planned
-for single-instance persistence. Distributed operation is planned to use a
-shared database and coordinated limits and budgets. The current observability
+Without storage, runtime state is in memory, plus the optional usage file. With
+`storage.sqlite_path`, one process owns a SQLite database (ADR-011) that holds
+the catalog, usage events, and audit rows; an admin listener, off unless admin
+keys exist and on localhost by default, manages it. Distributed operation is
+planned to use a shared PostgreSQL database and coordinated limits and budgets
+(Milestone 11). The current observability
 surface consists of health probes and structured local logs. Future metrics
 and tracing exports should be explicit operator choices and continue to
 exclude sensitive content.

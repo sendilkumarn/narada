@@ -176,6 +176,7 @@ fn gateway(
                 123,
                 aliases,
                 3,
+                log_only_meter(),
             )
             .with_clock(clock),
         ),
@@ -483,7 +484,8 @@ async fn allowed_models_reach_the_provider_without_client_credentials() {
 
 #[tokio::test]
 async fn uploads_stream_unbuffered_when_no_level_restricts_models() {
-    for provider in PROVIDERS {
+    // The chat route always buffers its uploads to request stream usage.
+    for provider in [Provider::Anthropic] {
         let path = path(provider);
         let (credential_header, key) = match provider {
             Provider::OpenAi => ("authorization", format!("Bearer {CHAT_ONLY_KEY}")),

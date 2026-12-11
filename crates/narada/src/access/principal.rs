@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::policy::Policy;
+use crate::limits::Scope;
 
 const STATIC_KEY_ID: &str = "static";
 
@@ -56,6 +57,20 @@ impl Principal {
     pub(crate) fn policy(&self) -> &Policy {
         &self.policy
     }
+
+    /// The scopes whose limits apply, in check order (key, team,
+    /// organization); none for static keys, which are never limited.
+    pub(crate) fn limit_scopes(&self) -> Option<[Scope; 3]> {
+        let (organization, team) = self.organization.as_ref().zip(self.team.as_ref())?;
+        Some([
+            Scope::Key(Arc::clone(&self.key_id)),
+            Scope::Team {
+                organization: Arc::clone(organization),
+                team: Arc::clone(team),
+            },
+            Scope::Organization(Arc::clone(organization)),
+        ])
+    }
 }
 
 #[cfg(test)]
@@ -72,5 +87,27 @@ mod tests {
         assert!(principal.policy().allows_route(Operation::ChatCompletions));
         assert!(principal.policy().allows_route(Operation::Messages));
         assert!(!principal.policy().restricts_models());
+        assert_eq!(principal.limit_scopes(), None);
+    }
+
+    #[test]
+    fn virtual_key_scopes_are_key_team_and_organization() {
+        let principal = Principal::virtual_key(
+            Arc::from("key-id"),
+            Arc::from("org-id"),
+            Arc::from("team-id"),
+            Arc::new(Policy::unrestricted()),
+        );
+        assert_eq!(
+            principal.limit_scopes(),
+            Some([
+                Scope::Key(Arc::from("key-id")),
+                Scope::Team {
+                    organization: Arc::from("org-id"),
+                    team: Arc::from("team-id"),
+                },
+                Scope::Organization(Arc::from("org-id")),
+            ])
+        );
     }
 }

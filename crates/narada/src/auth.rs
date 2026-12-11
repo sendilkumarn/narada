@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     access::{keys::KeyStore, principal::Principal},
+    control::snapshot::Snapshot,
     error::GatewayError,
     providers::capabilities::Operation,
 };
@@ -82,15 +83,23 @@ impl Authenticator {
     }
 
     /// Whether any virtual key's effective policy restricts models.
+    #[cfg(test)]
     pub(crate) fn restricts_models(&self) -> bool {
         self.virtual_keys.restricts_models()
     }
 
-    /// Returns the principal of `token`. Both the virtual key lookup and the
-    /// constant-time comparison against every static key always run; a
-    /// static key is used only when no active virtual key matches.
+    /// Returns the principal of `token` among this authenticator's keys.
+    #[cfg(test)]
     fn authenticate(&self, token: &[u8]) -> Option<Principal> {
-        let virtual_key = self.virtual_keys.authenticate(token, (self.clock)());
+        self.authenticate_with(&self.virtual_keys, token)
+    }
+
+    /// Returns the principal of `token` among the static keys and
+    /// `virtual_keys`. Both the virtual key lookup and the constant-time
+    /// comparison against every static key always run; a static key is used
+    /// only when no active virtual key matches.
+    fn authenticate_with(&self, virtual_keys: &KeyStore, token: &[u8]) -> Option<Principal> {
+        let virtual_key = virtual_keys.authenticate(token, (self.clock)());
         let static_key = self.static_keys.verify(token);
         match (virtual_key, static_key) {
             (Some(principal), _) => Some(principal),
@@ -142,15 +151,22 @@ impl GatewayAuth {
 ///
 /// Authenticates the request, checks the route against the principal's
 /// policy before the body is read, strips the gateway credentials, and
-/// carries the principal as a request and a response extension.
+/// carries the principal as a request and a response extension. Virtual
+/// keys come from the request's [`Snapshot`] when it carries one, and from
+/// the authenticator otherwise.
 pub(crate) async fn require_gateway_key(
     State(auth): State<GatewayAuth>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(principal) = extract_token(request.headers(), auth.accepted)
-        .and_then(|token| auth.authenticator.authenticate(token.as_bytes()))
-    else {
+    let snapshot = request.extensions().get::<Arc<Snapshot>>();
+    let virtual_keys = snapshot.map_or(&*auth.authenticator.virtual_keys, |snapshot| {
+        snapshot.virtual_keys()
+    });
+    let Some(principal) = extract_token(request.headers(), auth.accepted).and_then(|token| {
+        auth.authenticator
+            .authenticate_with(virtual_keys, token.as_bytes())
+    }) else {
         return GatewayError::Unauthorized.into_response();
     };
 
@@ -177,7 +193,7 @@ pub(crate) fn log_denied(request_id: Option<&Uuid>, principal: &Principal, reaso
     );
 }
 
-fn extract_token(headers: &HeaderMap, accepted: CredentialHeaders) -> Option<&str> {
+pub(crate) fn extract_token(headers: &HeaderMap, accepted: CredentialHeaders) -> Option<&str> {
     match accepted {
         CredentialHeaders::Bearer => {
             let value = single_header_opt(headers, &header::AUTHORIZATION)??;

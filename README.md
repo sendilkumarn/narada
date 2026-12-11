@@ -3,15 +3,22 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 6).** Narada provides native OpenAI
-> Chat Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic
-> protocol translation, and model routing with aliases, weighted and priority
-> selection, retries, fallbacks, and circuit breakers over per-provider pooled
-> upstream transports. Gateway access uses virtual API keys that belong to
-> teams in organizations, with key expiry, rotation through overlapping keys,
-> and route and model permissions, alongside static gateway API keys. It is not
-> production-ready; usage metering, rate limits, and budgets are not
-> implemented yet. See the [roadmap](ROADMAP.md).
+> **Status: early development (Milestone 9 implemented on this branch, in
+> review).** Narada provides native OpenAI Chat Completions and Anthropic
+> Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
+> routing with aliases, weighted and priority selection, retries, fallbacks,
+> and circuit breakers over per-provider pooled upstream transports. Gateway
+> access uses virtual API keys that belong to teams in organizations, with key
+> expiry, rotation through overlapping keys, and route and model permissions,
+> alongside static gateway API keys. It is not production-ready. Milestone 8
+> added request and token rate limits, concurrency limits, budgets with
+> reservations and reconciliation, and token quotas, on top of Milestone 7
+> metering (token usage, versioned pricing, cost, and usage events). Milestone
+> 9 adds optional SQLite storage as the source of truth for the tenancy
+> catalog, a management API on a separate admin listener that changes it
+> without a restart, persisted usage with query endpoints, budgets and quotas
+> that survive restarts, and an audit log. The dashboard, metrics, and
+> distributed operation are still planned. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -24,7 +31,9 @@ authentication with static and virtual keys, route and model permissions,
 provider-specific error dialects, native OpenAI Chat
 Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
 translation, and model routing with aliases, retries, fallbacks, and circuit
-breakers. Rate limits, usage metering, and budgets are planned. Use this
+breakers, plus token and cost metering with usage events, rate limits,
+concurrency limits, budgets, and token quotas, and optional SQLite storage with
+a management API. Use this
 build for local development and evaluation. See
 [the security policy](SECURITY.md) for deployment limitations.
 
@@ -85,6 +94,17 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `routing.max_attempts` | `NARADA_ROUTING_MAX_ATTEMPTS` | `3` | Integer 1–10 |
 | `routing.breaker_failure_threshold` | `NARADA_ROUTING_BREAKER_FAILURE_THRESHOLD` | `5` | Integer 1–100 |
 | `routing.breaker_cooldown_seconds` | `NARADA_ROUTING_BREAKER_COOLDOWN_SECONDS` | `30` | Integer 1–3600 |
+| `metering.usage_log_path` | `NARADA_METERING_USAGE_LOG_PATH` | unset | A file path; unset disables the usage file |
+| `metering.usage_log_max_bytes` | `NARADA_METERING_USAGE_LOG_MAX_BYTES` | `104857600` | Integer 1048576–10737418240 |
+| `metering.usage_log_max_files` | `NARADA_METERING_USAGE_LOG_MAX_FILES` | `5` | Integer 1–100 (rotated files kept) |
+| `metering.usage_queue_capacity` | `NARADA_METERING_USAGE_QUEUE_CAPACITY` | `10000` | Integer 1–1000000 |
+| `limits.default_output_tokens` | `NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS` | `4096` | Integer 1–1000000 |
+| `storage.sqlite_path` | `NARADA_STORAGE_SQLITE_PATH` | unset | A file path; unset disables storage |
+| `storage.usage_retention_days` | `NARADA_STORAGE_USAGE_RETENTION_DAYS` | unset | Integer 1–36500; unset keeps all usage |
+| `storage.usage_queue_capacity` | `NARADA_STORAGE_USAGE_QUEUE_CAPACITY` | `10000` | Integer 1–1000000 |
+| `admin.host` | `NARADA_ADMIN_HOST` | `127.0.0.1` | IPv4 or IPv6 address literal |
+| `admin.port` | `NARADA_ADMIN_PORT` | `9090` | Integer 1–65535, different from `server.port` when the hosts overlap |
+| `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id` and `sha256`. Environment: comma-separated `id:sha256` |
 
 The OpenAI `base_url` includes `/v1` (`{base_url}/chat/completions`). The
 Anthropic `base_url` excludes `/v1`, matching the Anthropic SDKs
@@ -94,7 +114,10 @@ Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`, and
 `NARADA_ANTHROPIC_API_KEY`) are read only from the environment; placing them in
 TOML fails as an unknown field. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
-[Virtual keys](#virtual-keys)).
+[Virtual keys](#virtual-keys)). Model pricing and limits are also TOML only (see
+[Metering](#metering) and [Limits and budgets](#limits-and-budgets)) unless
+storage is enabled, in which case the database holds them (see
+[Storage and management API](#storage-and-management-api)).
 
 > [!WARNING]
 > Setting a provider's `base_url` (`providers.openai.base_url`,
@@ -465,9 +488,9 @@ with the message `"Model is not supported on this route"`.
 
 A route buffers and parses the request body, bounded by
 `server.max_request_body_bytes`, only when it needs to inspect `model`: on
-`/v1/chat/completions` when Anthropic is enabled or any alias exists, and on
-`/v1/messages` when any alias has an Anthropic deployment. Otherwise the route
-streams request bodies unbuffered.
+`/v1/chat/completions` always (see [OpenAI stream usage](#openai-stream-usage))
+and on `/v1/messages` when any alias has an Anthropic deployment. Otherwise
+the `/v1/messages` route streams request bodies unbuffered.
 
 For a routed native attempt, Narada replaces only the top-level `model` field
 with the deployment's `model` and re-serializes the JSON (field order and
@@ -546,7 +569,9 @@ Unmatched client `model` values, request bodies, and API keys are never logged.
 Operators can define organizations, teams, and virtual API keys in TOML.
 Each key belongs to one team in one organization. Tenancy is configured in
 TOML only; there is no environment variable form. Narada stores only the
-SHA-256 hash of each key. Changes require a restart; there is no hot reload.
+SHA-256 hash of each key. Without storage, changes require a restart; there is
+no hot reload. With [storage](#storage-and-management-api), the management API
+changes keys without a restart.
 
 ```toml
 [[organizations]]
@@ -677,6 +702,506 @@ secrets. A permission denial logs an `info` event `"Request denied"` with
 never logged. Startup logs an `info` event `"Virtual keys configured"` with
 the counts of organizations, teams, keys, and expired or disabled keys. Key
 material and key hashes are never logged.
+
+## Metering
+
+Narada accounts for the tokens and cost of every upstream attempt, attributes
+them to the request's principal, and emits versioned usage events to the
+structured logs and, optionally, to a bounded rotating JSONL file. It uses
+only what providers report: there are no tokenizers or token estimates, and
+costs are in USD. Limits and budgets build on these
+costs (see [Limits and budgets](#limits-and-budgets)); storage and queries are
+planned for a later milestone.
+
+### Pricing
+
+Prices are configured in TOML only, as `[[pricing]]` entries (0–10000):
+
+```toml
+[[pricing]]
+provider = "openai"            # openai | anthropic
+model = "gpt-5-mini*"          # exact, or a prefix ending in '*'
+effective_from = 2026-01-01T00:00:00Z
+input_per_million = "0.25"     # USD per 1M uncached input tokens
+output_per_million = "2.00"
+# cache_read_per_million = "0.025"   # default: input_per_million
+# cache_write_per_million = "0.3125" # default: input_per_million
+```
+
+`model` follows the virtual key pattern rules (1–256 visible ASCII characters,
+`*` only as the last character). `effective_from` is a TOML offset date-time
+at or after `1970-01-01T00:00:00Z`. Prices are decimal strings with up to six
+fractional digits, at most `1000000`, and no sign or exponent. The tuple
+(`provider`, `model`, `effective_from`) must be unique, and unknown fields are
+rejected. Validation errors name the offending path and never include values.
+
+Narada stores each price as integer picodollars per token (USD per million
+tokens × 10⁶) and computes cost as the sum of each counter times its price in
+`u128` picodollars. It never uses floating point, so costs are exact and
+large counts do not overflow. `cost_usd` is a decimal string with trailing
+zeros trimmed and at least one fractional digit (for example `"0.0"` or
+`"0.000325"`).
+
+Lookup uses the attempt's provider and the model the provider reported. An
+entry applies only when its `effective_from` is at or before the attempt's
+start time; entries not yet in effect are ignored. Among applicable entries,
+the longest pattern wins (an exact model beats a prefix), then the latest
+`effective_from`. `pricing_version` is the chosen entry's `effective_from` in
+RFC 3339 UTC. When usage or pricing is unknown, `cost_usd` and
+`pricing_version` are `null`.
+
+### Usage extraction
+
+Narada observes each upstream response body in the provider's native format,
+before any translation, while it streams to the client. Observation does not
+change the bytes the client receives, except for the OpenAI stream behavior
+below. Usage has four counters: `input_tokens` (uncached input),
+`output_tokens`, `cache_read_tokens`, and `cache_write_tokens`.
+
+- **OpenAI:** `usage.prompt_tokens`, `usage.completion_tokens`, and
+  `usage.prompt_tokens_details.cached_tokens` (cache read). `input_tokens` is
+  `prompt_tokens` minus `cached_tokens`, saturating at zero. Streams use the
+  chunk that carries a non-null `usage`. Cache writes are always zero.
+- **Anthropic:** `usage.input_tokens`, `usage.output_tokens`,
+  `usage.cache_read_input_tokens`, and `usage.cache_creation_input_tokens`.
+  Streams use `message_start.message.usage`, then each `message_delta.usage`;
+  these are cumulative, so later values replace earlier ones per field.
+
+The recorded `model` is the one the provider reports in the response, if it
+is 1–256 visible ASCII characters, and otherwise `null`. Narada never records
+the model string the client sent. JSON bodies are observed up to 16 MiB and
+streams use the SSE parser's 1 MiB per-event limit. Beyond those bounds, or
+on unparsable data, usage is `null` and the response still passes through
+unchanged. Non-2xx responses are observed the same way, though they usually
+carry no usage.
+
+### OpenAI stream usage
+
+OpenAI streams report usage only when the request sets
+`stream_options.include_usage`. For `/v1/chat/completions` requests that
+Narada sends natively to OpenAI with `"stream": true` (direct or routed),
+Narada always sets `stream_options.include_usage = true` in the upstream body
+and keeps other `stream_options` fields. If the client did not itself set it
+to `true`, Narada removes the usage chunk (a chunk with empty `choices` and a
+non-null `usage`) before the stream reaches the client. Other chunks pass
+through unchanged, but they may carry `"usage": null`, as OpenAI documents for
+this option. Because Narada must inspect and rewrite the body, the chat route
+now always buffers request bodies, within `server.max_request_body_bytes`. The
+`/v1/messages` route keeps its existing buffering rules, because Anthropic
+always reports usage.
+
+### Usage events
+
+Narada emits one event per upstream attempt that received response headers.
+That covers direct, translated, and routed attempts, including retryable
+failures. Transport failures that produce no response emit none. Narada emits
+the event once, when the response body finishes, fails, or is dropped (for
+example when the client disconnects).
+
+```json
+{"type":"usage","version":1,"timestamp":"2026-12-10T12:00:00.123Z",
+ "request_id":"…","attempt_id":"…","attempt":1,
+ "key_id":"search-prod","organization":"acme","team":"search",
+ "route":"chat_completions","provider":"anthropic","mode":"translated",
+ "alias":"fast","deployment_model":"claude-haiku-5-5","model":"claude-haiku-5-5",
+ "status":200,"stream":true,"outcome":"completed",
+ "usage":{"input_tokens":12,"output_tokens":40,"cache_read_tokens":0,"cache_write_tokens":0},
+ "cost_usd":"0.000215","pricing_version":"2026-01-01T00:00:00Z"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `type`, `version` | Always `"usage"` and the schema version (`1`) |
+| `timestamp` | Event time, RFC 3339 UTC with milliseconds |
+| `request_id`, `attempt_id`, `attempt` | The request's UUID, the attempt's UUID, and the 1-based attempt number (direct requests have one attempt, numbered 1) |
+| `key_id`, `organization`, `team` | The authenticated principal; `organization` and `team` are `null` for static keys, whose `key_id` is `"static"` |
+| `route`, `provider`, `mode` | The inference route, the upstream provider, and `native` or `translated` |
+| `alias`, `deployment_model` | Present only on routed attempts |
+| `model` | The model the provider reported, or `null` |
+| `status`, `stream` | The upstream status and whether the request streamed |
+| `outcome` | `completed` when the body ended normally; `incomplete` for an upstream body error, a client disconnect, or a retryable response that routing discarded unread. Partial stream usage is still reported |
+| `usage` | The four counters, or `null` when unknown |
+| `cost_usd`, `pricing_version` | See [Pricing](#pricing); `null` when unknown |
+
+Every event is also logged at `info` as `"Usage recorded"`, with the same
+fields flattened (`usage` becomes four fields). The upstream-exchange log
+events carry `attempt_id`, which joins them to the usage event. Prompts,
+completions, keys, and client model strings never appear in events.
+
+### Usage file
+
+Set `metering.usage_log_path` to also append each event to a file as one JSON
+line. Narada opens the file at startup in append mode and creates it with
+mode `0600` on Unix. Startup fails if it cannot open the file.
+
+One writer task receives events through a bounded queue
+(`metering.usage_queue_capacity`). When the queue is full, Narada drops the
+event from the file, never from the log, and logs a `warn` event
+`"Usage events dropped"` with a `dropped` count, at most once per minute.
+Request traffic is never blocked.
+
+Before a write would make the file exceed `metering.usage_log_max_bytes`, the
+writer rotates it: `path.(n-1)` becomes `path.n`, down to `path` becoming
+`path.1`, and files beyond `metering.usage_log_max_files` are deleted. Write
+errors log a `warn` without paths and drop the event. On shutdown the writer
+drains the queue and flushes within the shutdown grace period. Until storage
+arrives in a later milestone, the file is the record of usage; collect it with
+your own log tooling.
+
+## Limits and budgets
+
+Narada enforces request rates, token rates, concurrency, spend budgets, and
+token quotas for virtual keys, their teams, and their organizations. A request
+must fit the limits of every level that sets them. Static gateway keys are
+never limited. Rate buckets and concurrency are in memory per process; budget
+and quota spend persist when [storage](#storage-and-management-api) is
+enabled.
+
+### Configuration
+
+Each organization, team, and key may have a `limits` table (TOML only). Every
+field is optional:
+
+```toml
+[[organizations]]
+id = "acme"
+
+[organizations.limits]
+requests_per_minute = 600
+tokens_per_minute = 200000
+max_concurrent_requests = 20
+budget_usd = "500.00"
+budget_period = "monthly"      # daily | monthly | total (default monthly)
+token_quota = 50000000
+token_quota_period = "monthly" # daily | monthly | total (default monthly)
+
+[[organizations.teams]]
+id = "search"
+
+[organizations.teams.limits]
+budget_usd = "100.00"
+budget_period = "daily"
+
+[[organizations.teams.keys]]
+id = "search-prod"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+
+[organizations.teams.keys.limits]
+requests_per_minute = 60
+max_concurrent_requests = 4
+```
+
+| Field | Bounds |
+| --- | --- |
+| `requests_per_minute` | Integer 1–1000000 |
+| `tokens_per_minute` | Integer 1–1000000000 |
+| `max_concurrent_requests` | Integer 1–100000 |
+| `budget_usd` | Decimal string greater than zero and at most 1000000000 |
+| `token_quota` | Integer 1–1000000000000 |
+
+`budget_period` and `token_quota_period` are allowed only alongside
+`budget_usd` and `token_quota`. Periods are UTC calendar days and months;
+`total` never resets. Narada rejects unknown fields and out-of-range values at
+startup with errors that name the path but not the value.
+
+### Estimates
+
+Before contacting a provider, Narada estimates the request:
+
+- Input tokens: `ceil(body_bytes / 4)` of the client request body.
+- Output tokens: the request's `max_completion_tokens` or `max_tokens` when
+  present and positive, otherwise `limits.default_output_tokens`.
+- Estimated tokens: input plus output.
+- Estimated cost: input tokens times the highest input price plus output tokens
+  times the highest output price among the pricing entries that could apply (the
+  deployments of an alias, or the requested model for a direct request). It is
+  zero when no price applies.
+
+### Admission
+
+After authentication and authorization, and before routing, Narada checks every
+level that sets limits, in the order key, team, organization. Admission is
+all-or-nothing: if any check fails, everything acquired for the request is
+released and the request is rejected without contacting a provider.
+
+- Concurrency: a slot is held until the response body finishes or is dropped,
+  or until the request fails before a response.
+- Requests and tokens per minute: token buckets whose capacity equals the
+  per-minute limit, refilled continuously at the limit divided by 60 seconds. A
+  request takes one request token and its estimated tokens; an estimate larger
+  than the capacity is clamped to the capacity.
+- Budgets and quotas: the request reserves its estimated cost and tokens in the
+  current period. Admission fails if spend, outstanding reservations, and the new
+  reservation would exceed the limit.
+
+### Reservations and reconciliation
+
+Each upstream attempt's metering completion hook reports usage and cost. When
+the request finishes, actual tokens (summed over all attempts) and actual cost
+replace the reservations in the budget and quota of the period in which the
+request was admitted. Token buckets are corrected by the difference between
+actual and estimated tokens: refunds are capped at the capacity, and overruns
+may drive a bucket negative, delaying later requests.
+
+- If an attempt's usage is unknown, its share keeps the reservation as spent. If
+  cost is unknown but tokens are known, the cost reservation is kept as spent.
+- A request that never reached a provider (for example, translation validation
+  rejected it) releases its reservations with nothing spent.
+- A request that contacted a provider but recorded no usage (for example, every
+  attempt failed in transport) keeps its estimate as spent.
+- Reservations are released exactly once, including on client disconnect.
+
+### Limit errors
+
+Rejections return `429` and never reach a provider:
+
+| Code | Message | `retry-after` |
+| --- | --- | --- |
+| `rate_limited` | `Rate limit exceeded` | Seconds until enough bucket capacity, rounded up, at least 1 |
+| `concurrency_limited` | `Too many concurrent requests` | `1` |
+| `budget_exceeded` | `Budget exceeded` | Seconds until the period ends (omitted for `total`) |
+| `quota_exceeded` | `Token quota exceeded` | Seconds until the period ends (omitted for `total`) |
+
+Responses use the route's error dialect; on `/v1/messages` the error type is
+`rate_limit_error` for all four codes.
+
+### Buffering and operation
+
+Limits that use tokens or cost (`tokens_per_minute`, `budget_usd`,
+`token_quota`) need the request body, so a route buffers it, bounded by
+`server.max_request_body_bytes`, when any configured level sets one of them.
+
+Token buckets and concurrency counts reset on restart. Budget and quota spend
+reset on restart too unless storage is enabled, in which case they are rebuilt
+from stored usage (see [Persisted usage and budgets](#persisted-usage-and-budgets)).
+State is not shared across replicas, so each replica enforces its own copy:
+divide limits across replicas. Budgets are guard rails
+built on estimates and provider-reported usage, not billing records.
+
+Rejections log an `info` event `"Request limited"` with `request_id`, `key_id`,
+`level` (`key`, `team`, or `organization`), and `limit` (the code). Counter
+values and configured limits are not logged. Startup logs `"Limits configured"`
+with the number of levels that set limits, when any do.
+
+## Storage and management API
+
+Storage is optional. Without `storage.sqlite_path`, Narada behaves as
+described in the earlier sections: tenancy, aliases, and pricing come from
+TOML and change only on restart. With it, Narada keeps them in an embedded
+SQLite database (bundled SQLite, no system library), and a management API
+changes them without a restart. Provider credentials, base URLs, and transport
+and routing settings stay in TOML and the environment; the database never holds
+key material, only key hashes.
+
+### Enabling storage
+
+```toml
+[storage]
+sqlite_path = "/var/lib/narada/narada.db"
+# usage_retention_days = 90
+
+[[admin.keys]]
+id = "ops"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+```
+
+Narada creates the file if it is missing (mode `0600` on Unix; the parent
+directory must exist), enables WAL, and applies embedded migrations at startup.
+It refuses a database written by a newer version. The database is
+authoritative: with `storage.sqlite_path` set, `serve` fails if the TOML
+`organizations`, `models`, or `pricing` sections are non-empty, naming the
+section and pointing to `narada db import`. Narada never merges the two
+sources. Edit the database only through the API while Narada runs. With
+storage, a provider is enabled by its credentials plus either a static gateway
+key or storage, since virtual keys may be created later through the API.
+
+### Importing TOML
+
+`narada db import --config narada.toml` loads the configuration, opens the
+database, and copies the TOML `organizations`, `models`, and `pricing` into an
+empty catalog in one transaction with one `catalog.import` audit row. It
+refuses if the database already has catalog rows and prints the counts. Then
+remove those sections from the TOML before running `serve`.
+
+### Backup and restore
+
+```sh
+narada db backup --config narada.toml /backups/narada-2026-12-10.db
+```
+
+The backup uses SQLite's online backup, so it is consistent while Narada runs.
+The copy has mode `0600`, and Narada refuses to overwrite an existing file. To
+restore, stop Narada and replace the database file with the backup.
+
+### Admin listener and keys
+
+The management API is served on a separate listener, `127.0.0.1:9090` by
+default, never on the inference port. It runs only when at least one admin key
+is configured and, in this milestone, only with storage: configuring
+`admin.keys` without `storage.sqlite_path` fails at startup with
+`admin.keys requires storage.sqlite_path`. Admin keys are generated like
+virtual keys with `narada keys generate`; configure only the hash. An admin
+key `id` is 1–64 characters from `a–z`, `0–9`, `-`, and `_`; ids and hashes are
+unique, and an admin key may not equal a virtual or static gateway key. Gateway keys are
+never accepted on the admin listener, and admin keys never authenticate
+inference. From the environment:
+`NARADA_ADMIN_KEYS=ops:<sha256>,ci:<sha256>`.
+
+Requests authenticate with `Authorization: Bearer <admin key>`. Requests with a
+body need `content-type: application/json` and are limited to 1 MiB.
+
+### Endpoints
+
+All paths are under `/admin/v1` and use JSON. Fields use the TOML names;
+`expires_at` and `effective_from` are RFC 3339 (responses use UTC with `Z`).
+Responses include `created_at` and `updated_at`; absent optional fields are
+`null`. Lists are wrapped in an object named after the collection (for example
+`{"organizations":[...]}`) and ordered by id (aliases by name, pricing by
+entry id). Query parameters other than those documented below are rejected
+with `400`.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /organizations` | List organizations (without teams) |
+| `POST /organizations` | Create (`id`, optional `routes`, `models`, `limits`) |
+| `GET`, `PATCH`, `DELETE /organizations/{org}` | Read, update, delete (409 if it has teams) |
+| `GET`, `POST /organizations/{org}/teams` | List, create |
+| `GET`, `PATCH`, `DELETE /organizations/{org}/teams/{team}` | Read, update, delete (409 if it has keys) |
+| `GET`, `POST /organizations/{org}/teams/{team}/keys` | List, create |
+| `GET`, `PATCH`, `DELETE /keys/{key_id}` | Read, update, delete |
+| `GET /models`; `PUT`, `GET`, `DELETE /models/{name}` | Aliases with deployments; `PUT` creates or replaces |
+| `GET`, `POST /pricing`; `DELETE /pricing/{id}` | Price entries; replace one by adding a newer `effective_from` |
+| `GET /usage` | Aggregated usage |
+| `GET /audit` | Audit events, newest first |
+
+`POST` returns `201` and `DELETE` returns `204`. `PUT /models/{name}` returns
+`201` when it creates the alias and `200` when it replaces it; the body's
+`name` may be omitted and must otherwise match the path. `PATCH` replaces only the
+fields present in the body, and `null` clears an optional field (`routes`,
+`models`, `limits`, `expires_at`). Ids are immutable. Pricing entries are
+immutable.
+
+Creating a key without `sha256` makes Narada generate one (`nk_` plus 64 hex
+characters) and return it once as `key` in the `201` response, with
+`cache-control: no-store`. With `sha256`, Narada stores the given hash.
+Afterward, responses show only `sha256_prefix`, the first 8 hex characters.
+Key material and hashes appear in no response after creation, log, or audit
+row.
+
+### Examples
+
+The values below are placeholders. `$ADMIN_KEY` is an admin key whose hash is
+configured in `admin.keys`.
+
+```sh
+A=http://127.0.0.1:9090/admin/v1
+H='content-type: application/json'
+AUTH="authorization: Bearer $ADMIN_KEY"
+
+# Create an organization, a team, and a key (the key is returned once).
+curl -sS -H "$AUTH" -H "$H" -d '{"id":"acme"}' "$A/organizations"
+curl -sS -H "$AUTH" -H "$H" -d '{"id":"search"}' "$A/organizations/acme/teams"
+curl -sS -H "$AUTH" -H "$H" -d '{"id":"search-prod"}' \
+  "$A/organizations/acme/teams/search/keys"
+# {"id":"search-prod","sha256_prefix":"1a2b3c4d","key":"nk_<64 hex>",...}
+
+# Set limits on the key; null would clear them.
+curl -sS -X PATCH -H "$AUTH" -H "$H" \
+  -d '{"limits":{"requests_per_minute":60,"budget_usd":"25.00","budget_period":"daily"}}' \
+  "$A/keys/search-prod"
+
+# Create or replace a model alias.
+curl -sS -X PUT -H "$AUTH" -H "$H" \
+  -d '{"deployments":[{"provider":"openai","model":"gpt-5-mini"}]}' \
+  "$A/models/fast"
+
+# Usage for December 2026 by team.
+curl -sS -H "$AUTH" \
+  "$A/usage?from=2026-12-01T00:00:00Z&to=2027-01-01T00:00:00Z&group_by=team"
+```
+
+Changes take effect on the next inference request. An alias is accepted only
+when its providers are enabled.
+
+### Usage and audit queries
+
+`GET /usage` accepts `from`, `to`, `group_by`, `organization`, `team`, and
+`key_id`. `from` and `to` are RFC 3339 and default to the current UTC month;
+the range is `[from, to)`, `to` must be after `from`, and it spans at most 366
+days. `group_by` is `organization` (default), `team`, `key`, `provider`,
+`model`, or `day`. The response is `{"from","to","group_by","rows":[...],"truncated"}`,
+where each row has the group fields plus `requests`, `attempts`,
+`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+`cost_usd` (formatted as in [Metering](#metering)), and `unpriced_attempts`.
+It returns at most 10000 rows, in group order; `truncated` is `true` when more
+groups matched.
+
+`GET /audit` returns `{"events":[...],"next_before"}`, newest first. Each
+event has `id`, `timestamp`, `actor`, `action`, `target` (`type` and `id`), and
+`fields`. `limit` is 1–500 (default 100); pass `next_before` as `before` to
+get the next page (it is `null` on the last page).
+
+### Errors
+
+Errors use the gateway format `{"error":{"message","type","code"}}`. Malformed
+JSON, wrong types, and unknown fields return `400`; a field that fails
+validation returns `422`. Every admin path, including unknown ones, requires an
+admin key.
+
+| Status | Code | Cause |
+| --- | --- | --- |
+| 400, 422 | `invalid_request` | Invalid body or query; the message names the path, never the value |
+| 401 | `unauthorized` | Missing, unknown, or non-admin credential |
+| 404 | `not_found` | Unknown entity or route |
+| 405 | `method_not_allowed` | Method not supported by the route |
+| 409 | `conflict` | Duplicate id or hash, deleting a non-empty organization or team, or an alias whose provider is not enabled |
+| 413 | `payload_too_large` | Body over 1 MiB |
+| 415 | `unsupported_media_type` | Body without `content-type: application/json` |
+| 500 | `internal_error` | Nothing about the database is exposed |
+
+### Persisted usage and budgets
+
+With storage, every usage event is also queued to a SQLite writer through a
+bounded queue (`storage.usage_queue_capacity`) and inserted in batches. When
+the queue is full, Narada drops the event from the database, never from the
+log or usage file, and logs a `warn` `"Usage events dropped"` with
+`sink = "database"` at most once per minute. The writer drains within the
+shutdown grace period.
+
+At startup, each scope with a budget or quota starts from the exact sum of the
+stored costs and tokens of its events in the current period (`total` uses all
+retained events). Caveats: events dropped from a full queue or lost in a crash
+before the drain undercount spend; reservations kept as spent for unknown usage
+are not persisted; and rate buckets and concurrency counts still reset on
+restart. After a management change, a scope whose limits changed starts with
+full buckets and recomputes spend from stored usage; unchanged scopes keep
+their state, and each circuit breaker (shared per provider and model) is kept
+while any alias still uses that provider and model. A deleted, disabled, or expired key stops authenticating for requests
+that start after the change; requests in flight finish.
+
+### Retention
+
+Usage grows without bound unless `storage.usage_retention_days` is set. Then a
+task deletes older events once at startup and hourly after that, in bounded
+batches. Retention shortens `total` budget and quota history. Audit rows are
+never deleted by Narada.
+
+### Audit log
+
+Every successful management change and every `db import` appends one audit row
+in the same transaction: id, timestamp, actor (the admin key id, or `cli` for
+imports), action (such as `key.create`, `model.put`, or `catalog.import`),
+target (entity type and id), and the names of the changed fields. Values, key
+material, and hashes are never recorded.
+
+### Logs
+
+Startup logs `"Storage opened"` with `schema_version`, `"Catalog loaded"` with
+counts, and `"Admin listener bound"` with the address. Each change logs an
+`info` `"Admin change"` with `actor`, `action`, and `target`. Admin HTTP
+requests log `"HTTP request completed"` with `listener = "admin"`, the matched
+route template, status, and duration; never bodies, path ids, query strings, or
+tokens. Failed authentication logs `"Admin request denied"` without the token.
 
 ## Docker
 
