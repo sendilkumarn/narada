@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use super::StorageError;
+use crate::storage::StorageError;
 
 /// Migration `n` (0-based) moves the schema from version `n` to `n + 1`.
 const MIGRATIONS: &[&str] = &[V1];

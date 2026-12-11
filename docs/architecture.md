@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–10)
+## Implemented architecture (Milestones 1–11)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -147,21 +147,39 @@ trace export. The implemented modules preserve clear boundaries:
   and cost when the last attempt finishes, and releases the concurrency slot
   when the body ends or is dropped. Rejections are `429` gateway errors.
 - `cli`: The `keys generate` and `keys hash` subcommands, which never load the
-  server configuration, and `db import` and `db backup`, which load it to open
-  storage.
+  server configuration, and `db import`, `db backup` (SQLite only), and
+  `db copy --from-sqlite` (into PostgreSQL), which load it to open storage.
 - `catalog`: Organizations (with teams and keys), model aliases, and pricing as
   one validated catalog. Spec types serialize to TOML and JSON with the TOML
   field names, one validation implementation serves TOML, database rows, and
   API input, and the catalog builds the runtime pieces of a snapshot (key
   store, policies, alias table, price table, and limiter configuration).
-- `storage`: Optional SQLite (`rusqlite`, bundled) with versioned migrations
-  in `PRAGMA user_version`, catalog rows, the batched usage writer behind a
-  bounded queue, usage and spend queries, audit rows, online backup, and
-  retention. All SQLite work runs off the async runtime, and request paths
-  never wait on it.
+- `storage`: A `Storage` facade with one async API over two backends with the
+  same semantics (ADR-011, ADR-013): catalog rows, the batched usage writer
+  behind a bounded queue, usage and spend queries, audit rows, and retention.
+  Backend SQL stays in its backend. `storage::sqlite` is the Milestone 9
+  backend (`rusqlite`, bundled; migrations in `PRAGMA user_version`; online
+  backup), run on Tokio's blocking pool. `storage::postgres` uses
+  `tokio-postgres` with a bounded `deadpool-postgres` pool and rustls TLS
+  (`ring`, platform roots); embedded migrations under
+  `storage/postgres/migrations/` are applied under an advisory lock and
+  tracked in `narada_schema`; every catalog transaction locks and increments
+  `catalog_state.version` and sends `NOTIFY narada_catalog`. `storage::copy`
+  copies a SQLite database into PostgreSQL, and `storage::observe` counts
+  failed operations and logs PostgreSQL failures (rate-limited, SQLSTATE
+  only). Request paths never wait on storage except limit admission.
 - `control`: The management service. It applies a validated change to storage
   and its audit row in one transaction, builds a new snapshot, and swaps it in.
-  It owns the admin key store.
+  With PostgreSQL the change commits only at the catalog version it was
+  validated against; otherwise it reloads and retries (three attempts), and
+  `Control::reload` applies changes made by other nodes. It owns the admin key
+  store.
+- `cluster`: Coordination over PostgreSQL (ADR-013). `cluster::node` registers
+  the node in `cluster_nodes`, heartbeats, reports liveness to `/ready`, and
+  deregisters at shutdown; its `Node` handle carries the shared pool, the node
+  id, and the TTL for the cluster limit store. `cluster::catalog` listens for
+  `narada_catalog` notifications on a dedicated connection (reconnecting with
+  bounded backoff) and polls the version, calling `Control::reload`.
 - `admin`: The admin router on a separate listener, admin authentication, the
   handlers for `/admin/v1`, and the JSON shapes. It depends on `control`, not on
   the inference routes. The listener runs whenever admin keys exist; without
@@ -202,7 +220,9 @@ enforcement, routing, provider calls, streaming, and usage metering. The
 control plane is partially implemented in Milestone 9: with storage enabled it
 owns the tenancy catalog, model aliases, pricing, key lifecycle, usage queries,
 the audit log, and the management API. Milestone 10 adds the dashboard and metrics
-to it. PostgreSQL and distributed operation are planned for Milestone 11.
+to it. Milestone 11 lets several processes share it through PostgreSQL: each
+node keeps its own snapshot and catches up by version, notification, and
+polling.
 
 ### Live snapshot
 
@@ -335,9 +355,10 @@ The standalone executable and container are the initial deployment modes.
 Without storage, runtime state is in memory, plus the optional usage file. With
 `storage.sqlite_path`, one process owns a SQLite database (ADR-011) that holds
 the catalog, usage events, and audit rows; an admin listener, off unless admin
-keys exist and on localhost by default, manages it. Distributed operation is
-planned to use a shared PostgreSQL database and coordinated limits and budgets
-(Milestone 11). Observability (ADR-012) has three parts: structured local
+keys exist and on localhost by default, manages it. With
+`NARADA_STORAGE_POSTGRES_URL`, any number of nodes share one PostgreSQL
+database (ADR-013) behind a load balancer; circuit breakers, connection pools,
+and in-flight state stay per node. See the [deployment guide](deployment.md). Observability (ADR-012) has three parts: structured local
 logs; Prometheus metrics at `/metrics` on the admin listener, kept in memory
 per process and without tenant labels; and opt-in OTLP trace export. Metrics
 and traces are explicit operator choices and exclude sensitive content.

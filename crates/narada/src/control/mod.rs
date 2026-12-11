@@ -9,6 +9,14 @@
 //! snapshot in. When storage fails nothing is swapped. Each change runs in
 //! its own task, so a client that disconnects cannot leave a committed
 //! change unswapped.
+//!
+//! With PostgreSQL several nodes share the catalog (Milestone 11, section
+//! 5). A change commits only if the stored catalog version is still the one
+//! this node's catalog was loaded at; otherwise the node reloads, validates
+//! again, and retries, up to [`MAX_ATTEMPTS`] times in all, then reports a
+//! conflict. Changes made on other nodes arrive through [`Control::reload`],
+//! which the catalog watcher (`cluster::catalog`) calls on a notification or
+//! a poll.
 
 pub(crate) mod rows;
 pub(crate) mod snapshot;
@@ -37,9 +45,12 @@ use crate::{
         spec::{KeyPatch, KeySpec, LevelPatch, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     },
     config::{AdminKey, ProviderEnablement},
-    observability::metrics::Metrics,
+    observability::metrics::{Metrics, ReloadTrigger},
     storage::{Storage, StorageError, audit::AuditRecord, catalog::Change, millis},
 };
+
+/// Attempts of one change against a catalog that other nodes keep changing.
+const MAX_ATTEMPTS: usize = 3;
 
 /// The message of a key whose hash is taken. It is the same whether the
 /// hash belongs to a virtual key or to an admin key, so that the response
@@ -57,6 +68,9 @@ pub(crate) enum ControlError {
     /// A storage failure; nothing was swapped.
     #[error("storage failed")]
     Storage(#[from] StorageError),
+    /// Other nodes changed the catalog during every attempt.
+    #[error("the catalog changed concurrently")]
+    CatalogConflict,
     /// An unexpected failure; nothing was swapped.
     #[error("internal error")]
     Internal,
@@ -109,6 +123,8 @@ pub(crate) struct View {
     snapshot: Arc<Snapshot>,
     stamps: HashMap<EntityId, Stamp>,
     pricing: Vec<PricingRef>,
+    /// The stored catalog version this view was loaded at (PostgreSQL).
+    version: Option<i64>,
 }
 
 impl View {
@@ -125,6 +141,11 @@ impl View {
     /// [`Catalog::pricing`] order.
     pub(crate) fn pricing(&self) -> &[PricingRef] {
         &self.pricing
+    }
+
+    /// The stored catalog version (PostgreSQL only).
+    pub(crate) fn version(&self) -> Option<i64> {
+        self.version
     }
 }
 
@@ -187,6 +208,7 @@ impl Control {
             snapshot: live.load(),
             stamps: stored.stamps,
             pricing: stored.pricing,
+            version: stored.version,
         };
         Self {
             storage,
@@ -220,7 +242,7 @@ impl Control {
             spec.limits.is_some(),
         );
         self.commit(actor, move |view| {
-            let organization = entity::organization(view.catalog(), spec)?;
+            let organization = entity::organization(view.catalog(), spec.clone())?;
             let id = organization.id().to_owned();
             let changes = vec![Change::InsertOrganization {
                 id: id.clone(),
@@ -234,7 +256,7 @@ impl Control {
                 action: "organization.create",
                 target_type: "organization",
                 target_id: Some(id.clone()),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Organization(id)),
             })
         })
@@ -253,7 +275,7 @@ impl Control {
                 .catalog()
                 .organization(&id)
                 .ok_or(ControlError::NotFound)?;
-            let organization = current.patched(patch)?;
+            let organization = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateOrganization {
                 id: id.clone(),
                 spec: json(rows::organization_spec(&organization))?,
@@ -266,8 +288,8 @@ impl Control {
                 action: "organization.update",
                 target_type: "organization",
                 target_id: Some(id.clone()),
-                fields,
-                touch: Touch::Updated(EntityId::Organization(id)),
+                fields: fields.clone(),
+                touch: Touch::Updated(EntityId::Organization(id.clone())),
             })
         })
         .await
@@ -295,7 +317,7 @@ impl Control {
                 target_type: "organization",
                 target_id: Some(id.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Organization(id)),
+                touch: Touch::Deleted(EntityId::Organization(id.clone())),
             })
         })
         .await
@@ -317,7 +339,7 @@ impl Control {
                 .catalog()
                 .organization(&organization)
                 .ok_or(ControlError::NotFound)?;
-            let team = entity::team(parent, spec)?;
+            let team = entity::team(parent, spec.clone())?;
             let id = team.id().to_owned();
             let changes = vec![Change::InsertTeam {
                 organization_id: organization.clone(),
@@ -332,9 +354,9 @@ impl Control {
                 action: "team.create",
                 target_type: "team",
                 target_id: Some(format!("{organization}/{id}")),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Team {
-                    organization,
+                    organization: organization.clone(),
                     team: id,
                 }),
             })
@@ -355,7 +377,7 @@ impl Control {
                 .catalog()
                 .team(&organization, &id)
                 .ok_or(ControlError::NotFound)?;
-            let team = current.patched(patch)?;
+            let team = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateTeam {
                 organization_id: organization.clone(),
                 id: id.clone(),
@@ -369,10 +391,10 @@ impl Control {
                 action: "team.update",
                 target_type: "team",
                 target_id: Some(format!("{organization}/{id}")),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Updated(EntityId::Team {
-                    organization,
-                    team: id,
+                    organization: organization.clone(),
+                    team: id.clone(),
                 }),
             })
         })
@@ -406,8 +428,8 @@ impl Control {
                 target_id: Some(format!("{organization}/{id}")),
                 fields: Vec::new(),
                 touch: Touch::Deleted(EntityId::Team {
-                    organization,
-                    team: id,
+                    organization: organization.clone(),
+                    team: id.clone(),
                 }),
             })
         })
@@ -423,7 +445,7 @@ impl Control {
         team: String,
         spec: KeySpec,
     ) -> Result<Committed, ControlError> {
-        let fields = [
+        let fields: Vec<&str> = [
             ("expires_at", spec.expires_at.is_some()),
             ("disabled", spec.disabled),
             ("routes", spec.routes.is_some()),
@@ -439,7 +461,7 @@ impl Control {
                 .catalog()
                 .team(&organization, &team)
                 .ok_or(ControlError::NotFound)?;
-            let key = entity::key(view.catalog(), parent, spec)?;
+            let key = entity::key(view.catalog(), parent, spec.clone())?;
             if control.admin_keys.contains(key.digest()) {
                 return Err(conflict(DUPLICATE_KEY_HASH));
             }
@@ -459,7 +481,7 @@ impl Control {
                 action: "key.create",
                 target_type: "key",
                 target_id: Some(id.clone()),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Key(id)),
             })
         })
@@ -475,7 +497,7 @@ impl Control {
         let fields = patch.field_names();
         self.commit(actor, move |view| {
             let (_, _, current) = view.catalog().key(&id).ok_or(ControlError::NotFound)?;
-            let key = current.patched(patch)?;
+            let key = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateKey {
                 id: id.clone(),
                 spec: json(rows::key_spec(&key))?,
@@ -488,8 +510,8 @@ impl Control {
                 action: "key.update",
                 target_type: "key",
                 target_id: Some(id.clone()),
-                fields,
-                touch: Touch::Updated(EntityId::Key(id)),
+                fields: fields.clone(),
+                touch: Touch::Updated(EntityId::Key(id.clone())),
             })
         })
         .await
@@ -511,7 +533,7 @@ impl Control {
                 target_type: "key",
                 target_id: Some(id.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Key(id)),
+                touch: Touch::Deleted(EntityId::Key(id.clone())),
             })
         })
         .await
@@ -526,7 +548,7 @@ impl Control {
     ) -> Result<Committed, ControlError> {
         let (openai, anthropic) = (self.openai, self.anthropic);
         self.commit(actor, move |view| {
-            let model = entity::model(spec)?;
+            let model = entity::model(spec.clone())?;
             check_model_providers(&model, |provider| match provider {
                 DeploymentProvider::OpenAi => openai,
                 DeploymentProvider::Anthropic => anthropic,
@@ -568,7 +590,7 @@ impl Control {
                 target_type: "model",
                 target_id: Some(name.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Model(name)),
+                touch: Touch::Deleted(EntityId::Model(name.clone())),
             })
         })
         .await
@@ -593,7 +615,7 @@ impl Control {
             fields.push("cache_write_per_million");
         }
         self.commit(actor, move |view| {
-            let entry = entity::pricing(view.catalog(), spec)?;
+            let entry = entity::pricing(view.catalog(), spec.clone())?;
             let changes = vec![Change::InsertPricing {
                 provider: entry.provider().as_str().to_owned(),
                 model: entry.model().to_owned(),
@@ -608,7 +630,7 @@ impl Control {
                 action: "pricing.create",
                 target_type: "pricing",
                 target_id: None,
-                fields,
+                fields: fields.clone(),
                 touch: Touch::PricingCreated,
             })
         })
@@ -646,7 +668,7 @@ impl Control {
     async fn commit(
         self: &Arc<Self>,
         actor: Arc<str>,
-        edit: impl FnOnce(&View) -> Result<Edit, ControlError> + Send + 'static,
+        edit: impl Fn(&View) -> Result<Edit, ControlError> + Send + Sync + 'static,
     ) -> Result<Committed, ControlError> {
         let control = Arc::clone(self);
         let change = async move { control.apply(&actor, edit).await };
@@ -658,10 +680,30 @@ impl Control {
     async fn apply(
         &self,
         actor: &str,
-        edit: impl FnOnce(&View) -> Result<Edit, ControlError>,
+        edit: impl Fn(&View) -> Result<Edit, ControlError> + Sync,
     ) -> Result<Committed, ControlError> {
         let _serialized = self.changes.lock().await;
-        let view = self.view();
+        let mut view = self.view();
+        for _ in 0..MAX_ATTEMPTS {
+            match self.try_apply(actor, &view, &edit).await {
+                Err(ControlError::Storage(StorageError::Stale)) => {
+                    // Another node changed the catalog: catch up and
+                    // validate again.
+                    view = self.refresh().await?.unwrap_or_else(|| self.view());
+                }
+                result => return result,
+            }
+        }
+        tracing::info!(actor, "Admin change conflicted with concurrent changes");
+        Err(ControlError::CatalogConflict)
+    }
+
+    async fn try_apply(
+        &self,
+        actor: &str,
+        view: &View,
+        edit: &(impl Fn(&View) -> Result<Edit, ControlError> + Sync),
+    ) -> Result<Committed, ControlError> {
         let Edit {
             catalog,
             changes,
@@ -670,7 +712,7 @@ impl Control {
             target_id,
             fields,
             touch,
-        } = edit(&view)?;
+        } = edit(view)?;
 
         // Build and seed the next snapshot before committing, so that a
         // failure leaves both storage and the live snapshot unchanged.
@@ -692,10 +734,7 @@ impl Control {
             target_id: target_id.clone(),
             fields: fields.iter().map(|&field| field.to_owned()).collect(),
         };
-        let applied = self
-            .storage
-            .run(move |storage| storage.apply(changes, record))
-            .await?;
+        let applied = self.storage.apply(changes, record, view.version).await?;
         let pricing_id = applied.pricing_ids.last().copied();
 
         let mut stamps = view.stamps.clone();
@@ -741,6 +780,7 @@ impl Control {
             snapshot: Arc::clone(&snapshot),
             stamps,
             pricing,
+            version: applied.version,
         });
         self.live.swap(snapshot);
         self.metrics.catalog_swapped();
@@ -759,6 +799,88 @@ impl Control {
             created,
         })
     }
+
+    /// Reloads the catalog if the stored version differs from this node's,
+    /// for changes made on other nodes. `known` is a version the caller has
+    /// seen (a notification's payload); when this node is already at or past
+    /// it, nothing is read. Returns whether the snapshot was swapped.
+    ///
+    /// # Errors
+    /// A storage error, or [`ControlError::Internal`] if the stored catalog
+    /// is invalid; the current snapshot stays in place.
+    pub(crate) async fn reload(
+        &self,
+        trigger: ReloadTrigger,
+        known: Option<i64>,
+    ) -> Result<bool, ControlError> {
+        if let (Some(known), Some(current)) = (known, self.view().version)
+            && known <= current
+        {
+            return Ok(false);
+        }
+        let _serialized = self.changes.lock().await;
+        let reloaded = self.refresh().await?.is_some();
+        if reloaded {
+            self.metrics.catalog_reloaded(trigger);
+        }
+        Ok(reloaded)
+    }
+
+    /// Swaps in the stored catalog if its version differs from the view's.
+    /// The caller holds the change lock. Returns the new view, if any.
+    async fn refresh(&self) -> Result<Option<Arc<View>>, ControlError> {
+        let view = self.view();
+        let version = self.storage.catalog_version().await?;
+        if version.is_none() || version == view.version {
+            return Ok(None);
+        }
+        let loaded = self.storage.load_catalog().await?;
+        let mut stored = rows::load(loaded.rows).map_err(|error| {
+            // The message names the invalid row and field, never a value.
+            tracing::warn!(error = %error, "Stored catalog is invalid; keeping the current one");
+            ControlError::Internal
+        })?;
+        stored.version = loaded.version;
+        let check = check_model_providers_of(&stored.catalog, self.openai, self.anthropic);
+        if !check {
+            tracing::warn!("The stored catalog names a provider that is not enabled on this node");
+        }
+        let (snapshot, fresh) = view
+            .snapshot
+            .rebuild(stored.catalog)
+            .map_err(|_| ControlError::Internal)?;
+        let now = SystemTime::now();
+        if !fresh.is_empty() {
+            seed(&self.storage, snapshot.limiter(), Some(&fresh), now).await?;
+        }
+        let snapshot = Arc::new(snapshot);
+        let next = Arc::new(View {
+            snapshot: Arc::clone(&snapshot),
+            stamps: stored.stamps,
+            pricing: stored.pricing,
+            version: stored.version,
+        });
+        self.live.swap(snapshot);
+        self.metrics.catalog_swapped();
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        tracing::info!(catalog_version = stored.version, "Catalog reloaded");
+        Ok(Some(next))
+    }
+}
+
+/// Whether every alias of `catalog` names an enabled provider.
+fn check_model_providers_of(
+    catalog: &Catalog,
+    openai: ProviderEnablement,
+    anthropic: ProviderEnablement,
+) -> bool {
+    catalog.models().iter().all(|model| {
+        check_model_providers(model, |provider| match provider {
+            DeploymentProvider::OpenAi => openai,
+            DeploymentProvider::Anthropic => anthropic,
+        })
+        .is_ok()
+    })
 }
 
 /// The level fields set on creation, for the audit log.

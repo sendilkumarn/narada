@@ -155,7 +155,7 @@ pub(crate) async fn seed(
         .iter()
         .map(|query| (query.scope.clone(), query.since.map(millis)))
         .collect();
-    let spends = storage.run(move |storage| storage.spend(&request)).await?;
+    let spends = storage.spend(request).await?;
     for (query, spend) in queries.iter().zip(spends) {
         let amount = match query.kind {
             LedgerKind::Budget => spend.cost,
@@ -299,7 +299,7 @@ mod tests {
             input_tokens: 400,
             ..Usage::default()
         });
-        storage.insert_usage(&[event]).unwrap();
+        storage.insert_usage(&[event]).await.unwrap();
         let globex = Scope::Organization(Arc::from("globex"));
         let admission = first
             .limiter()

@@ -29,11 +29,15 @@ opentelemetry-http = { version = "0.33", default-features = false }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 clap = { version = "4.5", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["limit"] }

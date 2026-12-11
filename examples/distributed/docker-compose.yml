@@ -1,0 +1,77 @@
+# Two Narada nodes sharing one PostgreSQL database behind HAProxy, for local
+# evaluation of a distributed deployment. See docs/deployment.md.
+#
+#   export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+#   export NARADA_ADMIN_KEYS="ops:<sha256 from narada keys generate>"
+#   export NARADA_OPENAI_API_KEY=...        # optional: a provider to call
+#   docker compose up --build
+#
+# Inference: http://127.0.0.1:4000 (load balanced, health-checked on /ready).
+# Admin API: http://127.0.0.1:9091 (node a) and http://127.0.0.1:9092 (node b).
+#
+# The database and the nodes talk over a private Compose network without TLS
+# (NARADA_STORAGE_POSTGRES_TLS=disable). Use verify-full against a managed or
+# TLS-enabled database in any other setting.
+
+x-narada: &narada
+  build:
+    context: ../..
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  environment: &narada-environment
+    NARADA_STORAGE_POSTGRES_URL: "postgres://narada:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/narada"
+    NARADA_STORAGE_POSTGRES_TLS: disable
+    NARADA_ADMIN_HOST: 0.0.0.0
+    NARADA_ADMIN_KEYS: "${NARADA_ADMIN_KEYS:?set NARADA_ADMIN_KEYS}"
+    NARADA_OPENAI_API_KEY: "${NARADA_OPENAI_API_KEY:-}"
+    NARADA_ANTHROPIC_API_KEY: "${NARADA_ANTHROPIC_API_KEY:-}"
+    NARADA_CLUSTER_HEARTBEAT_SECONDS: "5"
+    NARADA_CLUSTER_NODE_TTL_SECONDS: "20"
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: narada
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+      POSTGRES_DB: narada
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "narada", "-d", "narada"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  narada-a:
+    <<: *narada
+    environment:
+      <<: *narada-environment
+      NARADA_CLUSTER_NODE_ID: node-a
+    ports:
+      - "127.0.0.1:9091:9090"
+
+  narada-b:
+    <<: *narada
+    environment:
+      <<: *narada-environment
+      NARADA_CLUSTER_NODE_ID: node-b
+    ports:
+      - "127.0.0.1:9092:9090"
+
+  load-balancer:
+    image: haproxy:3.2
+    restart: unless-stopped
+    depends_on:
+      - narada-a
+      - narada-b
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+
+volumes:
+  postgres-data:

@@ -107,7 +107,8 @@ unparsable responses are recorded with unknown usage and cost.
 
 ## Storage and the management API
 
-With `storage.sqlite_path`, Narada keeps its catalog in a SQLite file. The file
+With `storage.sqlite_path`, Narada keeps its catalog in a SQLite file (see
+[PostgreSQL and clusters](#postgresql-and-clusters) for the shared database). The file
 holds organization, team, and key identifiers, key SHA-256 hashes, limits,
 aliases, pricing, usage metadata (identifiers, models, token counts, and
 costs), and audit rows. It holds no key material, provider credentials,
@@ -224,6 +225,33 @@ SQLite file and its backups hold hashes and metadata, not key material,
 provider credentials, or prompts. Protect their files and directories. A user
 who can read the database learns tenant structure, key hashes, and usage; a
 user who can write it can change authorization, so only Narada should.
+
+### PostgreSQL and clusters
+
+With `NARADA_STORAGE_POSTGRES_URL`, the database holds the same data as the
+SQLite file, plus the cluster tables (node ids, versions, and heartbeat
+times). The URL carries database credentials: Narada reads it only from the
+environment, refuses it in TOML, redacts it from `Debug` output, and never
+writes it, its host, or its password to errors or logs (they name the
+variable and keep only SQLSTATE codes). Provide it through a secret store,
+not a committed file, and give Narada's database role only the privileges it
+needs on its own database or schema (it creates its tables on first start).
+Back up PostgreSQL with `pg_dump` and protect the dumps like the SQLite file.
+
+`storage.postgres_tls` defaults to `verify-full`, which verifies the server's
+certificate and host name against the platform root store, as provider TLS
+does. `require` encrypts but accepts any certificate, so an attacker on the
+path can impersonate the server and capture the password; `disable` sends it
+in clear text. Use them only on trusted networks or local sockets. A private
+CA must be in the platform root store for `verify-full`.
+
+Nodes trust each other and the database fully: every node can change the
+catalog, and any principal that can write the database can change
+authorization, limits, and spend for all nodes. Run every node with the same
+configuration and admin keys, keep the database reachable only from Narada
+nodes and operators, and do not let other applications share its role.
+`LISTEN/NOTIFY` payloads carry only catalog versions. Clocks must be
+synchronized (NTP): limit windows and budget periods use each node's clock.
 
 ### Telemetry
 
