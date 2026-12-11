@@ -43,6 +43,8 @@ pub(crate) enum GatewayError {
     /// A plugin with `failure = "deny"` failed.
     #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
     PluginFailed,
+    /// A cluster limit needed the shared store, which failed.
+    LimitsUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +253,12 @@ impl GatewayError {
                 "plugin_failed",
                 "api_error",
                 "A policy plugin failed",
+            ),
+            Self::LimitsUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "limits_unavailable",
+                "api_error",
+                "Limits cannot be checked",
             ),
         }
     }

@@ -66,10 +66,26 @@ usage_queue_capacity = 10000
 # Optional SQLite storage. When set, the database is the source of truth for
 # organizations, models, and pricing: remove those sections from this file and
 # seed the database once with `narada db import`. Unset keeps TOML-only behavior.
+# For several nodes, use PostgreSQL instead of sqlite_path: set the URL in
+# NARADA_STORAGE_POSTGRES_URL (environment only; it holds credentials). The
+# postgres_* settings apply only then.
 # [storage]
 # sqlite_path = "/var/lib/narada/narada.db"
 # usage_retention_days = 90      # 1-36500; unset keeps all usage.
 # usage_queue_capacity = 10000
+# postgres_tls = "verify-full"   # disable | require | verify-full
+# postgres_pool_size = 16        # 1-1024 connections per node.
+# postgres_connect_timeout_seconds = 5
+
+# Cluster settings, accepted only with NARADA_STORAGE_POSTGRES_URL. See
+# docs/deployment.md.
+# [cluster]
+# node_id = "node-a"             # Unset generates one per process.
+# heartbeat_seconds = 5          # 1-60
+# node_ttl_seconds = 20          # At least 3 x heartbeat_seconds, at most 600.
+# catalog_poll_seconds = 10      # 1-3600
+# lease_fraction = 0.05          # 0.001-1.0 of a limit claimed at a time.
+# flush_millis = 1000            # 50-60000
 
 # The admin listener serves the management API, /metrics, and the dashboard,
 # and runs only when at least one admin key is set. Without [storage], the

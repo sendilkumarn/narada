@@ -109,6 +109,10 @@ impl Gateway {
     }
 
     fn with_aliases(limits: Vec<(Scope, Limits)>, deployments: &[&str]) -> Self {
+        Self::with_limiter(Limiter::new(limits), deployments)
+    }
+
+    fn with_limiter(limiter: Limiter, deployments: &[&str]) -> Self {
         let alias = (!deployments.is_empty()).then(|| {
             let deployments: Vec<DeploymentSpec> = deployments
                 .iter()
@@ -123,10 +127,14 @@ impl Gateway {
                 .collect();
             AliasSpec::from(deployments)
         });
-        Self::with_alias(limits, alias)
+        Self::build(limiter, alias)
     }
 
     fn with_alias(limits: Vec<(Scope, Limits)>, alias: Option<AliasSpec>) -> Self {
+        Self::build(Limiter::new(limits), alias)
+    }
+
+    fn build(limiter: Limiter, alias: Option<AliasSpec>) -> Self {
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         probe.set_nonblocking(true).unwrap();
         let address = probe.local_addr().unwrap();
@@ -162,10 +170,7 @@ impl Gateway {
             3,
             meter,
         )
-        .with_limits(
-            Arc::new(Limiter::new(limits)),
-            u32::try_from(DEFAULT_OUTPUT).unwrap(),
-        );
+        .with_limits(Arc::new(limiter), u32::try_from(DEFAULT_OUTPUT).unwrap());
         Self {
             router: routes::router(Readiness::default(), 1 << 16, Some(inference), &metrics),
             upstream,
@@ -878,4 +883,86 @@ async fn tenant_rules_route_by_organization_and_fail_before_admission() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::OK);
+}
+
+/// With cluster limits, requests within allowance the node already claimed
+/// proceed while the shared store fails; requests that need the store fail
+/// closed with `503 limits_unavailable` in both dialects, without upstream
+/// contact; principals without limits are unaffected.
+#[tokio::test]
+async fn cluster_limits_fail_closed_when_the_store_is_unavailable() {
+    use crate::cluster::limits::{
+        BoxFuture, ClusterLimitSettings, SpendSource, StoreError, memory::MemoryDatabase,
+        node::ClusterLimits,
+    };
+
+    struct NoSpend;
+    impl SpendSource for NoSpend {
+        fn spend<'a>(
+            &'a self,
+            queries: &'a [crate::limits::admission::SpendQuery],
+        ) -> BoxFuture<'a, Result<Vec<u128>, StoreError>> {
+            Box::pin(async move { Ok(vec![0; queries.len()]) })
+        }
+    }
+
+    for provider in PROVIDERS {
+        let database = MemoryDatabase::new();
+        let cluster = ClusterLimits::new(
+            database.store("node-a"),
+            Arc::new(NoSpend),
+            ClusterLimitSettings {
+                lease_fraction: 1.0,
+                flush_interval: Duration::from_secs(1),
+                node_ttl: Duration::from_secs(20),
+                heartbeat: Duration::from_secs(5),
+            },
+            Arc::default(),
+        );
+        let gateway = Gateway::with_limiter(
+            Limiter::clustered(
+                vec![
+                    (key("key-a"), requests_per_minute(2)),
+                    (
+                        organization("acme"),
+                        Limits {
+                            max_concurrent_requests: Some(10),
+                            ..Limits::default()
+                        },
+                    ),
+                ],
+                cluster,
+            ),
+            &[],
+        );
+        // The first request claims both requests of the minute.
+        gateway
+            .succeeds(native(provider, KEY_A), &usage(provider, 1, 1))
+            .await;
+        database.set_failing(true);
+        gateway
+            .succeeds(native(provider, KEY_A), &usage(provider, 1, 1))
+            .await;
+        // globex has no limits.
+        gateway
+            .succeeds(native(provider, KEY_D), &usage(provider, 1, 1))
+            .await;
+        // key-a's window needs a new block.
+        let response = timeout(
+            DEADLINE,
+            gateway.router.clone().oneshot(native(provider, KEY_A)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get(header::RETRY_AFTER).is_none());
+        let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_error_body(&bytes, provider, GatewayError::LimitsUnavailable);
+        gateway.assert_not_contacted();
+        // key-c's organization slots were leased whole by the first request.
+        gateway
+            .succeeds(native(provider, KEY_C), &usage(provider, 1, 1))
+            .await;
+    }
 }

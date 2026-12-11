@@ -9,6 +9,14 @@
 //! snapshot in. When storage fails nothing is swapped. Each change runs in
 //! its own task, so a client that disconnects cannot leave a committed
 //! change unswapped.
+//!
+//! With PostgreSQL several nodes share the catalog (Milestone 11, section
+//! 5). A change commits only if the stored catalog version is still the one
+//! this node's catalog was loaded at; otherwise the node reloads, validates
+//! again, and retries, up to [`MAX_ATTEMPTS`] times in all, then reports a
+//! conflict. Changes made on other nodes arrive through [`Control::reload`],
+//! which the catalog watcher (`cluster::catalog`) calls on a notification or
+//! a poll.
 
 pub(crate) mod rows;
 pub(crate) mod snapshot;
@@ -36,7 +44,7 @@ use crate::{
         spec::{KeyPatch, KeySpec, LevelPatch, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     },
     config::{AdminKey, ProviderEnablement},
-    observability::metrics::Metrics,
+    observability::metrics::{Metrics, ReloadTrigger},
     providers::{capabilities::Provider, registry::Registry},
     storage::{
         Storage, StorageError,
@@ -46,9 +54,13 @@ use crate::{
     },
 };
 
+/// Attempts of one change against a catalog that other nodes keep changing.
+const MAX_ATTEMPTS: usize = 3;
+
 /// Receives each audit event once its change has committed, such as the
 /// webhooks. `publish` runs while changes are serialized: it must never
-/// block or wait.
+/// block or wait. Only the node that made a change publishes it; changes
+/// that arrive through [`Control::reload`] are not published again.
 pub(crate) trait AuditPublisher: Send + Sync {
     fn publish(&self, event: &AuditEvent);
 }
@@ -69,6 +81,9 @@ pub(crate) enum ControlError {
     /// A storage failure; nothing was swapped.
     #[error("storage failed")]
     Storage(#[from] StorageError),
+    /// Other nodes changed the catalog during every attempt.
+    #[error("the catalog changed concurrently")]
+    CatalogConflict,
     /// An unexpected failure; nothing was swapped.
     #[error("internal error")]
     Internal,
@@ -121,6 +136,8 @@ pub(crate) struct View {
     snapshot: Arc<Snapshot>,
     stamps: HashMap<EntityId, Stamp>,
     pricing: Vec<PricingRef>,
+    /// The stored catalog version this view was loaded at (PostgreSQL).
+    version: Option<i64>,
 }
 
 impl View {
@@ -137,6 +154,11 @@ impl View {
     /// [`Catalog::pricing`] order.
     pub(crate) fn pricing(&self) -> &[PricingRef] {
         &self.pricing
+    }
+
+    /// The stored catalog version (PostgreSQL only).
+    pub(crate) fn version(&self) -> Option<i64> {
+        self.version
     }
 }
 
@@ -207,6 +229,7 @@ impl Control {
             snapshot: live.load(),
             stamps: stored.stamps,
             pricing: stored.pricing,
+            version: stored.version,
         };
         Self {
             storage,
@@ -247,7 +270,7 @@ impl Control {
             spec.limits.is_some(),
         );
         self.commit(actor, move |view| {
-            let organization = entity::organization(view.catalog(), spec)?;
+            let organization = entity::organization(view.catalog(), spec.clone())?;
             let id = organization.id().to_owned();
             let changes = vec![Change::InsertOrganization {
                 id: id.clone(),
@@ -261,7 +284,7 @@ impl Control {
                 action: "organization.create",
                 target_type: "organization",
                 target_id: Some(id.clone()),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Organization(id)),
             })
         })
@@ -280,7 +303,7 @@ impl Control {
                 .catalog()
                 .organization(&id)
                 .ok_or(ControlError::NotFound)?;
-            let organization = current.patched(patch)?;
+            let organization = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateOrganization {
                 id: id.clone(),
                 spec: json(rows::organization_spec(&organization))?,
@@ -293,8 +316,8 @@ impl Control {
                 action: "organization.update",
                 target_type: "organization",
                 target_id: Some(id.clone()),
-                fields,
-                touch: Touch::Updated(EntityId::Organization(id)),
+                fields: fields.clone(),
+                touch: Touch::Updated(EntityId::Organization(id.clone())),
             })
         })
         .await
@@ -322,7 +345,7 @@ impl Control {
                 target_type: "organization",
                 target_id: Some(id.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Organization(id)),
+                touch: Touch::Deleted(EntityId::Organization(id.clone())),
             })
         })
         .await
@@ -344,7 +367,7 @@ impl Control {
                 .catalog()
                 .organization(&organization)
                 .ok_or(ControlError::NotFound)?;
-            let team = entity::team(parent, spec)?;
+            let team = entity::team(parent, spec.clone())?;
             let id = team.id().to_owned();
             let changes = vec![Change::InsertTeam {
                 organization_id: organization.clone(),
@@ -359,9 +382,9 @@ impl Control {
                 action: "team.create",
                 target_type: "team",
                 target_id: Some(format!("{organization}/{id}")),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Team {
-                    organization,
+                    organization: organization.clone(),
                     team: id,
                 }),
             })
@@ -382,7 +405,7 @@ impl Control {
                 .catalog()
                 .team(&organization, &id)
                 .ok_or(ControlError::NotFound)?;
-            let team = current.patched(patch)?;
+            let team = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateTeam {
                 organization_id: organization.clone(),
                 id: id.clone(),
@@ -396,10 +419,10 @@ impl Control {
                 action: "team.update",
                 target_type: "team",
                 target_id: Some(format!("{organization}/{id}")),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Updated(EntityId::Team {
-                    organization,
-                    team: id,
+                    organization: organization.clone(),
+                    team: id.clone(),
                 }),
             })
         })
@@ -433,8 +456,8 @@ impl Control {
                 target_id: Some(format!("{organization}/{id}")),
                 fields: Vec::new(),
                 touch: Touch::Deleted(EntityId::Team {
-                    organization,
-                    team: id,
+                    organization: organization.clone(),
+                    team: id.clone(),
                 }),
             })
         })
@@ -450,7 +473,7 @@ impl Control {
         team: String,
         spec: KeySpec,
     ) -> Result<Committed, ControlError> {
-        let fields = [
+        let fields: Vec<&str> = [
             ("expires_at", spec.expires_at.is_some()),
             ("disabled", spec.disabled),
             ("routes", spec.routes.is_some()),
@@ -466,7 +489,7 @@ impl Control {
                 .catalog()
                 .team(&organization, &team)
                 .ok_or(ControlError::NotFound)?;
-            let key = entity::key(view.catalog(), parent, spec)?;
+            let key = entity::key(view.catalog(), parent, spec.clone())?;
             if control.admin_keys.contains(key.digest()) {
                 return Err(conflict(DUPLICATE_KEY_HASH));
             }
@@ -486,7 +509,7 @@ impl Control {
                 action: "key.create",
                 target_type: "key",
                 target_id: Some(id.clone()),
-                fields,
+                fields: fields.clone(),
                 touch: Touch::Created(EntityId::Key(id)),
             })
         })
@@ -502,7 +525,7 @@ impl Control {
         let fields = patch.field_names();
         self.commit(actor, move |view| {
             let (_, _, current) = view.catalog().key(&id).ok_or(ControlError::NotFound)?;
-            let key = current.patched(patch)?;
+            let key = current.patched(patch.clone())?;
             let changes = vec![Change::UpdateKey {
                 id: id.clone(),
                 spec: json(rows::key_spec(&key))?,
@@ -515,8 +538,8 @@ impl Control {
                 action: "key.update",
                 target_type: "key",
                 target_id: Some(id.clone()),
-                fields,
-                touch: Touch::Updated(EntityId::Key(id)),
+                fields: fields.clone(),
+                touch: Touch::Updated(EntityId::Key(id.clone())),
             })
         })
         .await
@@ -538,7 +561,7 @@ impl Control {
                 target_type: "key",
                 target_id: Some(id.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Key(id)),
+                touch: Touch::Deleted(EntityId::Key(id.clone())),
             })
         })
         .await
@@ -553,19 +576,9 @@ impl Control {
     ) -> Result<Committed, ControlError> {
         let (providers, enablement) = (self.providers.clone(), Arc::clone(&self.enablement));
         self.commit(actor, move |view| {
-            let model = entity::model(spec, &providers)?;
-            check_model_providers(&model, |provider| {
-                enablement
-                    .iter()
-                    .find(|(known, _)| *known == provider)
-                    .map_or(
-                        ProviderEnablement::Disabled {
-                            missing_settings: "",
-                        },
-                        |(_, enabled)| *enabled,
-                    )
-            })
-            .map_err(|_| conflict("a deployment's provider is not enabled"))?;
+            let model = entity::model(spec.clone(), &providers)?;
+            check_model_providers(&model, |provider| enabled(&enablement, provider))
+                .map_err(|_| conflict("a deployment's provider is not enabled"))?;
             let name = model.name().to_owned();
             let changes = vec![Change::PutModelAlias {
                 name: name.clone(),
@@ -602,7 +615,7 @@ impl Control {
                 target_type: "model",
                 target_id: Some(name.clone()),
                 fields: Vec::new(),
-                touch: Touch::Deleted(EntityId::Model(name)),
+                touch: Touch::Deleted(EntityId::Model(name.clone())),
             })
         })
         .await
@@ -628,7 +641,7 @@ impl Control {
         }
         let providers = self.providers.clone();
         self.commit(actor, move |view| {
-            let entry = entity::pricing(view.catalog(), spec, &providers)?;
+            let entry = entity::pricing(view.catalog(), spec.clone(), &providers)?;
             let changes = vec![Change::InsertPricing {
                 provider: entry.provider().name().to_owned(),
                 model: entry.model().to_owned(),
@@ -643,7 +656,7 @@ impl Control {
                 action: "pricing.create",
                 target_type: "pricing",
                 target_id: None,
-                fields,
+                fields: fields.clone(),
                 touch: Touch::PricingCreated,
             })
         })
@@ -681,7 +694,7 @@ impl Control {
     async fn commit(
         self: &Arc<Self>,
         actor: Arc<str>,
-        edit: impl FnOnce(&View) -> Result<Edit, ControlError> + Send + 'static,
+        edit: impl Fn(&View) -> Result<Edit, ControlError> + Send + Sync + 'static,
     ) -> Result<Committed, ControlError> {
         let control = Arc::clone(self);
         let change = async move { control.apply(&actor, edit).await };
@@ -693,10 +706,30 @@ impl Control {
     async fn apply(
         &self,
         actor: &str,
-        edit: impl FnOnce(&View) -> Result<Edit, ControlError>,
+        edit: impl Fn(&View) -> Result<Edit, ControlError> + Sync,
     ) -> Result<Committed, ControlError> {
         let _serialized = self.changes.lock().await;
-        let view = self.view();
+        let mut view = self.view();
+        for _ in 0..MAX_ATTEMPTS {
+            match self.try_apply(actor, &view, &edit).await {
+                Err(ControlError::Storage(StorageError::Stale)) => {
+                    // Another node changed the catalog: catch up and
+                    // validate again.
+                    view = self.refresh().await?.unwrap_or_else(|| self.view());
+                }
+                result => return result,
+            }
+        }
+        tracing::info!(actor, "Admin change conflicted with concurrent changes");
+        Err(ControlError::CatalogConflict)
+    }
+
+    async fn try_apply(
+        &self,
+        actor: &str,
+        view: &View,
+        edit: &(impl Fn(&View) -> Result<Edit, ControlError> + Sync),
+    ) -> Result<Committed, ControlError> {
         let Edit {
             catalog,
             changes,
@@ -705,7 +738,7 @@ impl Control {
             target_id,
             fields,
             touch,
-        } = edit(&view)?;
+        } = edit(view)?;
 
         // Build and seed the next snapshot before committing, so that a
         // failure leaves both storage and the live snapshot unchanged.
@@ -728,10 +761,7 @@ impl Control {
             fields: fields.iter().map(|&field| field.to_owned()).collect(),
         };
         let audit_fields = self.audit.is_some().then(|| record.fields.clone());
-        let applied = self
-            .storage
-            .run(move |storage| storage.apply(changes, record))
-            .await?;
+        let applied = self.storage.apply(changes, record, view.version).await?;
         let pricing_id = applied.pricing_ids.last().copied();
 
         let mut stamps = view.stamps.clone();
@@ -777,6 +807,7 @@ impl Control {
             snapshot: Arc::clone(&snapshot),
             stamps,
             pricing,
+            version: applied.version,
         });
         self.live.swap(snapshot);
         self.metrics.catalog_swapped();
@@ -809,6 +840,100 @@ impl Control {
             created,
         })
     }
+
+    /// Reloads the catalog if the stored version differs from this node's,
+    /// for changes made on other nodes. `known` is a version the caller has
+    /// seen (a notification's payload); when this node is already at or past
+    /// it, nothing is read. Returns whether the snapshot was swapped.
+    ///
+    /// # Errors
+    /// A storage error, or [`ControlError::Internal`] if the stored catalog
+    /// is invalid; the current snapshot stays in place.
+    pub(crate) async fn reload(
+        &self,
+        trigger: ReloadTrigger,
+        known: Option<i64>,
+    ) -> Result<bool, ControlError> {
+        if let (Some(known), Some(current)) = (known, self.view().version)
+            && known <= current
+        {
+            return Ok(false);
+        }
+        let _serialized = self.changes.lock().await;
+        let reloaded = self.refresh().await?.is_some();
+        if reloaded {
+            self.metrics.catalog_reloaded(trigger);
+        }
+        Ok(reloaded)
+    }
+
+    /// Swaps in the stored catalog if its version differs from the view's.
+    /// The caller holds the change lock. Returns the new view, if any.
+    async fn refresh(&self) -> Result<Option<Arc<View>>, ControlError> {
+        let view = self.view();
+        let version = self.storage.catalog_version().await?;
+        if version.is_none() || version == view.version {
+            return Ok(None);
+        }
+        let loaded = self.storage.load_catalog().await?;
+        let mut stored = rows::load(loaded.rows, &self.providers).map_err(|error| {
+            // The message names the invalid row and field, never a value.
+            tracing::warn!(error = %error, "Stored catalog is invalid; keeping the current one");
+            ControlError::Internal
+        })?;
+        stored.version = loaded.version;
+        if !check_model_providers_of(&stored.catalog, &self.enablement) {
+            tracing::warn!("The stored catalog names a provider that is not enabled on this node");
+        }
+        let (snapshot, fresh) = view
+            .snapshot
+            .rebuild(stored.catalog)
+            .map_err(|_| ControlError::Internal)?;
+        let now = SystemTime::now();
+        if !fresh.is_empty() {
+            seed(&self.storage, snapshot.limiter(), Some(&fresh), now).await?;
+        }
+        let snapshot = Arc::new(snapshot);
+        let next = Arc::new(View {
+            snapshot: Arc::clone(&snapshot),
+            stamps: stored.stamps,
+            pricing: stored.pricing,
+            version: stored.version,
+        });
+        self.live.swap(snapshot);
+        self.metrics.catalog_swapped();
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        tracing::info!(catalog_version = stored.version, "Catalog reloaded");
+        Ok(Some(next))
+    }
+}
+
+/// The enablement of `provider`; a provider that is not configured is
+/// disabled.
+fn enabled(
+    enablement: &[(Provider, ProviderEnablement)],
+    provider: Provider,
+) -> ProviderEnablement {
+    enablement
+        .iter()
+        .find(|(known, _)| *known == provider)
+        .map_or(
+            ProviderEnablement::Disabled {
+                missing_settings: "",
+            },
+            |(_, enabled)| *enabled,
+        )
+}
+
+/// Whether every alias of `catalog` names an enabled provider.
+fn check_model_providers_of(
+    catalog: &Catalog,
+    enablement: &[(Provider, ProviderEnablement)],
+) -> bool {
+    catalog
+        .models()
+        .iter()
+        .all(|model| check_model_providers(model, |provider| enabled(enablement, provider)).is_ok())
 }
 
 /// The level fields set on creation, for the audit log.
@@ -829,18 +954,34 @@ mod tests {
     use std::{sync::Mutex as StdMutex, time::Duration};
 
     use super::*;
-    use crate::{routing::breaker::BreakerSettings, storage::testing::TempDir};
+    use crate::{
+        routing::breaker::BreakerSettings,
+        storage::{Settings, testing::TestDatabase},
+    };
 
     /// Records published events with the newest stored audit row at the
-    /// moment of publishing, which shows the change had committed.
+    /// moment of publishing, which shows the change had committed. Reading
+    /// storage blocks, so tests using it run on a multi-threaded runtime.
     struct Recorder {
         storage: Storage,
         published: StdMutex<Vec<(AuditEvent, Vec<AuditEvent>)>>,
     }
 
+    impl Recorder {
+        fn new(storage: Storage) -> Arc<Self> {
+            Arc::new(Self {
+                storage,
+                published: StdMutex::default(),
+            })
+        }
+    }
+
     impl AuditPublisher for Recorder {
         fn publish(&self, event: &AuditEvent) {
-            let stored = self.storage.audit_page(1, None).unwrap();
+            let stored = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.storage.audit_page(1, None))
+            })
+            .unwrap();
             self.published.lock().unwrap().push((event.clone(), stored));
         }
     }
@@ -849,71 +990,72 @@ mod tests {
         serde_json::from_value(serde_json::json!({"id": id, "routes": ["messages"]})).unwrap()
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audit_events_are_published_only_after_a_commit() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        let stored = rows::load(storage.load_catalog().unwrap(), &Registry::default()).unwrap();
-        let snapshot = Snapshot::build(
-            stored.catalog.clone(),
-            BreakerSettings {
-                failure_threshold: 1,
-                cooldown: Duration::from_secs(1),
-            },
-        )
-        .unwrap();
-        let recorder = Arc::new(Recorder {
-            storage: storage.clone(),
-            published: StdMutex::default(),
-        });
-        let control = Arc::new(
-            Control::new(
-                storage.clone(),
-                Live::swappable(snapshot),
-                stored,
-                AdminKeys::from_tokens(&[]),
-                Registry::default(),
-                |_| ProviderEnablement::Enabled,
-                Arc::new(Metrics::default()),
+        for database in TestDatabase::all().await {
+            let storage = database.open(Settings::default()).await;
+            let loaded = storage.load_catalog().await.unwrap();
+            let mut stored = rows::load(loaded.rows, &Registry::default()).unwrap();
+            stored.version = loaded.version;
+            let snapshot = Snapshot::build(
+                stored.catalog.clone(),
+                BreakerSettings {
+                    failure_threshold: 1,
+                    cooldown: Duration::from_secs(1),
+                },
             )
-            .with_audit_publisher(Arc::clone(&recorder) as Arc<dyn AuditPublisher>),
-        );
-
-        control
-            .create_organization(Arc::from("ops"), organization("acme"))
-            .await
             .unwrap();
-        // Failed changes commit nothing and publish nothing.
-        assert!(matches!(
+            let recorder = Recorder::new(storage.clone());
+            let control = Arc::new(
+                Control::new(
+                    storage.clone(),
+                    Live::swappable(snapshot),
+                    stored,
+                    AdminKeys::from_tokens(&[]),
+                    Registry::default(),
+                    |_| ProviderEnablement::Enabled,
+                    Arc::new(Metrics::default()),
+                )
+                .with_audit_publisher(Arc::clone(&recorder) as Arc<dyn AuditPublisher>),
+            );
+
             control
                 .create_organization(Arc::from("ops"), organization("acme"))
-                .await,
-            Err(ControlError::Entity(_))
-        ));
-        assert!(matches!(
+                .await
+                .unwrap();
+            // Failed changes commit nothing and publish nothing.
+            assert!(matches!(
+                control
+                    .create_organization(Arc::from("ops"), organization("acme"))
+                    .await,
+                Err(ControlError::Entity(_))
+            ));
+            assert!(matches!(
+                control
+                    .delete_organization(Arc::from("ops"), "missing".to_owned())
+                    .await,
+                Err(ControlError::NotFound)
+            ));
             control
-                .delete_organization(Arc::from("ops"), "missing".to_owned())
-                .await,
-            Err(ControlError::NotFound)
-        ));
-        control
-            .delete_organization(Arc::from("ci"), "acme".to_owned())
-            .await
-            .unwrap();
+                .delete_organization(Arc::from("ci"), "acme".to_owned())
+                .await
+                .unwrap();
 
-        let published = recorder.published.lock().unwrap();
-        assert_eq!(published.len(), 2);
-        for (event, stored) in published.iter() {
-            // The event is the stored row, which existed when it was published.
-            assert_eq!(stored.as_slice(), std::slice::from_ref(event));
+            let published = std::mem::take(&mut *recorder.published.lock().unwrap());
+            assert_eq!(published.len(), 2, "{database:?}");
+            for (event, stored) in published.iter() {
+                // The event is the stored row, which existed when it was
+                // published.
+                assert_eq!(stored.as_slice(), std::slice::from_ref(event));
+            }
+            let all = storage.audit_page(10, None).await.unwrap();
+            assert_eq!(all.len(), 2);
+            assert_eq!(published[0].0, all[1]);
+            assert_eq!(published[1].0, all[0]);
+            assert_eq!(published[0].0.action, "organization.create");
+            assert_eq!(published[0].0.target_id, "acme");
+            assert_eq!(published[0].0.fields, ["routes"]);
+            assert_eq!(published[1].0.actor, "ci");
         }
-        let all = storage.audit_page(10, None).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(published[0].0, all[1]);
-        assert_eq!(published[1].0, all[0]);
-        assert_eq!(published[0].0.action, "organization.create");
-        assert_eq!(published[0].0.target_id, "acme");
-        assert_eq!(published[0].0.fields, ["routes"]);
-        assert_eq!(published[1].0.actor, "ci");
     }
 }

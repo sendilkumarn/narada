@@ -50,6 +50,8 @@ pub(crate) struct Stored {
     pub(crate) stamps: HashMap<EntityId, Stamp>,
     /// One per price entry, in [`Catalog::pricing`] order.
     pub(crate) pricing: Vec<PricingRef>,
+    /// The stored catalog version (PostgreSQL only); set by the caller.
+    pub(crate) version: Option<i64>,
 }
 
 const ORGANIZATION_EXPECTED: &str = "a JSON organization without teams";
@@ -210,6 +212,7 @@ pub(crate) fn load(rows: CatalogRows, providers: &Registry) -> Result<Stored, Co
         catalog: Catalog::from_spec_with(spec, "stored ", providers)?,
         stamps,
         pricing,
+        version: None,
     })
 }
 
@@ -363,15 +366,20 @@ output_per_million = "10"
         }
     }
 
-    #[test]
-    fn catalogs_round_trip_through_the_database() {
+    #[tokio::test]
+    async fn catalogs_round_trip_through_the_database() {
         let dir = TempDir::new();
         let storage = dir.open();
         let catalog = toml_catalog();
         storage
             .import(import_rows(&catalog, 7).unwrap(), audit())
+            .await
             .unwrap();
-        let stored = load(storage.load_catalog().unwrap(), &Registry::default()).unwrap();
+        let stored = load(
+            storage.load_catalog().await.unwrap().rows,
+            &Registry::default(),
+        )
+        .unwrap();
 
         // Rows come back ordered by id; the entities are the same.
         let ids: Vec<_> = stored

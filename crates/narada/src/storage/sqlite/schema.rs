@@ -2,7 +2,7 @@
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use super::StorageError;
+use crate::storage::StorageError;
 
 /// Migration `n` (0-based) moves the schema from version `n` to `n + 1`.
 const MIGRATIONS: &[&str] = &[V1, V2];
@@ -159,7 +159,7 @@ pub(super) fn version(connection: &Connection) -> Result<i64, StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{Settings, Storage, testing::TempDir};
+    use crate::storage::{Settings, sqlite::Sqlite, testing::TempDir};
 
     #[test]
     fn version_one_databases_gain_a_null_usage_rule() {
@@ -180,7 +180,7 @@ mod tests {
                 .unwrap();
         }
 
-        let storage = Storage::open(&path, Settings::default()).unwrap();
+        let storage = Sqlite::open(&path, Settings::default()).unwrap();
         assert_eq!(storage.schema_version(), 2);
         let connection = storage.connection();
         let rule: Option<i64> = connection

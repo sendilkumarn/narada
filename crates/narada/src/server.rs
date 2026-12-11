@@ -25,12 +25,21 @@ use crate::{
     admin,
     auth::GatewayKeys,
     catalog::{Catalog, build},
-    config::{Config, CustomProviderConfig, ProviderEnablement, Secret},
+    cluster::{
+        Node, NodeSettings,
+        catalog::CatalogWatcher,
+        limits::{
+            BoxFuture, ClusterLimitSettings, SpendSource, StoreError, node::ClusterLimits,
+            node::LimitFlusher, postgres::PostgresLimitStore,
+        },
+    },
+    config::{Config, CustomProviderConfig, ProviderEnablement, Secret, StorageBackend},
     control::{
         AdminKeys, Control,
         rows::{self, Stored},
         snapshot::{Live, Snapshot, seed},
     },
+    limits::admission::{LedgerKind, SpendQuery},
     metering::sink::{FileSettings, UsageSink, UsageWriter},
     observability::{metrics::Metrics, tracing::Tracing},
     plugins,
@@ -41,7 +50,7 @@ use crate::{
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
     shutdown,
-    storage::{self, Storage, retention::RetentionTask, usage::DatabaseWriter},
+    storage::{self, Storage, postgres, retention::RetentionTask, usage::DatabaseWriter},
     transport::{Transport, TransportSettings},
     webhooks::Webhooks,
 };
@@ -52,7 +61,20 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
     config.check_serve()?;
     let registry = config.provider_registry();
     let metrics = Arc::new(Metrics::new(registry.iter()));
-    let storage = open_storage(&config).await?;
+    let storage = open_storage(&config, &metrics).await?;
+    let node = match &storage {
+        Some(storage) if storage.kind() == StorageBackend::Postgres => {
+            Some(register_node(&config, storage).await?)
+        }
+        _ => None,
+    };
+    let (cluster_limits, flusher) = match (&node, &storage) {
+        (Some(node), Some(storage)) => {
+            let (limits, flusher) = start_cluster_limits(&config, node, storage, &metrics).await?;
+            (Some(limits), Some(flusher))
+        }
+        _ => (None, None),
+    };
     let breaker = BreakerSettings {
         failure_threshold: config.routing.breaker_failure_threshold(),
         cooldown: config.routing.breaker_cooldown(),
@@ -61,19 +83,25 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         Some(storage) => {
             let stored = load_catalog(storage, &registry).await?;
             check_admin_keys(&config, &stored.catalog)?;
-            let snapshot = build_snapshot(&config, stored.catalog.clone(), breaker)?;
+            let snapshot =
+                build_snapshot(&config, stored.catalog.clone(), breaker, cluster_limits)?;
             // Budgets and quotas continue from the usage stored for their
             // current periods.
             seed(storage, snapshot.limiter(), None, SystemTime::now())
                 .await
-                .context("cannot read stored usage from the database at storage.sqlite_path")?;
+                .with_context(|| {
+                    format!(
+                        "cannot read stored usage from the database at {}",
+                        setting(storage)
+                    )
+                })?;
             (snapshot, Some(stored))
         }
         // Provider enablement still reads the TOML catalog, so it is copied.
         None => {
             check_admin_keys(&config, config.catalog())?;
             (
-                build_snapshot(&config, config.catalog().clone(), breaker)?,
+                build_snapshot(&config, config.catalog().clone(), breaker, None)?,
                 None,
             )
         }
@@ -93,9 +121,12 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         _ => None,
     };
 
-    // The snapshot changes while serving only through the admin listener.
+    // The snapshot changes while serving through the admin listener and,
+    // with PostgreSQL, when other nodes change the catalog.
     let (live, control) = match (storage, stored) {
-        (Some(storage), Some(stored)) if !config.admin().keys().is_empty() => {
+        (Some(storage), Some(stored))
+            if !config.admin().keys().is_empty() || storage.kind() == StorageBackend::Postgres =>
+        {
             let live = Live::swappable(snapshot);
             let control = Control::new(
                 storage,
@@ -114,6 +145,20 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         }
         _ => (Live::fixed(snapshot), None),
     };
+    let watcher = match (&control, &node) {
+        (Some(control), Some(_)) => control.storage().postgres().map(|postgres| {
+            CatalogWatcher::spawn(
+                Arc::clone(control),
+                control.storage().clone(),
+                postgres.clone(),
+                config.cluster().catalog_poll(),
+            )
+        }),
+        _ => None,
+    };
+    let heartbeat = node
+        .as_ref()
+        .map(|node| node.spawn_heartbeat(Arc::clone(&metrics)));
     let plugins = plugins::load(
         &config.plugins,
         config.server.max_request_body_bytes,
@@ -129,7 +174,14 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         .await
         .with_context(|| format!("cannot bind HTTP listener to {address}"))?;
     let connections = ConnectionSettings::new(server);
-    let readiness = Readiness::default();
+    // With a cluster, a node whose heartbeats fail is drained.
+    let readiness = match &node {
+        Some(node) => {
+            let node = node.clone();
+            Readiness::default().with_check(move || node.is_live())
+        }
+        None => Readiness::default(),
+    };
     let app = routes::router(
         readiness.clone(),
         server.max_request_body_bytes,
@@ -151,6 +203,7 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         let router = admin::router(admin::Admin {
             keys: AdminKeys::new(config.admin().keys()),
             control,
+            cluster: node.clone(),
             live,
             metrics: Arc::clone(&metrics),
             metrics_public: config.admin().metrics_public(),
@@ -208,44 +261,120 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
             Err(_) => tracing::warn!("Admin shutdown deadline reached"),
         }
     }
-    // No more usage or audit events arrive once both servers have stopped.
+    if let Some(watcher) = watcher {
+        watcher.stop(deadline).await;
+    }
+    // No more usage or audit events arrive once both servers and the catalog
+    // watcher have stopped.
     tokio::join!(
         writers.shutdown(retention, deadline),
         webhooks.shutdown(deadline)
     );
+    // Settled spend and holds are written, and this node's leases and holds
+    // released, before the node leaves the registry.
+    if let Some(flusher) = flusher {
+        match timeout_at(deadline, flusher.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => tracing::warn!("Cluster limits final flush failed"),
+            Err(_) => tracing::warn!("Cluster limits flush deadline reached"),
+        }
+    }
+    if let Some(heartbeat) = heartbeat {
+        heartbeat.shutdown(deadline).await;
+    }
     if let Some(traces) = traces {
         traces.shutdown(deadline).await;
     }
     result.map(drop).context("HTTP server failed")
 }
 
-/// Opens and migrates the database when `storage.sqlite_path` is set.
-async fn open_storage(config: &Config) -> Result<Option<Storage>> {
-    let Some(path) = config.storage().sqlite_path() else {
-        return Ok(None);
-    };
-    let path = path.to_owned();
+/// The setting that names the database, for errors: never the path or URL.
+fn setting(storage: &Storage) -> &'static str {
+    match storage.kind() {
+        StorageBackend::Sqlite => "storage.sqlite_path",
+        StorageBackend::Postgres => crate::config::POSTGRES_URL_ENV,
+    }
+}
+
+/// Opens and migrates the database when storage is configured.
+pub(crate) async fn open_storage(
+    config: &Config,
+    metrics: &Arc<Metrics>,
+) -> Result<Option<Storage>> {
     let settings = storage::Settings {
         usage_queue_capacity: config.storage().usage_queue_capacity(),
         ..storage::Settings::default()
     };
-    // The error names the setting rather than the path.
-    let storage = tokio::task::spawn_blocking(move || Storage::open(&path, settings))
-        .await
-        .context("cannot open the database at storage.sqlite_path")?
-        .context("cannot open the database at storage.sqlite_path")?;
-    tracing::info!(schema_version = storage.schema_version(), "Storage opened");
+    let storage = match config.storage().backend() {
+        None => return Ok(None),
+        Some(StorageBackend::Sqlite) => {
+            let Some(path) = config.storage().sqlite_path() else {
+                return Ok(None);
+            };
+            let path = path.to_owned();
+            // The error names the setting rather than the path.
+            tokio::task::spawn_blocking(move || Storage::open(&path, settings))
+                .await
+                .context("cannot open the database at storage.sqlite_path")?
+                .context("cannot open the database at storage.sqlite_path")?
+        }
+        Some(StorageBackend::Postgres) => {
+            let Some(url) = config.storage().postgres_url() else {
+                return Ok(None);
+            };
+            // The error names the variable rather than the URL or host.
+            Storage::connect(postgres::Settings {
+                url: url.clone(),
+                tls: config.storage().postgres_tls(),
+                pool_size: config.storage().postgres_pool_size(),
+                connect_timeout: config.storage().postgres_connect_timeout(),
+                storage: settings,
+                search_path: None,
+            })
+            .await
+            .context("cannot connect to the database at NARADA_STORAGE_POSTGRES_URL")?
+        }
+    };
+    let storage = storage.with_metrics(Arc::clone(metrics));
+    tracing::info!(
+        backend = match storage.kind() {
+            StorageBackend::Sqlite => "sqlite",
+            StorageBackend::Postgres => "postgres",
+        },
+        schema_version = storage.schema_version(),
+        "Storage opened"
+    );
     Ok(Some(storage))
+}
+
+/// Registers this node in the cluster and sends its first heartbeat.
+async fn register_node(config: &Config, storage: &Storage) -> Result<Node> {
+    let cluster = config.cluster();
+    let node = Node::register(
+        storage,
+        NodeSettings {
+            node_id: cluster.node_id().map(str::to_owned),
+            heartbeat: cluster.heartbeat(),
+            node_ttl: cluster.node_ttl(),
+        },
+    )
+    .await
+    .context("cannot join the cluster")?;
+    tracing::info!(node_id = node.node_id(), "Cluster node registered");
+    Ok(node)
 }
 
 /// Reads and validates the stored catalog, whose deployments and prices
 /// name providers of `registry`.
 async fn load_catalog(storage: &Storage, registry: &Registry) -> Result<Stored> {
-    let rows = storage
-        .run(|storage| storage.load_catalog())
-        .await
-        .context("cannot read the catalog from the database at storage.sqlite_path")?;
-    let stored = rows::load(rows, registry)?;
+    let loaded = storage.load_catalog().await.with_context(|| {
+        format!(
+            "cannot read the catalog from the database at {}",
+            setting(storage)
+        )
+    })?;
+    let mut stored = rows::load(loaded.rows, registry)?;
+    stored.version = loaded.version;
     let catalog = &stored.catalog;
     tracing::info!(
         organizations = catalog.organizations().len(),
@@ -253,6 +382,7 @@ async fn load_catalog(storage: &Storage, registry: &Registry) -> Result<Stored> 
         keys = catalog.keys().count(),
         models = catalog.models().len(),
         pricing_entries = catalog.pricing().len(),
+        catalog_version = stored.version,
         "Catalog loaded"
     );
     Ok(stored)
@@ -280,9 +410,67 @@ fn check_admin_keys(config: &Config, catalog: &Catalog) -> Result<()> {
 
 /// Builds the first snapshot, after checking that every alias names an
 /// enabled provider.
-fn build_snapshot(config: &Config, catalog: Catalog, breaker: BreakerSettings) -> Result<Snapshot> {
+fn build_snapshot(
+    config: &Config,
+    catalog: Catalog,
+    breaker: BreakerSettings,
+    cluster: Option<ClusterLimits>,
+) -> Result<Snapshot> {
     build::check_alias_providers(&catalog, |provider| config.enablement(provider))?;
-    Ok(Snapshot::build(catalog, breaker)?)
+    Ok(Snapshot::build_with(catalog, breaker, cluster)?)
+}
+
+/// Starts this node's share of the cluster-wide limits (Milestone 11,
+/// sections 6 and 7), after the node registered.
+async fn start_cluster_limits(
+    config: &Config,
+    node: &Node,
+    storage: &Storage,
+    metrics: &Arc<Metrics>,
+) -> Result<(ClusterLimits, LimitFlusher)> {
+    let cluster = config.cluster();
+    let settings = ClusterLimitSettings {
+        lease_fraction: cluster.lease_fraction(),
+        flush_interval: cluster.flush_interval(),
+        node_ttl: node.node_ttl(),
+        heartbeat: cluster.heartbeat(),
+    };
+    let store = Arc::new(PostgresLimitStore::new(node.pool().clone(), node.node_id()));
+    let spend = Arc::new(StoredSpend(storage.clone()));
+    ClusterLimits::start(store, spend, settings, Arc::clone(metrics))
+        .await
+        .with_context(|| {
+            format!(
+                "cannot start cluster limits with the database at {}",
+                setting(storage)
+            )
+        })
+}
+
+/// Seeds cluster ledgers from the usage stored for their periods.
+struct StoredSpend(Storage);
+
+impl SpendSource for StoredSpend {
+    fn spend<'a>(
+        &'a self,
+        queries: &'a [SpendQuery],
+    ) -> BoxFuture<'a, Result<Vec<u128>, StoreError>> {
+        Box::pin(async move {
+            let request = queries
+                .iter()
+                .map(|query| (query.scope.clone(), query.since.map(storage::millis)))
+                .collect();
+            let spends = self.0.spend(request).await.map_err(|_| StoreError::Spend)?;
+            Ok(queries
+                .iter()
+                .zip(spends)
+                .map(|(query, spend)| match query.kind {
+                    LedgerKind::Budget => spend.cost,
+                    LedgerKind::Quota => spend.tokens,
+                })
+                .collect())
+        })
+    }
 }
 
 fn log_catalog(snapshot: &Snapshot) {
@@ -358,7 +546,7 @@ fn configure_metering(
         Some(storage) => {
             let (recorder, writer) = storage
                 .spawn_usage_writer()
-                .context("cannot open the database at storage.sqlite_path")?;
+                .with_context(|| format!("cannot open the database at {}", setting(storage)))?;
             let recorder = recorder.with_metrics(Arc::clone(metrics));
             (sink.with_recorder(Arc::new(recorder)), Some(writer))
         }

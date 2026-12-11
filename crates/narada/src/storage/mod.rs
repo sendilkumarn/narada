@@ -1,51 +1,72 @@
-//! Optional SQLite storage: migrations, catalog rows, persisted usage,
-//! spend queries, the audit log, backup, and retention.
+//! Optional storage: the catalog, persisted usage, spend queries, the audit
+//! log, and retention, in SQLite (Milestone 9) or PostgreSQL (Milestone 11).
 //!
-//! See `docs/prompts/009-control-plane.md` and ADR-011.
+//! See `docs/prompts/009-control-plane.md`, `docs/prompts/011-distributed-deployment.md`,
+//! ADR-011, and ADR-013.
 //!
-//! [`Storage`] is a synchronous API over one connection behind a mutex. Async
-//! code calls it through [`Storage::run`], which moves the work to Tokio's
-//! blocking pool, so the runtime never waits on SQLite. Usage events take a
-//! separate path: [`usage::DatabaseRecorder`] queues them without waiting and
-//! a writer inserts them in batches on its own connection, so persisting
-//! usage never contends with management requests for the mutex.
+//! [`Storage`] is a facade over the two backends with the same async API and
+//! the same semantics, so `control`, `admin`, `server`, and the CLI do not
+//! depend on the backend. Backend-specific SQL stays in [`sqlite`] and
+//! [`postgres`]. SQLite work runs on Tokio's blocking pool; PostgreSQL work
+//! runs on a bounded connection pool whose waits and statements are bounded
+//! in time. Failed operations are counted and, for PostgreSQL, logged by
+//! [`observe`].
 
 pub(crate) mod audit;
 pub(crate) mod catalog;
+pub(crate) mod copy;
 mod error;
+pub(crate) mod observe;
+pub(crate) mod postgres;
 pub(crate) mod query;
 pub(crate) mod retention;
-mod schema;
+pub(crate) mod sqlite;
 pub(crate) mod usage;
 
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
-    io,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::Path,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rusqlite::{
-    Connection, OpenFlags,
-    backup::{Backup, StepResult},
-};
-
 pub(crate) use self::error::StorageError;
+use self::{
+    audit::{AuditEvent, AuditRecord},
+    catalog::{Applied, CatalogRows, Change, StoredCatalog},
+    observe::{Observer, Operation},
+    postgres::Postgres,
+    query::{Spend, UsageQuery, UsageSummary},
+    sqlite::Sqlite,
+};
+use crate::{config::StorageBackend, limits::Scope, observability::metrics::Metrics};
 
-/// How long a statement waits for a lock held by another connection.
+/// How long a SQLite statement waits for a lock held by another connection.
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much longer than the pool's connect timeout a PostgreSQL operation
+/// may take: the 10 s statement timeout plus a margin. The statement timeout
+/// is enforced by the server, so a server that stops responding without
+/// closing connections would otherwise hold callers indefinitely.
+const POSTGRES_OPERATION_MARGIN: Duration = Duration::from_secs(15);
+
+/// Bounds one PostgreSQL operation; a timeout is [`StorageError::Unavailable`].
+async fn bounded<T>(
+    postgres: &postgres::Postgres,
+    operation: impl Future<Output = Result<T, StorageError>>,
+) -> Result<T, StorageError> {
+    let limit = postgres.connect_timeout() + POSTGRES_OPERATION_MARGIN;
+    tokio::time::timeout(limit, operation)
+        .await
+        .unwrap_or(Err(StorageError::Unavailable(None)))
+}
 /// The default `storage.usage_queue_capacity`.
 const DEFAULT_USAGE_QUEUE_CAPACITY: usize = 10_000;
-/// Busy or locked backup steps retried before giving up.
-const BACKUP_RETRIES: u32 = 50;
-const BACKUP_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
 /// Storage settings, already validated by configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// How long a statement waits for another connection's lock.
+    /// How long a SQLite statement waits for another connection's lock.
     pub(crate) busy_timeout: Duration,
     /// Usage events that may wait for the database writer.
     pub(crate) usage_queue_capacity: usize,
@@ -60,222 +81,370 @@ impl Default for Settings {
     }
 }
 
-/// An open, migrated database. Cheap to clone; clones share the connection.
+/// An open, migrated database. Cheap to clone; clones share connections.
 #[derive(Clone)]
 pub(crate) struct Storage {
-    inner: Arc<Inner>,
+    backend: Backend,
+    observer: Arc<Observer>,
 }
 
-struct Inner {
-    connection: Mutex<Connection>,
-    /// Used only to open the usage writer's connection; never displayed.
-    path: PathBuf,
-    settings: Settings,
-    schema_version: u32,
+#[derive(Clone)]
+enum Backend {
+    Sqlite(Sqlite),
+    Postgres(Postgres),
 }
 
 impl fmt::Debug for Storage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Leave the path out so that debug output cannot reveal it.
+        // Leave the path and URL out so that debug output cannot reveal them.
         formatter
             .debug_struct("Storage")
-            .field("schema_version", &self.inner.schema_version)
+            .field("backend", &self.kind())
+            .field("schema_version", &self.schema_version())
             .finish_non_exhaustive()
     }
 }
 
 impl Storage {
-    /// Opens the database at `path`, creating it if missing, and applies
-    /// pending migrations.
-    ///
-    /// A new file is created with mode `0600` on Unix (checked after
-    /// creation); the parent directory must exist. Existing files are opened
-    /// as they are. The connection uses WAL, foreign keys, the busy timeout,
-    /// and `synchronous = NORMAL`. Blocking: call at startup or through
-    /// [`Storage::run`].
+    /// Opens the SQLite database at `path`, creating it if missing, and
+    /// applies pending migrations. Blocking; see [`Sqlite::open`].
     ///
     /// # Errors
-    /// [`StorageError::File`] if the file cannot be created or opened,
-    /// [`StorageError::Permissions`] if a new file is not owner-only,
-    /// [`StorageError::NewerSchema`] or [`StorageError::Unsupported`] for a
-    /// database this binary cannot use, or a database error.
+    /// The errors of [`Sqlite::open`].
     pub(crate) fn open(path: &Path, settings: Settings) -> Result<Self, StorageError> {
-        create_owner_only(path)?;
-        let mut connection = connect(path, settings)?;
-        let schema_version = schema::migrate(&mut connection)?;
-        Ok(Self {
-            inner: Arc::new(Inner {
-                connection: Mutex::new(connection),
-                path: path.to_owned(),
-                settings,
-                schema_version,
-            }),
-        })
+        Ok(Self::from_backend(Backend::Sqlite(Sqlite::open(
+            path, settings,
+        )?)))
     }
 
-    /// The schema version of the open database (always [`schema::SCHEMA_VERSION`]).
+    /// Connects to PostgreSQL and applies pending migrations.
+    ///
+    /// # Errors
+    /// The errors of [`Postgres::connect`].
+    pub(crate) async fn connect(settings: postgres::Settings) -> Result<Self, StorageError> {
+        Ok(Self::from_backend(Backend::Postgres(
+            Postgres::connect(settings).await?,
+        )))
+    }
+
+    fn from_backend(backend: Backend) -> Self {
+        let kind = match &backend {
+            Backend::Sqlite(_) => StorageBackend::Sqlite,
+            Backend::Postgres(_) => StorageBackend::Postgres,
+        };
+        Self {
+            backend,
+            observer: Arc::new(Observer::new(kind, None)),
+        }
+    }
+
+    /// Counts failed operations in `metrics`.
+    pub(crate) fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.observer = Arc::new(Observer::new(self.kind(), Some(metrics)));
+        self
+    }
+
+    pub(crate) fn kind(&self) -> StorageBackend {
+        match &self.backend {
+            Backend::Sqlite(_) => StorageBackend::Sqlite,
+            Backend::Postgres(_) => StorageBackend::Postgres,
+        }
+    }
+
+    /// The schema version of the open database.
     pub(crate) fn schema_version(&self) -> u32 {
-        self.inner.schema_version
+        match &self.backend {
+            Backend::Sqlite(sqlite) => sqlite.schema_version(),
+            Backend::Postgres(postgres) => postgres.schema_version(),
+        }
     }
 
     pub(crate) fn settings(&self) -> Settings {
-        self.inner.settings
+        match &self.backend {
+            Backend::Sqlite(sqlite) => sqlite.settings(),
+            Backend::Postgres(postgres) => postgres.settings(),
+        }
     }
 
-    /// Runs blocking storage work on Tokio's blocking pool and waits for it
-    /// without blocking the runtime. Every async caller goes through here.
-    ///
-    /// # Errors
-    /// The work's error, or [`StorageError::Task`] if it panicked or the
-    /// runtime is shutting down.
-    pub(crate) async fn run<T, F>(&self, work: F) -> Result<T, StorageError>
-    where
-        F: FnOnce(&Self) -> Result<T, StorageError> + Send + 'static,
-        T: Send + 'static,
-    {
-        let storage = self.clone();
-        tokio::task::spawn_blocking(move || work(&storage))
-            .await
-            .map_err(|_| StorageError::Task)?
+    /// The SQLite backend, for tests that reach behind the facade.
+    #[cfg(test)]
+    pub(crate) fn sqlite(&self) -> Option<&Sqlite> {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => Some(sqlite),
+            Backend::Postgres(_) => None,
+        }
     }
 
-    /// Writes a consistent copy of the database to `destination` with
-    /// SQLite's online backup, creating it with mode `0600` on Unix. The copy
-    /// opens with [`Storage::open`]. Blocking. A failed backup removes the
-    /// partial copy.
-    ///
-    /// # Errors
-    /// [`StorageError::DestinationExists`] if `destination` exists (it is
-    /// never overwritten), [`StorageError::File`] if it cannot be created, or
-    /// a database error.
-    pub(crate) fn backup_to(&self, destination: &Path) -> Result<(), StorageError> {
-        let file = match new_owner_only(destination) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(StorageError::DestinationExists);
-            }
-            Err(error) => return Err(StorageError::File(error)),
-        };
-        let result = check_owner_only(&file).and_then(|()| {
-            drop(file);
-            self.copy_to(destination)
-        });
-        if result.is_err() {
-            fs::remove_file(destination).ok();
+    /// The PostgreSQL backend, for the cluster.
+    pub(crate) fn postgres(&self) -> Option<&Postgres> {
+        match &self.backend {
+            Backend::Postgres(postgres) => Some(postgres),
+            Backend::Sqlite(_) => None,
+        }
+    }
+
+    /// Counts `error` and, for PostgreSQL, logs it (rate-limited).
+    pub(crate) fn report(&self, operation: Operation, error: &StorageError) {
+        self.observer.report(operation, error);
+    }
+
+    /// Reports the error of `result`, if any, and returns it unchanged.
+    fn observed<T>(
+        &self,
+        operation: Operation,
+        result: Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        if let Err(error) = &result {
+            self.report(operation, error);
         }
         result
     }
 
-    fn copy_to(&self, destination: &Path) -> Result<(), StorageError> {
-        let mut target = Connection::open_with_flags(destination, open_flags())?;
-        let source = self.connection();
-        let backup = Backup::new(&source, &mut target)?;
-        let mut retries = 0;
-        loop {
-            // A negative page count copies everything in one step, under one
-            // read transaction, so the copy is consistent.
-            match backup.step(-1)? {
-                StepResult::Done => return Ok(()),
-                StepResult::More => {}
-                StepResult::Busy | StepResult::Locked => {
-                    retries += 1;
-                    if retries > BACKUP_RETRIES {
-                        return Err(StorageError::Database(None));
-                    }
-                    std::thread::sleep(BACKUP_RETRY_PAUSE);
-                }
-                _ => return Err(StorageError::Database(None)),
-            }
-        }
-    }
-
-    /// Opens another connection to the same database, for the usage writer.
-    fn connect_again(&self) -> Result<Connection, StorageError> {
-        let connection = connect(&self.inner.path, self.inner.settings)?;
-        if schema::version(&connection)? != i64::from(self.inner.schema_version) {
-            return Err(StorageError::Unsupported);
-        }
-        Ok(connection)
-    }
-
-    /// The shared connection. A panic while it was held rolled back any open
-    /// transaction (the guard's drop), so a poisoned lock is still usable.
-    fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.inner
-            .connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-fn open_flags() -> OpenFlags {
-    // No `SQLITE_OPEN_CREATE`: files are created by `create_owner_only` with
-    // the right mode, never by SQLite. No URI parsing of the path either.
-    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
-}
-
-fn connect(path: &Path, settings: Settings) -> Result<Connection, StorageError> {
-    let connection = Connection::open_with_flags(path, open_flags())?;
-    connection.busy_timeout(settings.busy_timeout)?;
-    let mode: String =
-        connection.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(StorageError::Unsupported);
-    }
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
-    connection.pragma_update(None, "foreign_keys", true)?;
-    let foreign_keys: bool =
-        connection.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
-    if !foreign_keys {
-        return Err(StorageError::Unsupported);
-    }
-    Ok(connection)
-}
-
-/// Creates an empty owner-only file at `path` unless one exists. SQLite
-/// gives its `-wal` and `-shm` files the database file's permissions.
-fn create_owner_only(path: &Path) -> Result<(), StorageError> {
-    match new_owner_only(path) {
-        Ok(file) => {
-            let checked = check_owner_only(&file);
-            if checked.is_err() {
-                drop(file);
-                fs::remove_file(path).ok();
-            }
-            checked
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(StorageError::File(error)),
-    }
-}
-
-fn new_owner_only(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)
-}
-
-/// Checks that a file this module created is owner-only (`0600`); the
-/// process umask can only remove bits from the requested mode.
-fn check_owner_only(file: &File) -> Result<(), StorageError> {
-    #[cfg(unix)]
+    /// Runs blocking SQLite work on Tokio's blocking pool.
+    async fn blocking<T, F>(sqlite: &Sqlite, work: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&Sqlite) -> Result<T, StorageError> + Send + 'static,
+        T: Send + 'static,
     {
-        use std::os::unix::fs::PermissionsExt;
+        let sqlite = sqlite.clone();
+        tokio::task::spawn_blocking(move || work(&sqlite))
+            .await
+            .map_err(|_| StorageError::Task)?
+    }
 
-        let mode = file
-            .metadata()
-            .map_err(StorageError::File)?
-            .permissions()
-            .mode();
-        if mode & 0o777 != 0o600 {
-            return Err(StorageError::Permissions);
+    /// Every catalog row, and with PostgreSQL the catalog version, read
+    /// consistently.
+    ///
+    /// # Errors
+    /// A database error.
+    pub(crate) async fn load_catalog(&self) -> Result<StoredCatalog, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, |sqlite| {
+                    Ok(StoredCatalog {
+                        rows: sqlite.load_catalog()?,
+                        version: None,
+                    })
+                })
+                .await
+            }
+            Backend::Postgres(postgres) => bounded(postgres, postgres.load_catalog()).await,
+        };
+        self.observed(Operation::LoadCatalog, result)
+    }
+
+    /// The stored catalog version; `None` with SQLite, which has one writer.
+    ///
+    /// # Errors
+    /// A database error.
+    pub(crate) async fn catalog_version(&self) -> Result<Option<i64>, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(_) => Ok(None),
+            Backend::Postgres(postgres) => bounded(postgres, postgres.catalog_version())
+                .await
+                .map(Some),
+        };
+        self.observed(Operation::CatalogVersion, result)
+    }
+
+    /// Whether the catalog has no rows at all.
+    ///
+    /// # Errors
+    /// A database error.
+    pub(crate) async fn catalog_is_empty(&self) -> Result<bool, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => Self::blocking(sqlite, Sqlite::catalog_is_empty).await,
+            Backend::Postgres(postgres) => bounded(postgres, postgres.catalog_is_empty()).await,
+        };
+        self.observed(Operation::LoadCatalog, result)
+    }
+
+    /// Applies `changes` and appends `audit` in one transaction: either all
+    /// of them commit or none does. With PostgreSQL the change commits only
+    /// if the stored catalog version still equals `expected_version` (when
+    /// given), then increments it and notifies other nodes.
+    ///
+    /// # Errors
+    /// [`StorageError::Stale`] when the version moved on,
+    /// [`StorageError::Conflict`] for a duplicate id or hash, or deleting a
+    /// row that others still reference; [`StorageError::NotFound`] when an
+    /// update or delete matches no row, or an insert names a missing parent;
+    /// [`StorageError::Invalid`] for a spec that is not JSON or an audit
+    /// record without a target; or a database error.
+    pub(crate) async fn apply(
+        &self,
+        changes: Vec<Change>,
+        audit: AuditRecord,
+        expected_version: Option<i64>,
+    ) -> Result<Applied, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| sqlite.apply(changes, audit)).await
+            }
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.apply(&changes, &audit, expected_version)).await
+            }
+        };
+        self.observed(Operation::ApplyChange, result)
+    }
+
+    /// Copies `rows` into an empty catalog and appends `audit`, in one
+    /// transaction. Rows keep their own timestamps and pricing ids.
+    ///
+    /// # Errors
+    /// [`StorageError::Conflict`] if the catalog already has rows or `rows`
+    /// contains duplicates, [`StorageError::NotFound`] for a row whose parent
+    /// is missing, or the errors of [`Storage::apply`].
+    pub(crate) async fn import(
+        &self,
+        rows: CatalogRows,
+        audit: AuditRecord,
+    ) -> Result<i64, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| sqlite.import(rows, audit)).await
+            }
+            Backend::Postgres(postgres) => postgres.import(&rows, &audit).await,
+        };
+        self.observed(Operation::Import, result)
+    }
+
+    /// Audit events newest first: at most `limit` (1–500) with ids below
+    /// `before`, if given.
+    ///
+    /// # Errors
+    /// [`StorageError::Invalid`] for a limit outside 1–500,
+    /// [`StorageError::InvalidData`] for an unreadable stored row, or a
+    /// database error.
+    pub(crate) async fn audit_page(
+        &self,
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<AuditEvent>, StorageError> {
+        if !(1..=audit::MAX_PAGE).contains(&limit) {
+            return Err(StorageError::Invalid);
+        }
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| sqlite.audit_page(limit, before)).await
+            }
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.audit_page(limit, before)).await
+            }
+        };
+        self.observed(Operation::AuditPage, result)
+    }
+
+    /// Aggregates usage per group.
+    ///
+    /// # Errors
+    /// [`StorageError::Invalid`] unless `from_ms < to_ms`,
+    /// [`StorageError::InvalidData`] for a negative stored counter, or a
+    /// database error.
+    pub(crate) async fn usage_summary(
+        &self,
+        query: UsageQuery,
+    ) -> Result<UsageSummary, StorageError> {
+        if query.from_ms >= query.to_ms {
+            return Err(StorageError::Invalid);
+        }
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| sqlite.usage_summary(&query)).await
+            }
+            Backend::Postgres(postgres) => bounded(postgres, postgres.usage_summary(&query)).await,
+        };
+        self.observed(Operation::UsageSummary, result)
+    }
+
+    /// The stored spend of each scope, in order, over events at or after its
+    /// `since` (all events when `None`), read consistently.
+    ///
+    /// # Errors
+    /// [`StorageError::InvalidData`] for a negative stored counter, or a
+    /// database error.
+    pub(crate) async fn spend(
+        &self,
+        scopes: Vec<(Scope, Option<i64>)>,
+    ) -> Result<Vec<Spend>, StorageError> {
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| sqlite.spend(&scopes)).await
+            }
+            Backend::Postgres(postgres) => bounded(postgres, postgres.spend(&scopes)).await,
+        };
+        self.observed(Operation::Spend, result)
+    }
+
+    /// Deletes usage events with `timestamp < before_ms`, at most
+    /// `batch_size` per statement, and returns how many were deleted. With
+    /// PostgreSQL only one node prunes at a time; the others delete nothing.
+    ///
+    /// # Errors
+    /// [`StorageError::Invalid`] for a zero batch size, or a database error
+    /// (earlier batches stay deleted).
+    pub(crate) async fn prune_usage(
+        &self,
+        before_ms: i64,
+        batch_size: usize,
+    ) -> Result<usize, StorageError> {
+        if batch_size == 0 {
+            return Err(StorageError::Invalid);
+        }
+        let result = match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                Self::blocking(sqlite, move |sqlite| {
+                    sqlite.prune_usage(before_ms, batch_size)
+                })
+                .await
+            }
+            Backend::Postgres(postgres) => {
+                bounded(postgres, postgres.prune_usage(before_ms, batch_size)).await
+            }
+        };
+        self.observed(Operation::Retention, result)
+    }
+
+    /// Inserts `events` in one transaction, ignoring stored attempt ids.
+    #[cfg(test)]
+    pub(crate) async fn insert_usage(
+        &self,
+        events: &[crate::metering::event::UsageEvent],
+    ) -> Result<usize, StorageError> {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                let events = events.to_vec();
+                Self::blocking(sqlite, move |sqlite| sqlite.insert_usage(&events)).await
+            }
+            Backend::Postgres(postgres) => {
+                let records: Vec<_> = events.iter().map(usage::UsageRecord::from).collect();
+                bounded(postgres, postgres.insert_usage(&records)).await
+            }
         }
     }
-    #[cfg(not(unix))]
-    let _ = file;
-    Ok(())
+
+    /// The number of stored usage events.
+    #[cfg(test)]
+    pub(crate) async fn usage_count(&self) -> u64 {
+        match &self.backend {
+            Backend::Sqlite(sqlite) => {
+                let count: i64 = sqlite
+                    .connection()
+                    .query_row("SELECT count(*) FROM usage_events", [], |row| row.get(0))
+                    .unwrap();
+                u64::try_from(count).unwrap()
+            }
+            Backend::Postgres(postgres) => {
+                let client = postgres.client().await.unwrap();
+                let count: i64 = client
+                    .query_one("SELECT count(*) FROM usage_events", &[])
+                    .await
+                    .unwrap()
+                    .get(0);
+                u64::try_from(count).unwrap()
+            }
+        }
+    }
 }
 
 /// Milliseconds since the Unix epoch; earlier times count as the epoch and
@@ -287,16 +456,20 @@ pub(crate) fn millis(time: SystemTime) -> i64 {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! Per-test temporary databases.
+    //! Per-test temporary databases: SQLite files, and PostgreSQL schemas
+    //! when `NARADA_TEST_POSTGRES_URL` is set.
 
-    use std::{fs, path::PathBuf};
+    use std::{fmt, fs, path::PathBuf};
 
     use uuid::Uuid;
 
-    use super::{Settings, Storage};
+    use super::{Settings, Storage, postgres, sqlite::Sqlite};
+    use crate::config::{PostgresTls, Secret};
 
     /// A path segment that must never appear in errors or logs.
     pub(crate) const PATH_SENTINEL: &str = "storage-path-sentinel";
+    /// The variable naming a throwaway PostgreSQL database for tests.
+    pub(crate) const POSTGRES_URL_VARIABLE: &str = "NARADA_TEST_POSTGRES_URL";
 
     /// A unique directory under the system temporary directory, removed on drop.
     pub(crate) struct TempDir(pub(crate) PathBuf);
@@ -312,14 +485,170 @@ pub(crate) mod testing {
             self.0.join(format!("{PATH_SENTINEL}-{name}.db"))
         }
 
+        /// The SQLite database `narada` in this directory, behind the facade.
         pub(crate) fn open(&self) -> Storage {
             Storage::open(&self.file("narada"), Settings::default()).unwrap()
+        }
+
+        /// The SQLite database `narada` in this directory.
+        pub(crate) fn sqlite(&self) -> Sqlite {
+            Sqlite::open(&self.file("narada"), Settings::default()).unwrap()
         }
     }
 
     impl Drop for TempDir {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    /// The test PostgreSQL URL, or `None` (with a printed notice) to skip.
+    pub(crate) fn postgres_url() -> Option<String> {
+        match std::env::var(POSTGRES_URL_VARIABLE) {
+            Ok(url) if !url.is_empty() => Some(url),
+            _ => {
+                eprintln!("skipping PostgreSQL tests: {POSTGRES_URL_VARIABLE} is not set");
+                None
+            }
+        }
+    }
+
+    /// A PostgreSQL schema of its own, dropped with everything in it on
+    /// drop. Every connection of the test sets its `search_path` to it.
+    pub(crate) struct Schema {
+        url: String,
+        name: String,
+    }
+
+    impl Schema {
+        /// Creates a new schema, or `None` when PostgreSQL tests are skipped.
+        pub(crate) async fn create() -> Option<Self> {
+            let url = postgres_url()?;
+            let name = format!("narada_test_{}", Uuid::new_v4().simple());
+            let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            let task = tokio::spawn(connection);
+            client
+                .batch_execute(&format!("CREATE SCHEMA {name}"))
+                .await
+                .unwrap();
+            drop(client);
+            task.await.ok();
+            Some(Self { url, name })
+        }
+
+        pub(crate) fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// Settings that connect to this schema without TLS.
+        pub(crate) fn settings(&self, storage: Settings) -> postgres::Settings {
+            postgres::Settings {
+                url: Secret::new(self.url.clone()),
+                tls: PostgresTls::Disable,
+                pool_size: 4,
+                connect_timeout: std::time::Duration::from_secs(5),
+                storage,
+                search_path: Some(self.name.clone()),
+            }
+        }
+
+        /// Connects and migrates.
+        pub(crate) async fn open(&self, storage: Settings) -> Storage {
+            Storage::connect(self.settings(storage)).await.unwrap()
+        }
+    }
+
+    impl Drop for Schema {
+        fn drop(&mut self) {
+            // Drop may run inside a runtime, so the cleanup gets a thread and
+            // a runtime of its own.
+            // Sessions of the test may still hold locks (a transaction's
+            // rollback is sent asynchronously and this thread blocks the
+            // test's runtime), so they are ended first.
+            let url = self.url.clone();
+            let statement = format!(
+                "SET lock_timeout = '10s'; \
+                 SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE application_name = '{name}' AND pid <> pg_backend_pid(); \
+                 DROP SCHEMA IF EXISTS {name} CASCADE",
+                name = self.name
+            );
+            std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    if let Ok((client, connection)) =
+                        tokio_postgres::connect(&url, tokio_postgres::NoTls).await
+                    {
+                        let task = tokio::spawn(connection);
+                        client.batch_execute(&statement).await.ok();
+                        drop(client);
+                        task.await.ok();
+                    }
+                });
+            })
+            .join()
+            .ok();
+        }
+    }
+
+    /// A database for a backend-independent test.
+    pub(crate) enum TestDatabase {
+        Sqlite(TempDir),
+        Postgres(Schema),
+    }
+
+    impl fmt::Debug for TestDatabase {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(match self {
+                Self::Sqlite(_) => "sqlite",
+                Self::Postgres(_) => "postgres",
+            })
+        }
+    }
+
+    impl TestDatabase {
+        /// A SQLite database and, when configured, a PostgreSQL schema.
+        pub(crate) async fn all() -> Vec<Self> {
+            let mut all = vec![Self::Sqlite(TempDir::new())];
+            if let Some(schema) = Schema::create().await {
+                all.push(Self::Postgres(schema));
+            }
+            all
+        }
+
+        pub(crate) async fn open(&self, settings: Settings) -> Storage {
+            match self {
+                Self::Sqlite(dir) => Storage::open(&dir.file("narada"), settings).unwrap(),
+                Self::Postgres(schema) => schema.open(settings).await,
+            }
+        }
+
+        /// Runs `sql` directly on the backend, behind the facade's back.
+        pub(crate) async fn execute(&self, storage: &Storage, sql: &str) {
+            match self {
+                Self::Sqlite(_) => storage
+                    .sqlite()
+                    .unwrap()
+                    .connection()
+                    .execute_batch(sql)
+                    .unwrap(),
+                Self::Postgres(_) => storage
+                    .postgres()
+                    .unwrap()
+                    .client()
+                    .await
+                    .unwrap()
+                    .batch_execute(sql)
+                    .await
+                    .unwrap(),
+            }
         }
     }
 
@@ -337,218 +666,4 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::error::Error as _;
-
-    use super::{testing::*, *};
-
-    #[test]
-    fn opening_creates_and_migrates_an_empty_database() {
-        let dir = TempDir::new();
-        let path = dir.file("new");
-        let storage = Storage::open(&path, Settings::default()).unwrap();
-        assert_eq!(storage.schema_version(), schema::SCHEMA_VERSION);
-
-        let connection = storage.connection();
-        assert_eq!(schema::version(&connection).unwrap(), 2);
-        let mode: String = connection
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .unwrap();
-        assert_eq!(mode, "wal");
-        let synchronous: i64 = connection
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
-        assert_eq!(synchronous, 1);
-        let tables: Vec<String> = connection
-            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(
-            tables,
-            [
-                "audit_events",
-                "model_aliases",
-                "organizations",
-                "pricing",
-                "sqlite_sequence",
-                "teams",
-                "usage_events",
-                "virtual_keys",
-            ]
-        );
-    }
-
-    #[test]
-    fn reopening_is_idempotent_and_keeps_data() {
-        let dir = TempDir::new();
-        let path = dir.file("reopen");
-        let storage = Storage::open(&path, Settings::default()).unwrap();
-        storage
-            .connection()
-            .execute("INSERT INTO organizations VALUES ('acme', '{}', 1, 1)", [])
-            .unwrap();
-        drop(storage);
-
-        let storage = Storage::open(&path, Settings::default()).unwrap();
-        assert_eq!(storage.schema_version(), schema::SCHEMA_VERSION);
-        let count: i64 = storage
-            .connection()
-            .query_row("SELECT count(*) FROM organizations", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn newer_schema_versions_are_refused() {
-        let dir = TempDir::new();
-        let path = dir.file("newer");
-        drop(Storage::open(&path, Settings::default()).unwrap());
-        let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 3).unwrap();
-        drop(connection);
-
-        let error = Storage::open(&path, Settings::default()).unwrap_err();
-        assert!(matches!(
-            error,
-            StorageError::NewerSchema {
-                found: 3,
-                supported: 2
-            }
-        ));
-        assert_eq!(
-            error.to_string(),
-            "database schema version 3 is newer than the supported version 2"
-        );
-    }
-
-    #[test]
-    fn foreign_databases_are_refused() {
-        let dir = TempDir::new();
-        let path = dir.file("foreign");
-        let connection = Connection::open(&path).unwrap();
-        connection.execute_batch("CREATE TABLE other (x)").unwrap();
-        drop(connection);
-        assert!(matches!(
-            Storage::open(&path, Settings::default()),
-            Err(StorageError::Unsupported)
-        ));
-
-        let path = dir.file("garbage");
-        fs::write(&path, vec![0x5a; 8192]).unwrap();
-        assert!(matches!(
-            Storage::open(&path, Settings::default()),
-            Err(StorageError::Unsupported)
-        ));
-    }
-
-    #[test]
-    fn a_missing_parent_directory_fails_without_the_path() {
-        let dir = TempDir::new();
-        let path = dir.0.join(PATH_SENTINEL).join("narada.db");
-        let error = Storage::open(&path, Settings::default()).unwrap_err();
-        let StorageError::File(source) = &error else {
-            panic!("unexpected error {error:?}");
-        };
-        assert_eq!(source.kind(), io::ErrorKind::NotFound);
-        assert!(!error_chain(&error).contains(PATH_SENTINEL));
-        assert!(error.source().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn database_files_are_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = TempDir::new();
-        let storage = dir.open();
-        storage
-            .connection()
-            .execute("INSERT INTO model_aliases VALUES ('m', '{}', 1, 1)", [])
-            .unwrap();
-        let mut files = 0;
-        for entry in fs::read_dir(&dir.0).unwrap() {
-            let metadata = entry.unwrap().metadata().unwrap();
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-            files += 1;
-        }
-        // The database, its WAL, and its shared-memory index.
-        assert_eq!(files, 3);
-    }
-
-    #[test]
-    fn backups_round_trip_and_never_overwrite() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        storage
-            .connection()
-            .execute("INSERT INTO organizations VALUES ('acme', '{}', 1, 2)", [])
-            .unwrap();
-
-        let destination = dir.file("backup");
-        storage.backup_to(&destination).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&destination).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-
-        // Overwriting is refused and leaves the existing copy intact.
-        let error = storage.backup_to(&destination).unwrap_err();
-        assert!(matches!(error, StorageError::DestinationExists));
-        assert!(!error_chain(&error).contains(PATH_SENTINEL));
-
-        drop(storage);
-        let copy = Storage::open(&destination, Settings::default()).unwrap();
-        let row: (String, i64) = copy
-            .connection()
-            .query_row("SELECT id, updated_at FROM organizations", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(row, ("acme".to_owned(), 2));
-    }
-
-    #[test]
-    fn a_backup_into_a_missing_directory_fails_without_the_path() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        let error = storage
-            .backup_to(&dir.0.join(PATH_SENTINEL).join("copy.db"))
-            .unwrap_err();
-        assert!(matches!(error, StorageError::File(_)));
-        assert!(!error_chain(&error).contains(PATH_SENTINEL));
-    }
-
-    #[tokio::test]
-    async fn run_moves_work_off_the_runtime() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        let version = storage
-            .run(|storage| schema::version(&storage.connection()))
-            .await
-            .unwrap();
-        assert_eq!(version, 2);
-        let error = storage
-            .run(|_| -> Result<(), StorageError> { panic!("boom") })
-            .await
-            .unwrap_err();
-        assert!(matches!(error, StorageError::Task));
-    }
-
-    #[test]
-    fn millis_saturates() {
-        assert_eq!(millis(UNIX_EPOCH), 0);
-        assert_eq!(millis(UNIX_EPOCH - Duration::from_secs(1)), 0);
-        assert_eq!(millis(UNIX_EPOCH + Duration::from_millis(1_234)), 1_234);
-    }
-
-    #[test]
-    fn debug_output_omits_the_path() {
-        let dir = TempDir::new();
-        assert!(!format!("{:?}", dir.open()).contains(PATH_SENTINEL));
-    }
-}
+mod tests;

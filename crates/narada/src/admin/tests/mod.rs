@@ -1,12 +1,13 @@
 //! Management API tests against in-process routers and a temporary SQLite
-//! file, with a mock upstream that closes every connection.
+//! file or, when `NARADA_TEST_POSTGRES_URL` is set, a PostgreSQL schema,
+//! with a mock upstream that closes every connection.
 
 mod api;
 mod dashboard;
 mod live;
 mod observability;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -40,7 +41,11 @@ use crate::{
     },
     routes::{self, Inference, InferenceSettings, Readiness},
     routing::breaker::BreakerSettings,
-    storage::{Settings, Storage, testing::TempDir, usage::DatabaseWriter},
+    storage::{
+        Settings, Storage,
+        testing::{TempDir, TestDatabase},
+        usage::DatabaseWriter,
+    },
     transport::{Transport, TransportSettings},
 };
 
@@ -154,7 +159,7 @@ impl Drop for Upstream {
 /// The admin and inference routers of one database, as the server wires
 /// them, with both providers served by `upstream`.
 struct Harness {
-    dir: TempDir,
+    database: TestDatabase,
     storage: Storage,
     control: Arc<Control>,
     admin: Router,
@@ -173,24 +178,34 @@ fn breaker() -> BreakerSettings {
 
 impl Harness {
     async fn new() -> Self {
-        Self::open(TempDir::new(), Upstream::start().await, true).await
+        Self::sqlite(true).await
     }
 
-    /// A harness whose Anthropic provider is disabled.
-    async fn without_anthropic() -> Self {
-        Self::open(TempDir::new(), Upstream::start().await, false).await
+    async fn sqlite(anthropic: bool) -> Self {
+        Self::open(
+            TestDatabase::Sqlite(TempDir::new()),
+            Upstream::start().await,
+            anthropic,
+        )
+        .await
     }
 
-    fn path(dir: &TempDir) -> PathBuf {
-        dir.file("narada")
+    /// A harness on each test database (SQLite, and PostgreSQL when set).
+    async fn all(anthropic: bool) -> Vec<Self> {
+        let mut harnesses = Vec::new();
+        for database in TestDatabase::all().await {
+            harnesses.push(Self::open(database, Upstream::start().await, anthropic).await);
+        }
+        harnesses
     }
 
-    /// Opens the database in `dir` as a restarting server does: loads the
-    /// catalog, seeds spend from stored usage, and attaches the usage writer.
-    async fn open(dir: TempDir, upstream: Upstream, anthropic: bool) -> Self {
-        let storage = Storage::open(&Self::path(&dir), Settings::default()).unwrap();
-        let stored: Stored =
-            rows::load(storage.load_catalog().unwrap(), &Registry::default()).unwrap();
+    /// Opens `database` as a restarting server does: loads the catalog,
+    /// seeds spend from stored usage, and attaches the usage writer.
+    async fn open(database: TestDatabase, upstream: Upstream, anthropic: bool) -> Self {
+        let storage: Storage = database.open(Settings::default()).await;
+        let loaded = storage.load_catalog().await.unwrap();
+        let mut stored: Stored = rows::load(loaded.rows, &Registry::default()).unwrap();
+        stored.version = loaded.version;
         let snapshot = Snapshot::build(stored.catalog.clone(), breaker()).unwrap();
         seed(
             &storage,
@@ -245,6 +260,7 @@ impl Harness {
         let admin = router(Admin {
             keys: AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
             control: Some(Arc::clone(&control)),
+            cluster: None,
             live: live.clone(),
             metrics: Arc::clone(&metrics),
             metrics_public: false,
@@ -268,7 +284,7 @@ impl Harness {
             Arc::clone(&metrics),
         );
         Self {
-            dir,
+            database,
             storage,
             admin,
             control,
@@ -282,8 +298,10 @@ impl Harness {
     /// Drains usage into the database and reopens it, as a restart does.
     async fn restart(mut self) -> Self {
         self.flush().await;
-        let Self { dir, upstream, .. } = self;
-        Self::open(dir, upstream, true).await
+        let Self {
+            database, upstream, ..
+        } = self;
+        Self::open(database, upstream, true).await
     }
 
     /// Waits until every queued usage event is stored.

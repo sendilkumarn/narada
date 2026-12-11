@@ -467,7 +467,9 @@ async fn buffered(
         request_id,
         &principal,
         estimate,
-    ) {
+    )
+    .await
+    {
         Ok(admitted) => admitted,
         Err(error) => return error.into_response(),
     };
@@ -659,7 +661,8 @@ async fn forward(
         request_id,
         &principal,
         Estimate::default(),
-    )?;
+    )
+    .await?;
     let mut attempt = Attempt::direct(
         native.inference.meter(&snapshot),
         request_id,
@@ -1071,9 +1074,9 @@ mod tests {
                 StatusCode::BAD_GATEWAY
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            GatewayError::NoAvailableDeployment | GatewayError::NoDeployment => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            GatewayError::NoAvailableDeployment
+            | GatewayError::NoDeployment
+            | GatewayError::LimitsUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             GatewayError::ModelNotOnRoute | GatewayError::InvalidJsonBody => {
                 StatusCode::BAD_REQUEST
             }
@@ -1165,6 +1168,11 @@ mod tests {
                 "Too many concurrent requests",
             ),
             BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
+            LimitsUnavailable => (
+                "limits_unavailable",
+                "api_error",
+                "Limits cannot be checked",
+            ),
             QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
             InvalidJsonBody => (
                 "invalid_request",

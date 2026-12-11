@@ -60,20 +60,21 @@ of version 0.1.0.
 - Persisted usage and budgets that survive restarts
 - Audit logs
 
-## Milestone 10 — Operations and production hardening (implemented, in review)
+## Milestone 10 — Operations and production hardening (implemented)
 
 - Administration dashboard, OpenTelemetry traces, and Prometheus metrics
 - Security hardening (timeouts, connection limit, admin throttling) and compatibility testing
 - Reproducible benchmarks
 
-## Milestone 11 — Distributed deployment
+## Milestone 11 — Distributed deployment (implemented)
 
-- PostgreSQL
-- Distributed rate limiting and budget enforcement
-- Horizontal scaling and high availability
+- PostgreSQL storage with catalog propagation between nodes
+- Cluster-wide rate, concurrency, budget, and quota enforcement
+- Horizontal scaling and high availability (node registry, readiness, deployment guide)
 
-## Milestone 12 — Extensibility
+## Milestone 12 — Extensibility (implemented, in review)
 
-- Provider extension mechanisms and plugin architecture
-- Potential WebAssembly integration
-- Advanced routing and ecosystem integrations
+- Custom OpenAI- and Anthropic-compatible providers from configuration
+- Routing strategies, deployment tags, and tenant and header routing rules
+- Sandboxed WebAssembly request and response hooks (optional `wasm` feature)
+- Signed usage and audit webhooks

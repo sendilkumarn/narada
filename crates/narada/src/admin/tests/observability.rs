@@ -25,6 +25,7 @@ fn storage_less(metrics_public: bool) -> (Router, Arc<Metrics>) {
     let catalog = Catalog::from_spec(spec, "").unwrap();
     let metrics = Arc::new(Metrics::default());
     let router = router(Admin {
+        cluster: None,
         keys: AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
         control: None,
         live: Live::fixed(Snapshot::build(catalog, breaker()).unwrap()),
@@ -158,6 +159,7 @@ async fn status_reports_the_toml_catalog_without_storage() {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": uptime,
             "storage": false,
+            "backend": null,
             "providers": ["openai"],
             "custom_providers": [],
             "catalog": {"organizations": 1, "teams": 1, "keys": 1, "models": 1, "pricing": 1},
@@ -182,6 +184,8 @@ async fn status_and_metrics_follow_the_live_catalog() {
     let mut harness = Harness::new().await;
     let status = harness.get("/admin/v1/status").await;
     assert_eq!(status.body["storage"], true);
+    assert_eq!(status.body["backend"], "sqlite");
+    assert!(status.body.get("node_id").is_none());
     assert_eq!(status.body["providers"], json!(["openai", "anthropic"]));
     assert_eq!(
         status.body["catalog"],

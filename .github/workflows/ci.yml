@@ -53,6 +53,44 @@ jobs:
           cargo +1.95.0 check --workspace --all-targets --locked
           cargo +1.95.0 check --workspace --all-targets --all-features --locked
 
+  postgres:
+    name: PostgreSQL tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          # Throwaway credentials for the CI service container only.
+          POSTGRES_USER: narada
+          POSTGRES_PASSWORD: narada-ci
+          POSTGRES_DB: narada_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U narada -d narada_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      NARADA_TEST_POSTGRES_URL: postgres://narada:narada-ci@127.0.0.1:5432/narada_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Run tests against PostgreSQL
+        # The same suite; tests that need PostgreSQL run because the URL is set.
+        run: cargo test --workspace --all-features --locked
+
   dependencies:
     name: Dependency audit
     runs-on: ubuntu-latest

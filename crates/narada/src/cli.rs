@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -9,9 +10,12 @@ use clap::{Parser, Subcommand};
 
 use crate::{
     access::keys,
-    config::Config,
+    config::{Config, POSTGRES_URL_ENV, StorageBackend},
     control::{AdminKeys, rows},
-    storage::{self, Storage, StorageError, audit::AuditRecord, millis},
+    server::open_storage,
+    storage::{
+        self, StorageError, audit::AuditRecord, copy::copy_from_sqlite, millis, sqlite::Sqlite,
+    },
 };
 
 /// Longest accepted `keys hash` input: 1 KiB plus a trailing `\r\n`.
@@ -36,7 +40,7 @@ pub(crate) enum Command {
     /// Generate and hash virtual API keys.
     #[command(subcommand)]
     Keys(KeysCommand),
-    /// Manage the SQLite database set by storage.sqlite_path.
+    /// Manage the database set by storage.sqlite_path or NARADA_STORAGE_POSTGRES_URL.
     #[command(subcommand)]
     Db(DbCommand),
 }
@@ -50,7 +54,7 @@ pub(crate) enum DbCommand {
         #[arg(long, value_name = "FILE")]
         config: PathBuf,
     },
-    /// Write a consistent copy of the database to a new file.
+    /// Write a consistent copy of the SQLite database to a new file.
     Backup {
         /// Load configuration from this TOML file before applying environment overrides.
         #[arg(long, value_name = "FILE")]
@@ -59,22 +63,37 @@ pub(crate) enum DbCommand {
         #[arg(value_name = "DESTINATION")]
         destination: PathBuf,
     },
+    /// Copy a SQLite database's catalog, usage, and audit log into an empty
+    /// PostgreSQL database.
+    Copy {
+        /// Load configuration from this TOML file before applying environment overrides.
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// The SQLite database to copy from.
+        #[arg(long, value_name = "PATH")]
+        from_sqlite: PathBuf,
+    },
 }
 
 impl DbCommand {
-    /// Runs the command synchronously; storage work is blocking.
+    /// Runs the command on a runtime of its own.
     ///
     /// # Errors
     /// Returns an error if the configuration, the database, or the
-    /// destination is unusable. Messages name settings, never paths or
-    /// values.
+    /// destination is unusable. Messages name settings, never paths, URLs,
+    /// or values.
     pub(crate) fn run(self) -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .context("cannot start the async runtime")?;
         let stdout = io::stdout();
         let mut stdout = stdout.lock();
         match self {
             Self::Import { config } => {
                 let config = Config::load(Some(&config))?;
-                import(config, &mut stdout)
+                runtime.block_on(import(config, &mut stdout))
             }
             Self::Backup {
                 config,
@@ -83,16 +102,32 @@ impl DbCommand {
                 let config = Config::load(Some(&config))?;
                 backup(&config, &destination, &mut stdout)
             }
+            Self::Copy {
+                config,
+                from_sqlite,
+            } => {
+                let config = Config::load(Some(&config))?;
+                runtime.block_on(copy(&config, &from_sqlite, &mut stdout))
+            }
         }
+    }
+}
+
+/// The setting that names the configured database, for errors.
+fn database_setting(config: &Config) -> &'static str {
+    match config.storage().backend() {
+        Some(StorageBackend::Postgres) => POSTGRES_URL_ENV,
+        _ => "storage.sqlite_path",
     }
 }
 
 /// Copies the TOML catalog into an empty database with one
 /// `catalog.import` audit row, and prints the counts.
-fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
-    let Some(path) = config.storage().sqlite_path().map(Path::to_owned) else {
-        bail!("db import requires storage.sqlite_path");
-    };
+async fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
+    if !config.storage().is_enabled() {
+        bail!("db import requires storage.sqlite_path or NARADA_STORAGE_POSTGRES_URL");
+    }
+    let setting = database_setting(&config);
     let catalog = config.take_catalog();
     if catalog.is_empty() {
         bail!("the configuration has no organizations, models, or pricing to import");
@@ -104,10 +139,13 @@ fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
     {
         bail!("invalid admin.keys; an admin key sha256 equals a virtual key sha256");
     }
-    let storage = open(&path, &config)?;
+    let Some(storage) = open_storage(&config, &Arc::default()).await? else {
+        bail!("db import requires storage.sqlite_path or NARADA_STORAGE_POSTGRES_URL");
+    };
     if !storage
         .catalog_is_empty()
-        .context("cannot read the database at storage.sqlite_path")?
+        .await
+        .with_context(|| format!("cannot read the database at {setting}"))?
     {
         bail!("the database already has catalog rows; db import requires an empty catalog");
     }
@@ -130,13 +168,14 @@ fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
         target_id: Some("catalog".to_owned()),
         fields,
     };
-    match storage.import(rows, audit) {
+    match storage.import(rows, audit).await {
         Ok(_) => {}
         Err(StorageError::Conflict) => {
             bail!("the database already has catalog rows; db import requires an empty catalog")
         }
         Err(error) => {
-            return Err(error).context("cannot import into the database at storage.sqlite_path");
+            return Err(error)
+                .with_context(|| format!("cannot import into the database at {setting}"));
         }
     }
     writeln!(
@@ -152,15 +191,21 @@ fn import(mut config: Config, output: &mut impl Write) -> Result<()> {
     output.flush().context("cannot write to standard output")
 }
 
-/// Writes a consistent copy of the database to `destination`.
+/// Writes a consistent copy of the SQLite database to `destination`.
 fn backup(config: &Config, destination: &Path, output: &mut impl Write) -> Result<()> {
+    if config.storage().backend() == Some(StorageBackend::Postgres) {
+        bail!(
+            "db backup supports SQLite only; back up PostgreSQL with pg_dump \
+             (for example, pg_dump --format=custom)"
+        );
+    }
     let Some(path) = config.storage().sqlite_path() else {
         bail!("db backup requires storage.sqlite_path");
     };
     if !path.exists() {
         bail!("cannot open the database at storage.sqlite_path; the file does not exist");
     }
-    let storage = open(path, config)?;
+    let storage = open_sqlite(path, config)?;
     match storage.backup_to(destination) {
         Ok(()) => {}
         Err(StorageError::DestinationExists) => {
@@ -172,13 +217,54 @@ fn backup(config: &Config, destination: &Path, output: &mut impl Write) -> Resul
     output.flush().context("cannot write to standard output")
 }
 
-/// Opens storage; errors name the setting, not the path.
-fn open(path: &Path, config: &Config) -> Result<Storage> {
+/// Copies the SQLite database at `source` into the configured, empty
+/// PostgreSQL database, and prints the counts.
+async fn copy(config: &Config, source: &Path, output: &mut impl Write) -> Result<()> {
+    if config.storage().backend() != Some(StorageBackend::Postgres) {
+        bail!("db copy requires NARADA_STORAGE_POSTGRES_URL");
+    }
+    if !source.exists() {
+        bail!("cannot open the SQLite database given by --from-sqlite; the file does not exist");
+    }
+    let source = Sqlite::open(source, storage::Settings::default())
+        .context("cannot open the SQLite database given by --from-sqlite")?;
+    let Some(target) = open_storage(config, &Arc::default()).await? else {
+        bail!("db copy requires NARADA_STORAGE_POSTGRES_URL");
+    };
+    let copied = match copy_from_sqlite(&source, &target).await {
+        Ok(copied) => copied,
+        Err(StorageError::Conflict) => bail!(
+            "the PostgreSQL database already has catalog, usage, or audit rows; \
+             db copy requires an empty database"
+        ),
+        Err(error) => {
+            return Err(error)
+                .context("cannot copy into the database at NARADA_STORAGE_POSTGRES_URL");
+        }
+    };
+    writeln!(
+        output,
+        "Copied {} organizations, {} teams, {} keys, {} model aliases, {} pricing entries, \
+         {} usage events, and {} audit events",
+        copied.organizations,
+        copied.teams,
+        copied.keys,
+        copied.model_aliases,
+        copied.pricing,
+        copied.usage_events,
+        copied.audit_events,
+    )
+    .context("cannot write to standard output")?;
+    output.flush().context("cannot write to standard output")
+}
+
+/// Opens SQLite storage; errors name the setting, not the path.
+fn open_sqlite(path: &Path, config: &Config) -> Result<Sqlite> {
     let settings = storage::Settings {
         usage_queue_capacity: config.storage().usage_queue_capacity(),
         ..storage::Settings::default()
     };
-    Storage::open(path, settings).context("cannot open the database at storage.sqlite_path")
+    Sqlite::open(path, settings).context("cannot open the database at storage.sqlite_path")
 }
 
 #[derive(Subcommand)]

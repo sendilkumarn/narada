@@ -19,12 +19,14 @@ use std::{
 };
 
 use crate::{
+    config::StorageBackend,
     limits::{Level, Rejection},
     metering::{
         Usage,
         pricing::{Picodollars, format_usd},
     },
     providers::capabilities::Provider,
+    storage::observe::Operation,
     transport::TransportError,
 };
 
@@ -71,6 +73,19 @@ const LIMITS: [&str; 4] = [
     "concurrency_limited",
     "budget_exceeded",
     "quota_exceeded",
+];
+const CLAIM_KINDS: [LimitClaimKind; 5] = [
+    LimitClaimKind::Requests,
+    LimitClaimKind::Tokens,
+    LimitClaimKind::Concurrency,
+    LimitClaimKind::Budget,
+    LimitClaimKind::Quota,
+];
+const CLAIM_RESULTS: [LimitClaimResult; 4] = [
+    LimitClaimResult::Granted,
+    LimitClaimResult::Partial,
+    LimitClaimResult::Exhausted,
+    LimitClaimResult::Error,
 ];
 const DENIALS: [Denial; 2] = [Denial::Route, Denial::Model];
 const SINKS: [UsageSinkKind; 2] = [UsageSinkKind::File, UsageSinkKind::Database];
@@ -139,6 +154,41 @@ impl PluginCalls {
         self.calls[usize::from(response)][result as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
+const BACKENDS: [StorageBackend; 2] = [StorageBackend::Sqlite, StorageBackend::Postgres];
+
+fn backend_index(backend: StorageBackend) -> usize {
+    match backend {
+        StorageBackend::Sqlite => 0,
+        StorageBackend::Postgres => 1,
+    }
+}
+
+fn backend_name(backend: StorageBackend) -> &'static str {
+    match backend {
+        StorageBackend::Sqlite => "sqlite",
+        StorageBackend::Postgres => "postgres",
+    }
+}
+
+/// What made a node reload its catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadTrigger {
+    /// A `NOTIFY narada_catalog` from another node.
+    Notify,
+    /// The periodic version poll (also used after the listener reconnects).
+    Poll,
+}
+
+impl ReloadTrigger {
+    const ALL: [Self; 2] = [Self::Notify, Self::Poll];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Poll => "poll",
+        }
+    }
+}
 
 /// The listener that served a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +224,52 @@ impl Denial {
         match self {
             Self::Route => "route",
             Self::Model => "model",
+        }
+    }
+}
+
+/// A shared limit a node claims from the cluster's limit store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimKind {
+    Requests,
+    Tokens,
+    Concurrency,
+    Budget,
+    Quota,
+}
+
+impl LimitClaimKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Concurrency => "concurrency",
+            Self::Budget => "budget",
+            Self::Quota => "quota",
+        }
+    }
+}
+
+/// How a claim on the shared limit store ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimResult {
+    /// Everything asked for was granted.
+    Granted,
+    /// Less than asked for, but something, was granted.
+    Partial,
+    /// Nothing was granted: the limit is used up.
+    Exhausted,
+    /// The store could not be reached or failed.
+    Error,
+}
+
+impl LimitClaimResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Partial => "partial",
+            Self::Exhausted => "exhausted",
+            Self::Error => "error",
         }
     }
 }
@@ -398,6 +494,7 @@ pub(crate) struct Metrics {
     /// Exact costs, in picodollars.
     cost: Vec<Mutex<Picodollars>>,
     limit_rejections: [[AtomicU64; LIMITS.len()]; LEVELS.len()],
+    limit_claims: [[AtomicU64; CLAIM_RESULTS.len()]; CLAIM_KINDS.len()],
     auth_failures: [AtomicU64; 2],
     permission_denials: [AtomicU64; DENIALS.len()],
     usage_drops: [AtomicU64; SINKS.len()],
@@ -406,6 +503,9 @@ pub(crate) struct Metrics {
     webhooks: Mutex<BTreeMap<Arc<str>, Arc<WebhookCounters>>>,
     /// Configured plugins, in configuration order; rendered when nonempty.
     plugins: RwLock<Vec<Arc<PluginCalls>>>,
+    storage_errors: [[AtomicU64; Operation::ALL.len()]; BACKENDS.len()],
+    cluster_nodes: AtomicU64,
+    catalog_reloads: [AtomicU64; ReloadTrigger::ALL.len()],
 }
 
 impl std::fmt::Debug for Metrics {
@@ -437,6 +537,7 @@ impl Metrics {
             tokens: series_of(providers.len()),
             cost: series_of(providers.len()),
             limit_rejections: Default::default(),
+            limit_claims: Default::default(),
             auth_failures: Default::default(),
             permission_denials: Default::default(),
             usage_drops: Default::default(),
@@ -444,6 +545,9 @@ impl Metrics {
             providers,
             webhooks: Mutex::default(),
             plugins: RwLock::default(),
+            storage_errors: Default::default(),
+            cluster_nodes: AtomicU64::new(0),
+            catalog_reloads: Default::default(),
         }
     }
 
@@ -565,6 +669,11 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one claim on the cluster's shared limit store.
+    pub(crate) fn limit_claim(&self, kind: LimitClaimKind, result: LimitClaimResult) {
+        self.limit_claims[kind as usize][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn auth_failed(&self, listener: Listener) {
         self.auth_failures[listener.index()].fetch_add(1, Ordering::Relaxed);
     }
@@ -606,6 +715,22 @@ impl Metrics {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Arc::clone(&calls));
         calls
+    }
+
+    /// Counts a failed database operation.
+    pub(crate) fn storage_error(&self, backend: StorageBackend, operation: Operation) {
+        self.storage_errors[backend_index(backend)][operation.index()]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets the number of live cluster nodes seen by the last heartbeat.
+    pub(crate) fn set_cluster_nodes(&self, nodes: u64) {
+        self.cluster_nodes.store(nodes, Ordering::Relaxed);
+    }
+
+    /// Counts a catalog reloaded from the database.
+    pub(crate) fn catalog_reloaded(&self, trigger: ReloadTrigger) {
+        self.catalog_reloads[trigger as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders every metric. `open_breakers` counts the open circuit
@@ -796,6 +921,23 @@ impl Metrics {
 
         family(
             &mut out,
+            "narada_limit_claims_total",
+            "counter",
+            "Claims on the cluster's shared limit store, by kind and result.",
+        );
+        for (kind, by_result) in CLAIM_KINDS.iter().zip(&self.limit_claims) {
+            for (result, counter) in CLAIM_RESULTS.iter().zip(by_result) {
+                sample(
+                    &mut out,
+                    "narada_limit_claims_total",
+                    &[("kind", kind.as_str()), ("result", result.as_str())],
+                    load(counter),
+                );
+            }
+        }
+
+        family(
+            &mut out,
             "narada_auth_failures_total",
             "counter",
             "Requests with a missing or invalid key, by listener.",
@@ -934,6 +1076,49 @@ impl Metrics {
                 }
             }
         }
+
+        family(
+            &mut out,
+            "narada_storage_errors_total",
+            "counter",
+            "Failed database operations, by backend and operation.",
+        );
+        for backend in BACKENDS {
+            for operation in Operation::ALL {
+                sample(
+                    &mut out,
+                    "narada_storage_errors_total",
+                    &[
+                        ("backend", backend_name(backend)),
+                        ("operation", operation.as_str()),
+                    ],
+                    load(&self.storage_errors[backend_index(backend)][operation.index()]),
+                );
+            }
+        }
+
+        family(
+            &mut out,
+            "narada_cluster_nodes",
+            "gauge",
+            "Live cluster nodes seen by this node's last heartbeat; 0 without a cluster.",
+        );
+        let _ = writeln!(out, "narada_cluster_nodes {}", load(&self.cluster_nodes));
+
+        family(
+            &mut out,
+            "narada_catalog_reloads_total",
+            "counter",
+            "Catalogs reloaded from the database after another node changed it, by trigger.",
+        );
+        for trigger in ReloadTrigger::ALL {
+            sample(
+                &mut out,
+                "narada_catalog_reloads_total",
+                &[("trigger", trigger.as_str())],
+                load(&self.catalog_reloads[trigger as usize]),
+            );
+        }
         out
     }
 }
@@ -1054,11 +1239,15 @@ mod tests {
                 "narada_tokens_total",
                 "narada_cost_usd_total",
                 "narada_limit_rejections_total",
+                "narada_limit_claims_total",
                 "narada_auth_failures_total",
                 "narada_permission_denials_total",
                 "narada_circuit_breakers_open",
                 "narada_usage_events_dropped_total",
                 "narada_catalog_swaps_total",
+                "narada_storage_errors_total",
+                "narada_cluster_nodes",
+                "narada_catalog_reloads_total",
             ]
         );
         assert!(text.ends_with('\n'));
@@ -1333,6 +1522,9 @@ mod tests {
         metrics.permission_denied(Denial::Model);
         metrics.usage_event_dropped(UsageSinkKind::Database);
         metrics.catalog_swapped();
+        metrics.storage_error(StorageBackend::Postgres, Operation::Heartbeat);
+        metrics.set_cluster_nodes(3);
+        metrics.catalog_reloaded(ReloadTrigger::Poll);
         let text = metrics.render(|provider| match provider {
             Provider::Anthropic => 3,
             _ => 0,
@@ -1359,6 +1551,17 @@ mod tests {
             (r#"narada_circuit_breakers_open{provider="anthropic"}"#, "3"),
             (r#"narada_circuit_breakers_open{provider="openai"}"#, "0"),
             ("narada_catalog_swaps_total", "1"),
+            (
+                r#"narada_storage_errors_total{backend="postgres",operation="heartbeat"}"#,
+                "1",
+            ),
+            (
+                r#"narada_storage_errors_total{backend="sqlite",operation="heartbeat"}"#,
+                "0",
+            ),
+            ("narada_cluster_nodes", "3"),
+            (r#"narada_catalog_reloads_total{trigger="poll"}"#, "1"),
+            (r#"narada_catalog_reloads_total{trigger="notify"}"#, "0"),
         ] {
             assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
         }
@@ -1410,5 +1613,40 @@ mod tests {
             .as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn limit_claims_count_by_kind_and_result() {
+        let metrics = Metrics::default();
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Concurrency, LimitClaimResult::Partial);
+        metrics.limit_claim(LimitClaimKind::Budget, LimitClaimResult::Exhausted);
+        metrics.limit_claim(LimitClaimKind::Quota, LimitClaimResult::Error);
+        let text = render(&metrics);
+        for (series, expected) in [
+            (
+                r#"narada_limit_claims_total{kind="requests",result="granted"}"#,
+                "2",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="concurrency",result="partial"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="budget",result="exhausted"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="quota",result="error"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="tokens",result="granted"}"#,
+                "0",
+            ),
+        ] {
+            assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
+        }
     }
 }

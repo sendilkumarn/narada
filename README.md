@@ -3,7 +3,7 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 10 implemented on this branch, in
+> **Status: early development (Milestone 12 implemented on this branch, in
 > review).** Narada provides native OpenAI Chat Completions and Anthropic
 > Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
 > routing with aliases, weighted and priority selection, retries, fallbacks,
@@ -20,8 +20,13 @@
 > that survive restarts, and an audit log. Milestone 10 adds Prometheus
 > metrics, opt-in OpenTelemetry trace export, an embedded admin dashboard,
 > connection hardening (timeouts and a connection limit), SDK compatibility
-> tests, and a reproducible benchmark harness. Distributed operation is still
-> planned. See the [roadmap](ROADMAP.md).
+> tests, and a reproducible benchmark harness. Milestone 11 adds PostgreSQL
+> storage for running several nodes behind a load balancer, with catalog
+> changes propagated between nodes and limits, budgets, and quotas enforced
+> across the cluster. Milestone 12 adds custom OpenAI- and
+> Anthropic-compatible providers, routing strategies and rules, sandboxed
+> WebAssembly request and response hooks, and signed usage and audit
+> webhooks. See the [roadmap](ROADMAP.md).
 
 Narada is an open-source AI gateway project written in Rust. Its goal is to
 give applications unified access to model providers with intelligent routing,
@@ -119,6 +124,16 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `storage.sqlite_path` | `NARADA_STORAGE_SQLITE_PATH` | unset | A file path; unset disables storage |
 | `storage.usage_retention_days` | `NARADA_STORAGE_USAGE_RETENTION_DAYS` | unset | Integer 1–36500; unset keeps all usage |
 | `storage.usage_queue_capacity` | `NARADA_STORAGE_USAGE_QUEUE_CAPACITY` | `10000` | Integer 1–1000000 |
+| — (environment-only) | `NARADA_STORAGE_POSTGRES_URL` | unset | Secret. `postgres://` or `postgresql://` URL with a host and a user; unset or empty disables PostgreSQL; mutually exclusive with `storage.sqlite_path` |
+| `storage.postgres_tls` | `NARADA_STORAGE_POSTGRES_TLS` | `verify-full` | `disable`, `require` (encrypted, server not verified), `verify-full` (certificate and host name verified with the platform roots) |
+| `storage.postgres_pool_size` | `NARADA_STORAGE_POSTGRES_POOL_SIZE` | `16` | Integer 1–1024 |
+| `storage.postgres_connect_timeout_seconds` | `NARADA_STORAGE_POSTGRES_CONNECT_TIMEOUT_SECONDS` | `5` | Integer 1–300; also bounds waiting for a pooled connection |
+| `cluster.node_id` | `NARADA_CLUSTER_NODE_ID` | generated | 1–64 characters from `a–z`, `0–9`, `-`, `_`; unset generates `node-` and 12 random hex digits per process |
+| `cluster.heartbeat_seconds` | `NARADA_CLUSTER_HEARTBEAT_SECONDS` | `5` | Integer 1–60 |
+| `cluster.node_ttl_seconds` | `NARADA_CLUSTER_NODE_TTL_SECONDS` | `20` | Integer from 3 × `heartbeat_seconds` to 600 |
+| `cluster.catalog_poll_seconds` | `NARADA_CLUSTER_CATALOG_POLL_SECONDS` | `10` | Integer 1–3600 |
+| `cluster.lease_fraction` | `NARADA_CLUSTER_LEASE_FRACTION` | `0.05` | Decimal 0.001–1.0 |
+| `cluster.flush_millis` | `NARADA_CLUSTER_FLUSH_MILLIS` | `1000` | Integer 50–60000 |
 | `admin.host` | `NARADA_ADMIN_HOST` | `127.0.0.1` | IPv4 or IPv6 address literal |
 | `admin.port` | `NARADA_ADMIN_PORT` | `9090` | Integer 1–65535, different from `server.port` when the hosts overlap |
 | `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id` and `sha256`. Environment: comma-separated `id:sha256` |
@@ -137,7 +152,11 @@ Secrets (`NARADA_GATEWAY_API_KEYS`, `NARADA_OPENAI_API_KEY`,
 `NARADA_PROVIDER_<NAME>_API_KEY`) are read only from the environment; placing
 them in TOML fails as an unknown field. `telemetry.otlp_headers` is also a secret
 (collectors often take a token there): Narada redacts it from `Debug` output
-and logs, and you should set it through the environment rather than a file. Organizations, teams, and virtual keys are
+and logs, and you should set it through the environment rather than a file.
+`NARADA_STORAGE_POSTGRES_URL` holds database credentials, so it is read only
+from the environment: a `postgres_url` key in the TOML `[storage]` table is
+rejected, and errors and logs name the variable, never the URL, its host, or
+its password. `cluster.*` settings are accepted only with PostgreSQL. Organizations, teams, and virtual keys are
 configured in TOML only and hold SHA-256 hashes, not key material (see
 [Virtual keys](#virtual-keys)). Model pricing and limits are also TOML only (see
 [Metering](#metering) and [Limits and budgets](#limits-and-budgets)) unless
@@ -1341,11 +1360,13 @@ admin key.
 | 405 | `method_not_allowed` | Method not supported by the route |
 | 408 | `request_timeout` | The body did not arrive within `server.request_body_timeout_seconds` |
 | 409 | `conflict` | Duplicate id or hash, deleting a non-empty organization or team, or an alias whose provider is not enabled |
-| 409 | `storage_disabled` | A catalog, usage, or audit path without `storage.sqlite_path` |
+| 409 | `storage_disabled` | A catalog, usage, or audit path without storage |
+| 409 | `catalog_conflict` | With PostgreSQL, other nodes changed the catalog during three attempts; retry |
 | 413 | `payload_too_large` | Body over 1 MiB |
 | 415 | `unsupported_media_type` | Body without `content-type: application/json` |
 | 429 | `rate_limited` | Too many failed authentications from the client address; see `retry-after` |
 | 500 | `internal_error` | Nothing about the database is exposed |
+| 503 | `storage_unavailable` | With PostgreSQL, the database cannot be reached; retry later |
 
 ### Persisted usage and budgets
 
@@ -1391,6 +1412,62 @@ requests log `"HTTP request completed"` with `listener = "admin"`, the matched
 route template, status, and duration; never bodies, path ids, query strings, or
 tokens. Failed authentication logs `"Admin request denied"` without the token,
 and a throttled request logs `"Admin request throttled"`.
+
+## Distributed deployment
+
+Several Narada nodes can serve one deployment behind a load balancer when
+they share a PostgreSQL database (14 or later; operators run it). Set
+`NARADA_STORAGE_POSTGRES_URL` instead of `storage.sqlite_path`; everything in
+[Storage and management API](#storage-and-management-api) then applies to
+PostgreSQL with the same semantics, and the management API returns identical
+responses on both backends. See the [deployment guide](docs/deployment.md) for
+a reference architecture, rolling upgrades, sizing, and a two-node
+`docker-compose` example under [`examples/`](examples/).
+
+```sh
+export NARADA_STORAGE_POSTGRES_URL='postgres://narada:replace-me@db.internal:5432/narada'
+narada db import --config narada.toml   # once, into the empty database
+narada serve --config narada.toml       # on every node
+```
+
+- **Storage.** One bounded connection pool per node
+  (`storage.postgres_pool_size`); waiting for a connection and connecting are
+  bounded by `storage.postgres_connect_timeout_seconds`, and every statement by
+  a 10 s session timeout. TLS defaults to `verify-full` with the platform root
+  store; `require` encrypts without verifying the server, `disable` sends
+  credentials in clear text. Migrations run at startup under an advisory lock,
+  so nodes may start together; a schema newer than the binary is refused.
+  Usage, retention (on one node at a time), and the audit log behave as with
+  SQLite.
+- **Nodes.** Each node registers in `cluster_nodes`, heartbeats every
+  `cluster.heartbeat_seconds`, and removes its row on graceful shutdown. A node
+  whose heartbeat is older than `cluster.node_ttl_seconds` counts as dead. Two
+  live nodes with the same `cluster.node_id` are refused at startup
+  (`cluster.node_id is in use`); a node that crashed with a fixed id can reuse
+  it once its TTL has passed. `GET /ready` returns `503` while the node's last
+  successful heartbeat is older than its TTL, so load balancers drain it;
+  `/health` is unaffected.
+- **Catalog propagation.** Every catalog change increments a version and sends
+  `NOTIFY narada_catalog`. Each node listens on a dedicated connection
+  (re-established with backoff) and also polls the version every
+  `cluster.catalog_poll_seconds`, then reloads and swaps its snapshot,
+  keeping breaker and limit state as for local changes. Changes may be made on
+  any node: a change commits only if the stored version is still the one its
+  catalog was loaded at; otherwise the node reloads, validates again, and
+  retries up to three times, then answers `409 catalog_conflict`.
+- **Failures.** When PostgreSQL is unreachable, nodes keep serving their last
+  catalog, usage events queue and drop as with SQLite, and management
+  endpoints answer `503 storage_unavailable`. Database errors are logged at
+  `warn` with the operation and SQLSTATE only, at most once per minute per
+  operation, and counted in `narada_storage_errors_total`.
+- **CLI.** `narada db import` works with either backend. `narada db copy
+  --config narada.toml --from-sqlite narada.db` copies a SQLite database's
+  catalog, usage, and audit log into an empty PostgreSQL database in one
+  transaction. `narada db backup` is SQLite-only; back up PostgreSQL with
+  `pg_dump`.
+- **Limits.** `cluster.lease_fraction` and `cluster.flush_millis` configure
+  cluster-wide enforcement of rate, concurrency, budget, and quota limits
+  across nodes (see the deployment guide).
 
 ## Observability
 
@@ -1438,7 +1515,10 @@ matched route template (or `unmatched`).
 | `narada_permission_denials_total` | counter | `reason` | Authenticated requests denied by policy; `reason` is `route` or `model` |
 | `narada_circuit_breakers_open` | gauge | `provider` | Deployment circuit breakers currently open |
 | `narada_usage_events_dropped_total` | counter | `sink` | Usage events dropped from a full queue; `sink` is `file` or `database` |
-| `narada_catalog_swaps_total` | counter | none | Live catalog snapshots swapped in by management changes |
+| `narada_catalog_swaps_total` | counter | none | Live catalog snapshots swapped in by management changes or reloads |
+| `narada_storage_errors_total` | counter | `backend`, `operation` | Failed database operations |
+| `narada_cluster_nodes` | gauge | none | Live cluster nodes seen by this node's last heartbeat; 0 without a cluster |
+| `narada_catalog_reloads_total` | counter | `trigger` (`notify`, `poll`) | Catalogs reloaded after another node changed them |
 | `narada_webhook_deliveries_total` | counter | `webhook`, `result` | Webhook delivery attempts; `result` is `success`, `retried` (a failed attempt that will be retried), `rejected` (permanent `4xx`, batch dropped), or `failed` (retries exhausted or shutdown deadline, batch dropped). Present only when webhooks are configured |
 | `narada_webhook_events_dropped_total` | counter | `webhook` | Webhook events dropped from a full queue or with a rejected or failed batch. Present only when webhooks are configured |
 | `narada_plugin_calls_total` | counter | `plugin`, `hook`, `result` | [Plugin](#plugins) calls. `plugin` is a configured name. `hook` is `request` or `response`. `result` is `allow`, `deny`, `replace`, or a failure kind. Present only when plugins are configured. |
@@ -1449,9 +1529,12 @@ HTTP duration histogram observes the full response, so a stream's duration is
 the stream's length.
 
 `GET /admin/v1/status` returns a small JSON summary (`version`,
-`uptime_seconds`, `storage`, `providers` (the enabled providers, built-ins
-first), `custom_providers` (each `{"name", "dialect", "enabled"}`), and
-`catalog` counts) and also works without storage.
+`uptime_seconds`, `storage`, `backend` (`sqlite`, `postgres`, or `null`),
+`providers` (the enabled providers, built-ins first), `custom_providers` (each
+`{"name", "dialect", "enabled"}`), and `catalog` counts) and also works without
+storage. With PostgreSQL it also returns `node_id`, `catalog_version`, and
+`nodes` (each live node's `id`, `version`, and `heartbeat_age_seconds`, as of
+this node's last heartbeat).
 
 ### Tracing
 

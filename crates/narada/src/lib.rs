@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod catalog;
 mod cli;
+mod cluster;
 mod config;
 mod control;
 mod error;

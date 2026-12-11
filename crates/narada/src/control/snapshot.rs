@@ -15,6 +15,7 @@ use crate::{
         Catalog,
         build::{self, AllowlistError},
     },
+    cluster::limits::node::ClusterLimits,
     limits::{
         Scope,
         admission::{LedgerKind, Limiter, Reconfigured},
@@ -43,14 +44,33 @@ impl Snapshot {
     ///
     /// # Errors
     /// Returns an error if a validated allowlist does not convert.
+    #[cfg(test)]
     pub(crate) fn build(
         catalog: Catalog,
         breaker: BreakerSettings,
     ) -> Result<Self, AllowlistError> {
+        Self::build_with(catalog, breaker, None)
+    }
+
+    /// Builds the first snapshot of `catalog`, enforcing limits across the
+    /// cluster through `cluster` when given (PostgreSQL deployments).
+    /// Snapshots rebuilt from it stay clustered.
+    ///
+    /// # Errors
+    /// Returns an error if a validated allowlist does not convert.
+    pub(crate) fn build_with(
+        catalog: Catalog,
+        breaker: BreakerSettings,
+        cluster: Option<ClusterLimits>,
+    ) -> Result<Self, AllowlistError> {
         let virtual_keys = build::key_store(&catalog)?;
         let aliases = AliasTable::new(build::alias_specs(&catalog), breaker);
         let prices = PriceTable::new(build::price_entries(&catalog));
-        let limiter = Limiter::new(build::limit_scopes(&catalog));
+        let scopes = build::limit_scopes(&catalog);
+        let limiter = match cluster {
+            Some(cluster) => Limiter::clustered(scopes, cluster),
+            None => Limiter::new(scopes),
+        };
         Ok(Self::from_parts(
             catalog,
             virtual_keys,
@@ -155,7 +175,7 @@ pub(crate) async fn seed(
         .iter()
         .map(|query| (query.scope.clone(), query.since.map(millis)))
         .collect();
-    let spends = storage.run(move |storage| storage.spend(&request)).await?;
+    let spends = storage.spend(request).await?;
     for (query, spend) in queries.iter().zip(spends) {
         let amount = match query.kind {
             LedgerKind::Budget => spend.cost,
@@ -299,7 +319,7 @@ mod tests {
             input_tokens: 400,
             ..Usage::default()
         });
-        storage.insert_usage(&[event]).unwrap();
+        storage.insert_usage(&[event]).await.unwrap();
         let globex = Scope::Organization(Arc::from("globex"));
         let admission = first
             .limiter()

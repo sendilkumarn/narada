@@ -348,10 +348,7 @@ pub(super) async fn delete_pricing(
 pub(super) async fn usage(State(control): AdminState, RawQuery(raw): RawQuery) -> Reply {
     let usage = query::usage(raw.as_deref(), SystemTime::now())?;
     let request = usage.query.clone();
-    let summary = control
-        .storage()
-        .run(move |storage| storage.usage_summary(&request))
-        .await?;
+    let summary = control.storage().usage_summary(request).await?;
     let rows: Vec<_> = summary.rows.iter().map(shape::usage_row).collect();
     ok(json!({
         "from": shape::time(usage.from),
@@ -366,10 +363,7 @@ pub(super) async fn usage(State(control): AdminState, RawQuery(raw): RawQuery) -
 /// `null` when this page is the last.
 pub(super) async fn audit(State(control): AdminState, RawQuery(raw): RawQuery) -> Reply {
     let (limit, before) = query::audit(raw.as_deref())?;
-    let events = control
-        .storage()
-        .run(move |storage| storage.audit_page(limit, before))
-        .await?;
+    let events = control.storage().audit_page(limit, before).await?;
     let full = u32::try_from(events.len()).is_ok_and(|len| len == limit);
     let next_before = events.last().filter(|_| full).map(|event| event.id);
     let events: Vec<_> = events.iter().map(shape::audit_event).collect();
