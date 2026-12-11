@@ -197,7 +197,11 @@ pub(crate) fn request_span(
         narada.team = Empty,
     );
     if !span.is_disabled() {
-        let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
+        let mut parent_headers = HeaderMap::new();
+        if let Some(value) = headers.get("traceparent") {
+            parent_headers.insert("traceparent", value.clone());
+        }
+        let parent = TraceContextPropagator::new().extract(&HeaderExtractor(&parent_headers));
         // Fails only without the OpenTelemetry layer.
         let _ = span.set_parent(parent);
     }
