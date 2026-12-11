@@ -29,6 +29,19 @@ use crate::limits::{
 /// A boxed future, so that the store traits stay object safe.
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Local liveness snapshot from the node's heartbeat state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LivenessState {
+    /// Whether this node's last successful heartbeat is within the TTL.
+    pub(crate) live: bool,
+    /// Incremented on every recovery after a lapse or row reclaim so cached
+    /// concurrency leases from before the lapse are never reused.
+    pub(crate) epoch: u64,
+}
+
+/// Reads the node's current liveness and recovery epoch.
+pub(crate) type LivenessCheck = Arc<dyn Fn() -> LivenessState + Send + Sync>;
+
 /// How a node shares limits with the cluster.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ClusterLimitSettings {
@@ -198,6 +211,9 @@ pub(crate) enum ReserveOutcome {
 /// What a flush writes, in one transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FlushBatch {
+    /// Monotonic per-process sequence number for the additive updates
+    /// (`spent`, `overage`, `returned`); `0` when there are none.
+    pub(crate) seq: u64,
     /// This node's outstanding reservations; they replace all of its holds.
     pub(crate) holds: Vec<(LedgerKey, u128)>,
     /// Settled spend to add to each ledger.

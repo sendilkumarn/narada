@@ -13,7 +13,10 @@
 //! shared pool, this node's id, and the TTL.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -26,9 +29,14 @@ use tokio::{
 };
 
 use crate::{
+    cluster::limits::{BoxFuture, LivenessCheck, LivenessState},
     observability::metrics::Metrics,
     storage::{Storage, StorageError, observe::Operation, postgres::Postgres},
 };
+
+/// Called on heartbeat recovery before restoring readiness; returns `true`
+/// when recovery reconciliation succeeded.
+pub(crate) type RecoveryHook = Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>;
 
 /// The most live nodes listed in the status endpoint.
 const MAX_LISTED_NODES: i64 = 1_024;
@@ -78,6 +86,9 @@ struct Inner {
     /// row (a later process may reuse the id once this one is dead).
     started_at: SystemTime,
     last_success: Mutex<Instant>,
+    /// Incremented whenever the node recovers after a TTL lapse or row reclaim.
+    liveness_epoch: AtomicU64,
+    on_recover: Mutex<Option<RecoveryHook>>,
     seen: Mutex<Seen>,
 }
 
@@ -141,6 +152,8 @@ impl Node {
                 node_ttl: settings.node_ttl,
                 started_at,
                 last_success: Mutex::new(Instant::now()),
+                liveness_epoch: AtomicU64::new(1),
+                on_recover: Mutex::new(None),
                 seen: Mutex::new(Seen {
                     at: Instant::now(),
                     nodes: Vec::new(),
@@ -159,6 +172,12 @@ impl Node {
         &self.inner.node_id
     }
 
+    /// The registration timestamp that fences this process's mutations in
+    /// PostgreSQL against later processes reusing `node_id`.
+    pub(crate) fn started_at(&self) -> SystemTime {
+        self.inner.started_at
+    }
+
     /// How long a node stays live after its last heartbeat.
     pub(crate) fn node_ttl(&self) -> Duration {
         self.inner.node_ttl
@@ -166,7 +185,22 @@ impl Node {
 
     /// Whether this node's last successful heartbeat is within the TTL.
     pub(crate) fn is_live(&self) -> bool {
-        lock(&self.inner.last_success).elapsed() <= self.inner.node_ttl
+        lock(&self.inner.last_success).elapsed() < self.inner.node_ttl
+    }
+
+    /// A shared view of this node's liveness and recovery epoch.
+    pub(crate) fn liveness(&self) -> LivenessCheck {
+        let node = self.clone();
+        Arc::new(move || LivenessState {
+            live: node.is_live(),
+            epoch: node.inner.liveness_epoch.load(Ordering::Acquire),
+        })
+    }
+
+    /// Registers a hook that must succeed after a TTL lapse or row reclaim
+    /// before [`Node::is_live`] becomes `true` again.
+    pub(crate) fn set_on_recover(&self, hook: RecoveryHook) {
+        *lock(&self.inner.on_recover) = Some(hook);
     }
 
     /// The live nodes seen by the last successful heartbeat, with ages
@@ -192,6 +226,8 @@ impl Node {
     /// storage error.
     pub(crate) async fn beat(&self, metrics: Option<&Metrics>) -> Result<(), StorageError> {
         let inner = &self.inner;
+        let beat_started = Instant::now();
+        let lapsed = lock(&inner.last_success).elapsed() >= inner.node_ttl;
         let client = inner.postgres.client().await?;
         let updated = client
             .execute(
@@ -200,7 +236,8 @@ impl Node {
                 &[&inner.node_id, &inner.started_at],
             )
             .await?;
-        if updated == 0 {
+        let reclaimed = updated == 0;
+        if reclaimed {
             let reclaimed = client
                 .execute(
                     "INSERT INTO cluster_nodes (node_id, version, started_at, heartbeat_at) \
@@ -241,7 +278,16 @@ impl Node {
                 })
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
-        *lock(&inner.last_success) = Instant::now();
+        if lapsed || reclaimed {
+            inner.liveness_epoch.fetch_add(1, Ordering::AcqRel);
+            let hook = lock(&inner.on_recover).clone();
+            if let Some(hook) = hook
+                && !hook().await
+            {
+                return Err(StorageError::Unavailable(None));
+            }
+        }
+        *lock(&inner.last_success) = beat_started;
         if let Some(metrics) = metrics {
             metrics.set_cluster_nodes(u64::try_from(nodes.len()).unwrap_or(u64::MAX));
         }

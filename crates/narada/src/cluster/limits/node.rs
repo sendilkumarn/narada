@@ -11,14 +11,14 @@ use std::{
 };
 
 use tokio::{
-    sync::{Mutex as AsyncMutex, RwLock, watch},
+    sync::{Mutex as AsyncMutex, watch},
     task::JoinHandle,
     time::{Instant, MissedTickBehavior, timeout},
 };
 
 use super::{
-    ClusterLimitSettings, FlushBatch, LedgerKey, LimitStore, Reservation, ReserveOutcome, ScopeKey,
-    SpendSource, StoreError, WindowKey, WindowKind,
+    ClusterLimitSettings, FlushBatch, LedgerKey, LimitStore, LivenessCheck, LivenessState,
+    Reservation, ReserveOutcome, ScopeKey, SpendSource, StoreError, WindowKey, WindowKind,
 };
 use crate::{
     config::StorageBackend,
@@ -84,12 +84,25 @@ struct Shared {
     settings: ClusterLimitSettings,
     metrics: Arc<Metrics>,
     wall_clock: WallClock,
+    liveness: Option<LivenessCheck>,
     local: Mutex<Local>,
-    /// Reservations read the local ledger state and write to the store
-    /// under a read lock; a flush replaces this node's holds under the write
-    /// lock, so the two never interleave.
-    gate: RwLock<()>,
+    /// Serializes this node's reservation snapshot-to-commit intervals and
+    /// flushes so reservations never commit out of snapshot order and never
+    /// interleave with a flush.
+    gate: AsyncMutex<()>,
     logged: Mutex<HashMap<&'static str, Instant>>,
+}
+
+impl Shared {
+    fn liveness_state(&self) -> LivenessState {
+        match &self.liveness {
+            Some(check) => check(),
+            None => LivenessState {
+                live: true,
+                epoch: 1,
+            },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +118,19 @@ struct Local {
     return_started: Option<Instant>,
     /// The prune cutoff last applied.
     pruned_before: i64,
+    /// Last assigned flush sequence number for additive updates.
+    next_flush_seq: u64,
+    /// An unconfirmed additive flush batch retained until the store confirms
+    /// it, so ambiguous failures replay with the same sequence idempotently.
+    in_flight: Option<PendingAdditive>,
+}
+
+/// The additive portion of an in-flight flush, kept immutable until confirmed.
+struct PendingAdditive {
+    seq: u64,
+    spent: Vec<(LedgerKey, u128)>,
+    overage: Vec<(WindowKey, u64)>,
+    returned: Vec<(ScopeKey, u32)>,
 }
 
 /// This node's claimed allowance in the current window of one limit.
@@ -152,10 +178,24 @@ struct SlotState {
     /// Counts completed claims, so a flush does not reconcile a lease a
     /// claim changed meanwhile.
     generation: u64,
+    /// The liveness epoch and instant when `leased` was last confirmed with
+    /// the store (via `claim_slots` or `flush`).
+    verified_epoch: u64,
+    verified_at: Option<Instant>,
     claim: Arc<AsyncMutex<()>>,
 }
 
 impl SlotState {
+    fn invalidate_if_stale(&mut self, liveness: LivenessState, now: Instant, ttl: Duration) {
+        let expired = self
+            .verified_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= ttl);
+        if !liveness.live || self.verified_epoch != liveness.epoch || expired {
+            self.leased = 0;
+            self.verified_at = None;
+        }
+    }
+
     fn try_use(&mut self) -> bool {
         if self.in_use < self.leased {
             self.in_use += 1;
@@ -178,8 +218,9 @@ struct LedgerState {
 
 impl ClusterLimits {
     /// A node's limits over `store`, seeding new ledgers from `spend`.
-    /// Use [`ClusterLimits::start`] to also clear stale rows and start the
-    /// flush task.
+    /// Use [`ClusterLimits::start_with_liveness`] to also clear stale rows and
+    /// start the flush task.
+    #[cfg(test)]
     pub(crate) fn new(
         store: Arc<dyn LimitStore>,
         spend: Arc<dyn SpendSource>,
@@ -189,12 +230,36 @@ impl ClusterLimits {
         Self::with_wall_clock(store, spend, settings, metrics, Arc::new(SystemTime::now))
     }
 
+    #[cfg(test)]
     pub(crate) fn with_wall_clock(
         store: Arc<dyn LimitStore>,
         spend: Arc<dyn SpendSource>,
         settings: ClusterLimitSettings,
         metrics: Arc<Metrics>,
         wall_clock: WallClock,
+    ) -> Self {
+        Self::build(store, spend, settings, metrics, wall_clock, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_liveness(
+        store: Arc<dyn LimitStore>,
+        spend: Arc<dyn SpendSource>,
+        settings: ClusterLimitSettings,
+        metrics: Arc<Metrics>,
+        wall_clock: WallClock,
+        liveness: LivenessCheck,
+    ) -> Self {
+        Self::build(store, spend, settings, metrics, wall_clock, Some(liveness))
+    }
+
+    fn build(
+        store: Arc<dyn LimitStore>,
+        spend: Arc<dyn SpendSource>,
+        settings: ClusterLimitSettings,
+        metrics: Arc<Metrics>,
+        wall_clock: WallClock,
+        liveness: Option<LivenessCheck>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -203,26 +268,35 @@ impl ClusterLimits {
                 settings,
                 metrics,
                 wall_clock,
+                liveness,
                 local: Mutex::new(Local::default()),
-                gate: RwLock::new(()),
+                gate: AsyncMutex::new(()),
                 logged: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    /// Builds a node's limits, deletes leases and holds left by an earlier
-    /// process with the same node id, and starts the flush task. Call it
-    /// after the node registered in `cluster_nodes`.
+    /// Builds a node's limits with a liveness check, deletes leases and holds
+    /// left by an earlier process with the same node id, and starts the flush
+    /// task. Call it after the node registered in `cluster_nodes`.
     ///
     /// # Errors
     /// Returns the store error if the stale rows cannot be deleted.
-    pub(crate) async fn start(
+    pub(crate) async fn start_with_liveness(
         store: Arc<dyn LimitStore>,
         spend: Arc<dyn SpendSource>,
         settings: ClusterLimitSettings,
         metrics: Arc<Metrics>,
+        liveness: LivenessCheck,
     ) -> Result<(Self, LimitFlusher), StoreError> {
-        let limits = Self::new(store, spend, settings, metrics);
+        let limits = Self::build(
+            store,
+            spend,
+            settings,
+            metrics,
+            Arc::new(SystemTime::now),
+            Some(liveness),
+        );
         limits.clear_node().await?;
         let flusher = limits.spawn_flusher();
         Ok((limits, flusher))
@@ -267,9 +341,17 @@ impl ClusterLimits {
     /// Takes one concurrency slot of `key` from this node's lease, claiming
     /// a block of up to `max` slots when the lease is used up.
     pub(crate) async fn acquire_slot(&self, key: &ScopeKey, max: u32) -> Result<(), Refusal> {
+        let liveness = self.shared.liveness_state();
+        if !liveness.live {
+            self.local().invalidate_all_leases();
+            self.unavailable(LimitClaimKind::Concurrency, &StoreError::NotLive);
+            return Err(Refusal::Unavailable);
+        }
+        let now = Instant::now();
         let claim = {
             let mut local = self.local();
             let slot = local.slots.entry(key.clone()).or_default();
+            slot.invalidate_if_stale(liveness, now, self.shared.settings.node_ttl);
             if slot.try_use() {
                 return Ok(());
             }
@@ -284,15 +366,25 @@ impl ClusterLimits {
             );
             return Err(Refusal::Unavailable);
         };
+        let liveness = self.shared.liveness_state();
+        if !liveness.live {
+            self.local().invalidate_all_leases();
+            self.unavailable(LimitClaimKind::Concurrency, &StoreError::NotLive);
+            return Err(Refusal::Unavailable);
+        }
+        let now = Instant::now();
         {
             let mut local = self.local();
             let slot = local.slots.entry(key.clone()).or_default();
+            slot.invalidate_if_stale(liveness, now, self.shared.settings.node_ttl);
             if slot.try_use() {
                 return Ok(());
             }
             slot.claiming = true;
         }
         let amount = u32::try_from(self.shared.settings.block(u64::from(max))).unwrap_or(max);
+        let claim_started = Instant::now();
+        let claim_epoch = liveness.epoch;
         // The claim runs to completion even if this admission is cancelled,
         // so slots granted by the store always reach the local lease.
         let limits = self.clone();
@@ -313,7 +405,12 @@ impl ClusterLimits {
             slot.claiming = false;
             slot.generation = slot.generation.wrapping_add(1);
             if let Ok(granted) = result {
-                slot.leased = slot.leased.saturating_add(granted);
+                let current = shared.liveness_state();
+                if current.live && current.epoch == claim_epoch {
+                    slot.leased = slot.leased.saturating_add(granted);
+                    slot.verified_epoch = claim_epoch;
+                    slot.verified_at = Some(claim_started);
+                }
             }
             result
         });
@@ -327,8 +424,14 @@ impl ClusterLimits {
                     u64::from(granted),
                     u64::from(amount),
                 );
+                let liveness = self.shared.liveness_state();
+                if !liveness.live {
+                    self.local().invalidate_all_leases();
+                    return Err(Refusal::Unavailable);
+                }
                 let mut local = self.local();
                 let slot = local.slots.entry(key.clone()).or_default();
+                slot.invalidate_if_stale(liveness, Instant::now(), self.shared.settings.node_ttl);
                 if slot.try_use() {
                     Ok(())
                 } else {
@@ -474,7 +577,7 @@ impl ClusterLimits {
     ) -> Result<(), LedgerRefusal> {
         let shared = &self.shared;
         for _ in 0..RESERVE_ATTEMPTS {
-            let Ok(gate) = timeout(STORE_TIMEOUT, shared.gate.read()).await else {
+            let Ok(gate) = timeout(STORE_TIMEOUT, shared.gate.lock()).await else {
                 self.ledger_errors(
                     requests,
                     &StoreError::Timeout {
@@ -483,9 +586,8 @@ impl ClusterLimits {
                 );
                 return Err(LedgerRefusal::Unavailable);
             };
-            // The amounts count in this node's holds before the store
-            // checks them, so concurrent reservations on this node see each
-            // other; they are taken back unless the reservation commits.
+            // The amounts count in this node's holds while the reservation
+            // runs, and are taken back unless the reservation commits.
             let mut tentative = Tentative {
                 limits: self,
                 requests,
@@ -496,6 +598,7 @@ impl ClusterLimits {
                 requests
                     .iter()
                     .map(|request| {
+                        let in_flight_spent = local.in_flight_spent(&request.key);
                         let state = local.ledgers.entry(request.key.clone()).or_default();
                         let own_held = state.outstanding;
                         state.outstanding = state.outstanding.saturating_add(request.amount);
@@ -503,7 +606,7 @@ impl ClusterLimits {
                             key: request.key.clone(),
                             limit: request.limit,
                             amount: request.amount,
-                            pending_spent: state.settled,
+                            pending_spent: state.settled.saturating_add(in_flight_spent),
                             own_held,
                         }
                     })
@@ -620,25 +723,51 @@ impl ClusterLimits {
     }
 
     /// Writes this node's holds, settled spend, token overage, and returned
-    /// slots in one transaction. On failure everything stays pending for
-    /// the next flush.
+    /// slots in one transaction. On an ambiguous failure the additive batch
+    /// keeps its sequence number so the next flush replays it idempotently.
     ///
     /// # Errors
     /// Returns the store error, after logging it.
     pub(crate) async fn flush(&self) -> Result<(), StoreError> {
+        self.flush_inner(false).await
+    }
+
+    /// Forces a flush to reconcile local concurrency leases against the store.
+    /// Used on heartbeat recovery before restoring readiness.
+    pub(crate) async fn reconcile_leases(&self) -> Result<(), StoreError> {
+        self.flush_inner(true).await
+    }
+
+    async fn flush_inner(&self, force: bool) -> Result<(), StoreError> {
         let shared = &self.shared;
-        let Ok(_gate) = timeout(STORE_TIMEOUT, shared.gate.write()).await else {
+        let Ok(_gate) = timeout(STORE_TIMEOUT, shared.gate.lock()).await else {
             let error = StoreError::Timeout { operation: "flush" };
             self.log_error(&error);
             return Err(error);
         };
-        let now = Instant::now();
-        let (batch, eligible, needed) = self.local().take_batch(now, shared.settings.heartbeat);
-        if needed {
+        // At most two passes: if an earlier unconfirmed batch was pending,
+        // pass 1 replays it with its original sequence and pass 2 flushes any
+        // new changes accumulated meanwhile.
+        for pass in 0..2 {
+            let now = Instant::now();
+            let liveness = shared.liveness_state();
+            let (batch, eligible, needed) =
+                self.local()
+                    .prepare_flush(now, shared.settings.heartbeat, force && pass == 0);
+            if !needed {
+                break;
+            }
+            let flush_started = Instant::now();
             match self.call("flush", shared.store.flush(&batch)).await {
-                Ok(leases) => self.local().reconcile(&leases, &eligible),
+                Ok(leases) => {
+                    let mut local = self.local();
+                    local.complete_flush(&leases, &eligible, flush_started, liveness.epoch);
+                    if !local.has_pending() {
+                        break;
+                    }
+                }
                 Err(error) => {
-                    self.local().restore(batch);
+                    self.local().holds_changed = true;
                     return Err(error);
                 }
             }
@@ -754,32 +883,81 @@ impl ClusterLimits {
 }
 
 impl Local {
-    /// Builds the next flush: absolute holds, and the pending spend,
-    /// overage, and slot returns, taken out of the local state. Also returns
-    /// the slot leases a flush may reconcile (with their claim generation)
-    /// and whether the flush has anything to do.
-    fn take_batch(
+    fn invalidate_all_leases(&mut self) {
+        for slot in self.slots.values_mut() {
+            slot.leased = 0;
+            slot.verified_at = None;
+        }
+    }
+
+    fn in_flight_spent(&self, key: &LedgerKey) -> u128 {
+        self.in_flight.as_ref().map_or(0, |pending| {
+            pending
+                .spent
+                .iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, amount)| *amount)
+                .fold(0, u128::saturating_add)
+        })
+    }
+
+    fn has_pending(&self) -> bool {
+        self.in_flight.is_some()
+            || self.holds_changed
+            || self.ledgers.values().any(|state| state.settled > 0)
+            || !self.overage.is_empty()
+    }
+
+    /// Builds the next flush: if an earlier additive batch is unconfirmed,
+    /// replays it with its original sequence and the current holds; otherwise
+    /// drains pending spend, overage, and slot returns into a new sequence.
+    fn prepare_flush(
         &mut self,
         now: Instant,
         heartbeat: Duration,
+        force: bool,
     ) -> (FlushBatch, Vec<(ScopeKey, u64)>, bool) {
-        let mut batch = FlushBatch::default();
+        let mut holds: Vec<(LedgerKey, u128)> = self
+            .ledgers
+            .iter()
+            .filter(|(_, state)| state.outstanding > 0)
+            .map(|(key, state)| (key.clone(), state.outstanding))
+            .collect();
+        holds.sort();
+        let eligible: Vec<(ScopeKey, u64)> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| !slot.claiming)
+            .map(|(key, slot)| (key.clone(), slot.generation))
+            .collect();
+
+        if let Some(pending) = &self.in_flight {
+            self.holds_changed = false;
+            return (
+                FlushBatch {
+                    seq: pending.seq,
+                    holds,
+                    spent: pending.spent.clone(),
+                    overage: pending.overage.clone(),
+                    returned: pending.returned.clone(),
+                },
+                eligible,
+                true,
+            );
+        }
+
+        let mut spent = Vec::new();
         for (key, state) in &mut self.ledgers {
-            if state.outstanding > 0 {
-                batch.holds.push((key.clone(), state.outstanding));
-            }
             if state.settled > 0 {
-                batch
-                    .spent
-                    .push((key.clone(), std::mem::take(&mut state.settled)));
+                spent.push((key.clone(), std::mem::take(&mut state.settled)));
             }
         }
         // Ledger rows are locked in key order, as reservations do.
-        batch.holds.sort();
-        batch.spent.sort();
-        batch.overage = self.overage.drain().collect();
-        batch.overage.sort();
+        spent.sort();
+        let mut overage: Vec<(WindowKey, u64)> = self.overage.drain().collect();
+        overage.sort();
 
+        let mut returned = Vec::new();
         let started = *self.return_started.get_or_insert(now);
         if now.duration_since(started) >= heartbeat {
             for (key, slot) in &mut self.slots {
@@ -787,58 +965,80 @@ impl Local {
                 let surplus = slot.leased.saturating_sub(used);
                 if surplus > 0 {
                     slot.leased -= surplus;
-                    batch.returned.push((key.clone(), surplus));
+                    returned.push((key.clone(), surplus));
                 }
                 slot.peak = slot.in_use;
             }
-            batch.returned.sort();
+            returned.sort();
             self.return_started = Some(now);
         }
-        let eligible: Vec<(ScopeKey, u64)> = self
-            .slots
-            .iter()
-            .filter(|(_, slot)| !slot.claiming)
-            .map(|(key, slot)| (key.clone(), slot.generation))
-            .collect();
+        let has_additive = !spent.is_empty() || !overage.is_empty() || !returned.is_empty();
         let leases = self.slots.values().any(|slot| slot.leased > 0);
-        let needed = self.holds_changed
-            || leases
-            || !batch.spent.is_empty()
-            || !batch.overage.is_empty()
-            || !batch.returned.is_empty();
+        let needed = force || self.holds_changed || leases || has_additive;
         self.holds_changed = false;
-        (batch, eligible, needed)
+        if !needed {
+            return (FlushBatch::default(), eligible, false);
+        }
+        let seq = if has_additive {
+            self.next_flush_seq = self.next_flush_seq.saturating_add(1);
+            let seq = self.next_flush_seq;
+            self.in_flight = Some(PendingAdditive {
+                seq,
+                spent: spent.clone(),
+                overage: overage.clone(),
+                returned: returned.clone(),
+            });
+            seq
+        } else {
+            0
+        };
+        (
+            FlushBatch {
+                seq,
+                holds,
+                spent,
+                overage,
+                returned,
+            },
+            eligible,
+            true,
+        )
     }
 
-    /// Puts a failed flush's pending changes back.
-    fn restore(&mut self, batch: FlushBatch) {
-        for (key, spent) in batch.spent {
-            let state = self.ledgers.entry(key).or_default();
-            state.settled = state.settled.saturating_add(spent);
-        }
-        for (key, over) in batch.overage {
-            let pending = self.overage.entry(key).or_default();
-            *pending = pending.saturating_add(over);
-        }
-        for (key, returned) in batch.returned {
-            let slot = self.slots.entry(key).or_default();
-            slot.leased = slot.leased.saturating_add(returned);
-        }
-        self.holds_changed = true;
-    }
-
-    /// Lowers local leases to the stored ones: leases deleted by other
-    /// nodes (while this node was not live) no longer admit requests.
-    fn reconcile(&mut self, stored: &[(ScopeKey, u32)], eligible: &[(ScopeKey, u64)]) {
-        let stored: HashMap<&ScopeKey, u32> =
+    /// Clears the confirmed in-flight batch and reconciles local leases to
+    /// the stored counts.
+    fn complete_flush(
+        &mut self,
+        stored: &[(ScopeKey, u32)],
+        eligible: &[(ScopeKey, u64)],
+        flush_started: Instant,
+        epoch: u64,
+    ) {
+        self.in_flight = None;
+        let stored_map: HashMap<&ScopeKey, u32> =
             stored.iter().map(|(key, slots)| (key, *slots)).collect();
         for (key, generation) in eligible {
             if let Some(slot) = self.slots.get_mut(key)
                 && slot.generation == *generation
                 && !slot.claiming
             {
-                let stored = stored.get(key).copied().unwrap_or(0);
-                slot.leased = slot.leased.min(stored);
+                let stored = stored_map.get(key).copied().unwrap_or(0);
+                slot.leased = stored;
+                slot.verified_epoch = epoch;
+                slot.verified_at = Some(flush_started);
+            }
+        }
+        for (key, slots) in stored {
+            if *slots > 0 && !self.slots.contains_key(key) {
+                self.slots.insert(
+                    key.clone(),
+                    SlotState {
+                        leased: *slots,
+                        verified_epoch: epoch,
+                        verified_at: Some(flush_started),
+                        ..SlotState::default()
+                    },
+                );
             }
         }
     }

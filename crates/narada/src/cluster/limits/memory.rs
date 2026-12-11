@@ -28,20 +28,43 @@ pub(crate) struct MemoryDatabase {
 struct State {
     /// The database clock, in seconds.
     clock: u64,
-    /// Last heartbeat of each registered node.
-    nodes: HashMap<String, u64>,
+    next_generation: u64,
+    /// Active registration of each node id.
+    nodes: HashMap<String, NodeRecord>,
     failing: bool,
+    /// When true, `flush` commits to state and then returns a timeout error
+    /// (simulating a lost commit acknowledgement).
+    fail_after_flush_commit: bool,
     windows: HashMap<WindowKey, u64>,
     leases: HashMap<ScopeKey, HashMap<String, u32>>,
     ledgers: HashMap<LedgerKey, u128>,
     holds: HashMap<LedgerKey, HashMap<String, u128>>,
 }
 
+#[derive(Clone, Copy)]
+struct NodeRecord {
+    generation: u64,
+    heartbeat: u64,
+    last_flush_seq: u64,
+}
+
 impl State {
     fn is_live(&self, node: &str, ttl: Duration) -> bool {
         self.nodes
             .get(node)
-            .is_some_and(|heartbeat| heartbeat + ttl.as_secs() > self.clock)
+            .is_some_and(|record| record.heartbeat + ttl.as_secs() > self.clock)
+    }
+
+    fn owns_registration(&self, node: &str, generation: u64) -> bool {
+        self.nodes
+            .get(node)
+            .is_some_and(|record| record.generation == generation)
+    }
+
+    fn is_live_owner(&self, node: &str, generation: u64, ttl: Duration) -> bool {
+        self.nodes.get(node).is_some_and(|record| {
+            record.generation == generation && record.heartbeat + ttl.as_secs() > self.clock
+        })
     }
 }
 
@@ -50,19 +73,47 @@ impl MemoryDatabase {
         Arc::new(Self::default())
     }
 
-    /// A store acting for `node`, which is registered as live now.
+    /// A store acting for a new process registration of `node`, live now.
     pub(crate) fn store(self: &Arc<Self>, node: &str) -> Arc<MemoryLimitStore> {
-        self.heartbeat(node);
+        let generation = {
+            let mut state = self.lock();
+            state.next_generation += 1;
+            let generation = state.next_generation;
+            let clock = state.clock;
+            state.nodes.insert(
+                node.to_owned(),
+                NodeRecord {
+                    generation,
+                    heartbeat: clock,
+                    last_flush_seq: 0,
+                },
+            );
+            generation
+        };
         Arc::new(MemoryLimitStore {
             database: Arc::clone(self),
             node: node.to_owned(),
+            generation,
         })
     }
 
     pub(crate) fn heartbeat(&self, node: &str) {
         let mut state = self.lock();
         let clock = state.clock;
-        state.nodes.insert(node.to_owned(), clock);
+        if let Some(record) = state.nodes.get_mut(node) {
+            record.heartbeat = clock;
+        } else {
+            state.next_generation += 1;
+            let generation = state.next_generation;
+            state.nodes.insert(
+                node.to_owned(),
+                NodeRecord {
+                    generation,
+                    heartbeat: clock,
+                    last_flush_seq: 0,
+                },
+            );
+        }
     }
 
     /// Deletes the node's registration, as a graceful shutdown does.
@@ -76,6 +127,14 @@ impl MemoryDatabase {
 
     pub(crate) fn set_failing(&self, failing: bool) {
         self.lock().failing = failing;
+    }
+
+    pub(crate) fn set_fail_after_flush_commit(&self, fail: bool) {
+        self.lock().fail_after_flush_commit = fail;
+    }
+
+    pub(crate) fn window_used(&self, key: &WindowKey) -> u64 {
+        self.lock().windows.get(key).copied().unwrap_or(0)
     }
 
     /// Slots leased for `key` by any node, live or not.
@@ -104,10 +163,11 @@ impl MemoryDatabase {
     }
 }
 
-/// The simulated store of one node.
+/// The simulated store of one node registration.
 pub(crate) struct MemoryLimitStore {
     database: Arc<MemoryDatabase>,
     node: String,
+    generation: u64,
 }
 
 impl MemoryLimitStore {
@@ -131,11 +191,17 @@ impl LimitStore for MemoryLimitStore {
     fn clear_node(&self) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
             let mut state = self.begin("clear_node").await?;
+            if !state.owns_registration(&self.node, self.generation) {
+                return Err(StoreError::NotLive);
+            }
             for leases in state.leases.values_mut() {
                 leases.remove(&self.node);
             }
             for holds in state.holds.values_mut() {
                 holds.remove(&self.node);
+            }
+            if let Some(record) = state.nodes.get_mut(&self.node) {
+                record.last_flush_seq = 0;
             }
             Ok(())
         })
@@ -165,7 +231,7 @@ impl LimitStore for MemoryLimitStore {
     ) -> BoxFuture<'a, Result<u32, StoreError>> {
         Box::pin(async move {
             let mut state = self.begin("claim_slots").await?;
-            if !state.is_live(&self.node, ttl) {
+            if !state.is_live_owner(&self.node, self.generation, ttl) {
                 return Err(StoreError::NotLive);
             }
             let live: Vec<String> = state
@@ -197,7 +263,7 @@ impl LimitStore for MemoryLimitStore {
     ) -> BoxFuture<'a, Result<ReserveOutcome, StoreError>> {
         Box::pin(async move {
             let mut state = self.begin("reserve").await?;
-            if !state.is_live(&self.node, ttl) {
+            if !state.is_live_owner(&self.node, self.generation, ttl) {
                 return Err(StoreError::NotLive);
             }
             let missing: Vec<usize> = reservations
@@ -259,9 +325,39 @@ impl LimitStore for MemoryLimitStore {
     ) -> BoxFuture<'a, Result<Vec<(ScopeKey, u32)>, StoreError>> {
         Box::pin(async move {
             let mut state = self.begin("flush").await?;
-            for (key, spent) in &batch.spent {
-                if let Some(ledger) = state.ledgers.get_mut(key) {
-                    *ledger = ledger.saturating_add(*spent);
+            if !state.owns_registration(&self.node, self.generation) {
+                return Err(StoreError::NotLive);
+            }
+            let apply_additive = if batch.seq > 0 {
+                let record = state.nodes.get_mut(&self.node);
+                match record {
+                    Some(record) if batch.seq > record.last_flush_seq => {
+                        record.last_flush_seq = batch.seq;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if apply_additive {
+                for (key, spent) in &batch.spent {
+                    if let Some(ledger) = state.ledgers.get_mut(key) {
+                        *ledger = ledger.saturating_add(*spent);
+                    }
+                }
+                for (key, over) in &batch.overage {
+                    let used = state.windows.entry(key.clone()).or_default();
+                    *used = used.saturating_add(*over);
+                }
+                for (key, returned) in &batch.returned {
+                    if let Some(slots) = state
+                        .leases
+                        .get_mut(key)
+                        .and_then(|leases| leases.get_mut(&self.node))
+                    {
+                        *slots = slots.saturating_sub(*returned);
+                    }
                 }
             }
             for holds in state.holds.values_mut() {
@@ -274,25 +370,15 @@ impl LimitStore for MemoryLimitStore {
                     .or_default()
                     .insert(self.node.clone(), *reserved);
             }
-            for (key, over) in &batch.overage {
-                let used = state.windows.entry(key.clone()).or_default();
-                *used = used.saturating_add(*over);
-            }
-            for (key, returned) in &batch.returned {
-                if let Some(slots) = state
-                    .leases
-                    .get_mut(key)
-                    .and_then(|leases| leases.get_mut(&self.node))
-                {
-                    *slots = slots.saturating_sub(*returned);
-                }
-            }
             let mut leases = Vec::new();
             for (key, by_node) in &mut state.leases {
                 by_node.retain(|_, slots| *slots > 0);
                 if let Some(slots) = by_node.get(&self.node) {
                     leases.push((key.clone(), *slots));
                 }
+            }
+            if state.fail_after_flush_commit {
+                return Err(StoreError::Timeout { operation: "flush" });
             }
             Ok(leases)
         })

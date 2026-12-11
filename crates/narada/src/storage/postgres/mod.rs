@@ -133,7 +133,16 @@ impl Postgres {
             .build()
             .map_err(|_| StorageError::Postgres(None))?;
         let mut client = pool.get().await?;
-        let schema_version = schema::migrate(&mut client).await?;
+        let migrate_timeout = settings.connect_timeout + super::POSTGRES_OPERATION_MARGIN;
+        let schema_version =
+            match tokio::time::timeout(migrate_timeout, schema::migrate(&mut client)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    // Discard the stalled session instead of returning it to the pool.
+                    drop(deadpool_postgres::Object::take(client));
+                    return Err(StorageError::Unavailable(None));
+                }
+            };
         drop(client);
         Ok(Self {
             inner: Arc::new(Inner {
