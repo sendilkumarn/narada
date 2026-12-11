@@ -253,7 +253,11 @@ impl Postgres {
         batch_size: usize,
     ) -> Result<usize, StorageError> {
         let limit = i64::try_from(batch_size).map_err(|_| StorageError::Invalid)?;
-        let client = self.client().await?;
+        // Discard the connection on drop unless the session lock is confirmed
+        // released (or never acquired), so cancellation never returns a locked
+        // session to the pool.
+        let guard = RetentionLockGuard::new(self.client().await?);
+        let client = guard.client()?;
         let locked: bool = client
             .query_one(
                 &format!("SELECT pg_try_advisory_lock($1, {})", advisory_key()),
@@ -262,6 +266,7 @@ impl Postgres {
             .await?
             .get(0);
         if !locked {
+            guard.release();
             return Ok(0);
         }
         let result = async {
@@ -283,16 +288,47 @@ impl Postgres {
         }
         .await;
         let unlocked = client
-            .execute(
+            .query_one(
                 &format!("SELECT pg_advisory_unlock($1, {})", advisory_key()),
                 &[&RETENTION_LOCK],
             )
-            .await;
-        if unlocked.is_err() {
-            // Never return a connection that may still hold the lock.
-            drop(deadpool_postgres::Object::take(client));
+            .await
+            .ok()
+            .is_some_and(|row| row.get::<_, bool>(0));
+        if unlocked {
+            guard.release();
         }
         result
+    }
+}
+
+/// Discards a pooled connection on drop unless [`Self::release`] confirms it no
+/// longer holds the session-level retention advisory lock.
+struct RetentionLockGuard {
+    client: Option<deadpool_postgres::Object>,
+}
+
+impl RetentionLockGuard {
+    fn new(client: deadpool_postgres::Object) -> Self {
+        Self {
+            client: Some(client),
+        }
+    }
+
+    fn client(&self) -> Result<&deadpool_postgres::Object, StorageError> {
+        self.client.as_ref().ok_or(StorageError::Unavailable(None))
+    }
+
+    fn release(mut self) {
+        drop(self.client.take());
+    }
+}
+
+impl Drop for RetentionLockGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            drop(deadpool_postgres::Object::take(client));
+        }
     }
 }
 

@@ -48,10 +48,10 @@ const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// may take: the 10 s statement timeout plus a margin. The statement timeout
 /// is enforced by the server, so a server that stops responding without
 /// closing connections would otherwise hold callers indefinitely.
-const POSTGRES_OPERATION_MARGIN: Duration = Duration::from_secs(15);
+pub(super) const POSTGRES_OPERATION_MARGIN: Duration = Duration::from_secs(15);
 
 /// Bounds one PostgreSQL operation; a timeout is [`StorageError::Unavailable`].
-async fn bounded<T>(
+pub(super) async fn bounded<T>(
     postgres: &postgres::Postgres,
     operation: impl Future<Output = Result<T, StorageError>>,
 ) -> Result<T, StorageError> {

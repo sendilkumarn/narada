@@ -8,7 +8,10 @@
 //! locked in key order. Amounts above `BIGINT` travel as decimal text cast
 //! to `NUMERIC`, never as floating point.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use deadpool_postgres::{Pool, Transaction};
 use tokio_postgres::types::ToSql;
@@ -38,19 +41,21 @@ macro_rules! live {
     };
 }
 
-/// The shared limits in PostgreSQL, bound to one node.
+/// The shared limits in PostgreSQL, bound to one node registration.
 pub(crate) struct PostgresLimitStore {
     pool: Pool,
     node_id: Arc<str>,
+    started_at: SystemTime,
 }
 
 impl PostgresLimitStore {
     /// A store over `pool` (whose sessions use the schema holding the
-    /// cluster tables) acting for `node_id`.
-    pub(crate) fn new(pool: Pool, node_id: impl Into<Arc<str>>) -> Self {
+    /// cluster tables) acting for `node_id` registered at `started_at`.
+    pub(crate) fn new(pool: Pool, node_id: impl Into<Arc<str>>, started_at: SystemTime) -> Self {
         Self {
             pool,
             node_id: node_id.into(),
+            started_at,
         }
     }
 
@@ -100,21 +105,60 @@ fn amount(text: &str, operation: &'static str) -> Result<u128, StoreError> {
     Ok(digits.parse().unwrap_or(u128::MAX))
 }
 
-async fn is_live(
+/// Locks this process's `cluster_nodes` row (`FOR SHARE`) and verifies that
+/// its `started_at` generation still matches and its heartbeat is within `ttl`.
+async fn fence_live(
     transaction: &Transaction<'_>,
     node_id: &str,
+    started_at: SystemTime,
     ttl: f64,
     operation: &'static str,
-) -> Result<bool, StoreError> {
+) -> Result<(), StoreError> {
     let statement = transaction
-        .prepare_cached(concat!("SELECT ", live!("$1", "$2")))
+        .prepare_cached(
+            "SELECT 1 FROM cluster_nodes \
+             WHERE node_id = $1 AND started_at = $2 \
+             AND heartbeat_at > now() - make_interval(secs => $3) \
+             FOR SHARE",
+        )
         .await
         .map_err(database(operation))?;
     let row = transaction
-        .query_one(&statement, &[&node_id, &ttl])
+        .query_opt(&statement, &[&node_id, &started_at, &ttl])
         .await
         .map_err(database(operation))?;
-    row.try_get(0).map_err(database(operation))
+    if row.is_some() {
+        Ok(())
+    } else {
+        Err(StoreError::NotLive)
+    }
+}
+
+/// Locks this process's `cluster_nodes` row (`FOR SHARE`) and verifies that
+/// its `started_at` generation still matches (no replacement took over).
+async fn fence_owner(
+    transaction: &Transaction<'_>,
+    node_id: &str,
+    started_at: SystemTime,
+    operation: &'static str,
+) -> Result<(), StoreError> {
+    let statement = transaction
+        .prepare_cached(
+            "SELECT 1 FROM cluster_nodes \
+             WHERE node_id = $1 AND started_at = $2 \
+             FOR SHARE",
+        )
+        .await
+        .map_err(database(operation))?;
+    let row = transaction
+        .query_opt(&statement, &[&node_id, &started_at])
+        .await
+        .map_err(database(operation))?;
+    if row.is_some() {
+        Ok(())
+    } else {
+        Err(StoreError::NotLive)
+    }
 }
 
 impl LimitStore for PostgresLimitStore {
@@ -124,9 +168,11 @@ impl LimitStore for PostgresLimitStore {
             let mut client = self.client(OPERATION).await?;
             let transaction = client.transaction().await.map_err(database(OPERATION))?;
             let node_id: &str = &self.node_id;
+            fence_owner(&transaction, node_id, self.started_at, OPERATION).await?;
             for sql in [
                 "DELETE FROM ledger_holds WHERE node_id = $1",
                 "DELETE FROM concurrency_leases WHERE node_id = $1",
+                "DELETE FROM limit_flushes WHERE node_id = $1",
             ] {
                 transaction
                     .execute(sql, &[&node_id])
@@ -195,9 +241,7 @@ impl LimitStore for PostgresLimitStore {
             let transaction = client.transaction().await.map_err(database(OPERATION))?;
             let ttl = ttl_seconds(ttl);
             let node_id: &str = &self.node_id;
-            if !is_live(&transaction, node_id, ttl, OPERATION).await? {
-                return Err(StoreError::NotLive);
-            }
+            fence_live(&transaction, node_id, self.started_at, ttl, OPERATION).await?;
             let scope: &str = &key.scope;
             let hash: &str = &key.hash;
             let params: [&(dyn ToSql + Sync); 2] = [&scope, &hash];
@@ -270,9 +314,7 @@ impl LimitStore for PostgresLimitStore {
             let transaction = client.transaction().await.map_err(database(OPERATION))?;
             let ttl = ttl_seconds(ttl);
             let node_id: &str = &self.node_id;
-            if !is_live(&transaction, node_id, ttl, OPERATION).await? {
-                return Err(StoreError::NotLive);
-            }
+            fence_live(&transaction, node_id, self.started_at, ttl, OPERATION).await?;
             let lock = transaction
                 .prepare_cached(
                     "SELECT spent::TEXT FROM limit_ledgers WHERE scope = $1 AND limit_hash = $2 \
@@ -432,26 +474,106 @@ impl LimitStore for PostgresLimitStore {
             let mut client = self.client(OPERATION).await?;
             let transaction = client.transaction().await.map_err(database(OPERATION))?;
             let node_id: &str = &self.node_id;
-            // Ledgers in key order, as reservations lock them. A ledger
-            // without a row (pruned) is skipped: its next row is seeded
-            // from stored usage, which includes this spend.
-            for (key, spent) in &batch.spent {
-                let scope: &str = &key.scope.scope;
-                let hash: &str = &key.scope.hash;
+            fence_owner(&transaction, node_id, self.started_at, OPERATION).await?;
+            let apply_additive = if batch.seq > 0 {
+                let seq = i64::try_from(batch.seq).map_err(|_| StoreError::Database {
+                    operation: OPERATION,
+                    code: None,
+                })?;
                 transaction
                     .execute(
-                        "UPDATE limit_ledgers SET spent = spent + CAST($5::TEXT AS NUMERIC) \
-                         WHERE scope = $1 AND limit_hash = $2 AND kind = $3 AND period_key = $4",
-                        &[
-                            &scope,
-                            &hash,
-                            &ledger_kind_str(key.kind),
-                            &period_key(key),
-                            &spent.to_string(),
-                        ],
+                        "INSERT INTO limit_flushes (node_id, started_at, last_seq) \
+                         VALUES ($1, $2, 0) \
+                         ON CONFLICT (node_id) DO UPDATE \
+                         SET started_at = EXCLUDED.started_at, last_seq = 0 \
+                         WHERE limit_flushes.started_at <> EXCLUDED.started_at",
+                        &[&node_id, &self.started_at],
                     )
                     .await
                     .map_err(database(OPERATION))?;
+                let row = transaction
+                    .query_one(
+                        "SELECT last_seq FROM limit_flushes \
+                         WHERE node_id = $1 AND started_at = $2 FOR UPDATE",
+                        &[&node_id, &self.started_at],
+                    )
+                    .await
+                    .map_err(database(OPERATION))?;
+                let last_seq: i64 = row.try_get(0).map_err(database(OPERATION))?;
+                if seq > last_seq {
+                    transaction
+                        .execute(
+                            "UPDATE limit_flushes SET last_seq = $3 \
+                             WHERE node_id = $1 AND started_at = $2",
+                            &[&node_id, &self.started_at, &seq],
+                        )
+                        .await
+                        .map_err(database(OPERATION))?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if apply_additive {
+                // Ledgers in key order, as reservations lock them. A ledger
+                // without a row (pruned) is skipped: its next row is seeded
+                // from stored usage, which includes this spend.
+                for (key, spent) in &batch.spent {
+                    let scope: &str = &key.scope.scope;
+                    let hash: &str = &key.scope.hash;
+                    transaction
+                        .execute(
+                            "UPDATE limit_ledgers SET spent = spent + CAST($5::TEXT AS NUMERIC) \
+                             WHERE scope = $1 AND limit_hash = $2 AND kind = $3 AND period_key = $4",
+                            &[
+                                &scope,
+                                &hash,
+                                &ledger_kind_str(key.kind),
+                                &period_key(key),
+                                &spent.to_string(),
+                            ],
+                        )
+                        .await
+                        .map_err(database(OPERATION))?;
+                }
+                for (key, over) in &batch.overage {
+                    let scope: &str = &key.scope.scope;
+                    let hash: &str = &key.scope.hash;
+                    transaction
+                        .execute(
+                            "INSERT INTO limit_windows AS w \
+                             (scope, limit_hash, kind, window_start, used, last_grant) \
+                             VALUES ($1, $2, $3, $4::BIGINT, $5::BIGINT, 0) \
+                             ON CONFLICT (scope, limit_hash, kind, window_start) \
+                             DO UPDATE SET used = LEAST(w.used, $6::BIGINT) \
+                             + LEAST(EXCLUDED.used, $6::BIGINT)",
+                            &[
+                                &scope,
+                                &hash,
+                                &key.kind.as_str(),
+                                &key.start,
+                                &bigint(*over),
+                                &MAX_WINDOW_USED,
+                            ],
+                        )
+                        .await
+                        .map_err(database(OPERATION))?;
+                }
+                for (key, returned) in &batch.returned {
+                    let scope: &str = &key.scope;
+                    let hash: &str = &key.hash;
+                    let returned = i32::try_from(*returned).unwrap_or(i32::MAX);
+                    transaction
+                        .execute(
+                            "UPDATE concurrency_leases SET slots = GREATEST(slots - $4, 0) \
+                             WHERE scope = $1 AND limit_hash = $2 AND node_id = $3",
+                            &[&scope, &hash, &node_id, &returned],
+                        )
+                        .await
+                        .map_err(database(OPERATION))?;
+                }
             }
             transaction
                 .execute("DELETE FROM ledger_holds WHERE node_id = $1", &[&node_id])
@@ -473,42 +595,6 @@ impl LimitStore for PostgresLimitStore {
                             &node_id,
                             &reserved.to_string(),
                         ],
-                    )
-                    .await
-                    .map_err(database(OPERATION))?;
-            }
-            for (key, over) in &batch.overage {
-                let scope: &str = &key.scope.scope;
-                let hash: &str = &key.scope.hash;
-                transaction
-                    .execute(
-                        "INSERT INTO limit_windows AS w \
-                         (scope, limit_hash, kind, window_start, used, last_grant) \
-                         VALUES ($1, $2, $3, $4::BIGINT, $5::BIGINT, 0) \
-                         ON CONFLICT (scope, limit_hash, kind, window_start) \
-                         DO UPDATE SET used = LEAST(w.used, $6::BIGINT) \
-                         + LEAST(EXCLUDED.used, $6::BIGINT)",
-                        &[
-                            &scope,
-                            &hash,
-                            &key.kind.as_str(),
-                            &key.start,
-                            &bigint(*over),
-                            &MAX_WINDOW_USED,
-                        ],
-                    )
-                    .await
-                    .map_err(database(OPERATION))?;
-            }
-            for (key, returned) in &batch.returned {
-                let scope: &str = &key.scope;
-                let hash: &str = &key.hash;
-                let returned = i32::try_from(*returned).unwrap_or(i32::MAX);
-                transaction
-                    .execute(
-                        "UPDATE concurrency_leases SET slots = GREATEST(slots - $4, 0) \
-                         WHERE scope = $1 AND limit_hash = $2 AND node_id = $3",
-                        &[&scope, &hash, &node_id, &returned],
                     )
                     .await
                     .map_err(database(OPERATION))?;
@@ -644,18 +730,43 @@ pub(crate) mod testing {
         }
 
         /// Registers `node` with a heartbeat `age_seconds` ago by the
-        /// database clock.
-        pub(crate) async fn heartbeat(&self, node: &str, age_seconds: f64) {
+        /// database clock and returns its `started_at`.
+        pub(crate) async fn heartbeat(
+            &self,
+            node: &str,
+            age_seconds: f64,
+        ) -> std::time::SystemTime {
             let client = self.pool.get().await.unwrap();
             client
-                .execute(
+                .query_one(
                     "INSERT INTO cluster_nodes (node_id, version, started_at, heartbeat_at) \
-                     VALUES ($1, 'test', now(), now() - make_interval(secs => $2)) \
-                     ON CONFLICT (node_id) DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at",
+                     VALUES ($1, 'test', clock_timestamp(), now() - make_interval(secs => $2)) \
+                     ON CONFLICT (node_id) DO UPDATE SET heartbeat_at = EXCLUDED.heartbeat_at \
+                     RETURNING started_at",
                     &[&node, &age_seconds],
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .get(0)
+        }
+
+        /// Replaces `node`'s registration with a fresh `started_at` (as a
+        /// replacement process taking over a dead `node_id` does).
+        pub(crate) async fn register_replacement(&self, node: &str) -> std::time::SystemTime {
+            let client = self.pool.get().await.unwrap();
+            client
+                .query_one(
+                    "INSERT INTO cluster_nodes (node_id, version, started_at, heartbeat_at) \
+                     VALUES ($1, 'test', clock_timestamp(), now()) \
+                     ON CONFLICT (node_id) DO UPDATE SET \
+                     started_at = GREATEST(clock_timestamp(), cluster_nodes.started_at + interval '1 millisecond'), \
+                     heartbeat_at = now() \
+                     RETURNING started_at",
+                    &[&node],
+                )
+                .await
+                .unwrap()
+                .get(0)
         }
 
         pub(crate) async fn query_i64(&self, sql: &str) -> i64 {

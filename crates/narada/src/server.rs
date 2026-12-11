@@ -400,16 +400,32 @@ async fn start_cluster_limits(
         node_ttl: node.node_ttl(),
         heartbeat: cluster.heartbeat(),
     };
-    let store = Arc::new(PostgresLimitStore::new(node.pool().clone(), node.node_id()));
+    let store = Arc::new(PostgresLimitStore::new(
+        node.pool().clone(),
+        node.node_id(),
+        node.started_at(),
+    ));
     let spend = Arc::new(StoredSpend(storage.clone()));
-    ClusterLimits::start(store, spend, settings, Arc::clone(metrics))
-        .await
-        .with_context(|| {
-            format!(
-                "cannot start cluster limits with the database at {}",
-                setting(storage)
-            )
-        })
+    let (limits, flusher) = ClusterLimits::start_with_liveness(
+        store,
+        spend,
+        settings,
+        Arc::clone(metrics),
+        node.liveness(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "cannot start cluster limits with the database at {}",
+            setting(storage)
+        )
+    })?;
+    let reconcile = limits.clone();
+    node.set_on_recover(Arc::new(move || {
+        let reconcile = reconcile.clone();
+        Box::pin(async move { reconcile.reconcile_leases().await.is_ok() })
+    }));
+    Ok((limits, flusher))
 }
 
 /// Seeds cluster ledgers from the usage stored for their periods.

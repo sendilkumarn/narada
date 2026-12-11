@@ -59,3 +59,11 @@ CREATE TABLE ledger_holds (
 );
 
 CREATE INDEX ledger_holds_node_id ON ledger_holds (node_id);
+
+-- Last applied flush sequence per node registration, so retrying an ambiguous
+-- flush applies its additive updates (spend, overage, slot returns) once.
+CREATE TABLE limit_flushes (
+    node_id TEXT NOT NULL PRIMARY KEY,
+    started_at TIMESTAMPTZ NOT NULL,
+    last_seq BIGINT NOT NULL CHECK (last_seq >= 0)
+);

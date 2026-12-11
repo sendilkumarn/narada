@@ -13,8 +13,8 @@ use std::{
 };
 
 use super::{
-    BoxFuture, ClusterLimitSettings, LedgerKey, LimitStore, ScopeKey, SpendSource, StoreError,
-    WindowKey, WindowKind,
+    BoxFuture, ClusterLimitSettings, FlushBatch, LedgerKey, LimitStore, LivenessState, Reservation,
+    ReserveOutcome, ScopeKey, SpendSource, StoreError, WindowKey, WindowKind,
     memory::MemoryDatabase,
     node::{ClusterLimits, seconds_to_next_window, window_start},
     postgres::{PostgresLimitStore, testing},
@@ -129,12 +129,12 @@ impl Harness for Arc<MemoryDatabase> {
 
 impl Harness for testing::Schema {
     async fn store(&self, node: &str) -> Arc<dyn LimitStore> {
-        self.heartbeat(node, 0.0).await;
-        Arc::new(PostgresLimitStore::new(self.pool.clone(), node))
+        let started_at = self.heartbeat(node, 0.0).await;
+        Arc::new(PostgresLimitStore::new(self.pool.clone(), node, started_at))
     }
 
     async fn kill(&self, node: &str) {
-        self.heartbeat(node, 3_600.0).await;
+        let _ = self.heartbeat(node, 3_600.0).await;
     }
 
     async fn spent(&self, key: &LedgerKey) -> Option<u128> {
@@ -952,6 +952,362 @@ mod memory {
             1
         );
     }
+
+    /// Cached concurrency slots are invalidated when liveness lapses, on
+    /// recovery into a new epoch before flush, or when the local lease TTL
+    /// expires.
+    #[tokio::test(start_paused = true)]
+    async fn expired_or_lapsed_concurrency_leases_cannot_admit_on_fast_path() {
+        let database = database();
+        let wall = Wall::new();
+        let spend = Arc::new(FakeSpend::default());
+        let concurrency = limits(|l| l.max_concurrent_requests = Some(2));
+        let scopes = vec![(key(), concurrency)];
+
+        let live = Arc::new(AtomicBool::new(true));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let check = {
+            let live = Arc::clone(&live);
+            let epoch = Arc::clone(&epoch);
+            Arc::new(move || LivenessState {
+                live: live.load(Ordering::SeqCst),
+                epoch: epoch.load(Ordering::SeqCst),
+            })
+        };
+        let a_limits = ClusterLimits::with_liveness(
+            database.store("node-a"),
+            spend.clone(),
+            settings(1.0),
+            Arc::new(Metrics::default()),
+            wall.clock(),
+            check,
+        );
+        let a_limiter =
+            Limiter::clustered_with_wall_clock(scopes.clone(), a_limits.clone(), wall.clock());
+        let b = Node::new(&database, "node-b", &spend, settings(1.0), &wall, scopes).await;
+
+        // A claims both slots, then releases one so one cached slot sits idle.
+        let _a_held = a_limiter
+            .acquire(&all(), Estimate::default())
+            .await
+            .unwrap();
+        let a_temp = a_limiter
+            .acquire(&all(), Estimate::default())
+            .await
+            .unwrap();
+        drop(a_temp);
+
+        // A misses its TTL; B deletes A's lease and takes both slots.
+        database.advance(25);
+        database.heartbeat("node-b");
+        live.store(false, Ordering::SeqCst);
+        let _b1 = b.admit(0, 0).await.unwrap();
+        let _b2 = b.admit(0, 0).await.unwrap();
+
+        // While lapsed, A must not admit from its cached slot.
+        assert_eq!(
+            a_limiter.acquire(&all(), Estimate::default()).await.err(),
+            Some(Denied::Unavailable)
+        );
+
+        // Even after A's heartbeat recovers into a new epoch before any flush,
+        // the pre-lapse cached slot is invalidated so A must consult the store
+        // and see B's slots.
+        database.heartbeat("node-a");
+        epoch.fetch_add(1, Ordering::SeqCst);
+        live.store(true, Ordering::SeqCst);
+        assert_eq!(
+            a_limiter.acquire(&all(), Estimate::default()).await.err(),
+            Some(Denied::Limited(Level::Key, Rejection::ConcurrencyLimited))
+        );
+
+        // Without an external liveness hook, advancing past node_ttl still
+        // invalidates cached slots so an expired lease cannot admit locally.
+        drop((_b1, _b2));
+        // First flush resets B's peak to 0; second returns its idle slots.
+        b.limits.flush().await.unwrap();
+        b.limits.flush().await.unwrap();
+        let c = Node::new(
+            &database,
+            "node-c",
+            &spend,
+            settings(1.0),
+            &wall,
+            vec![(key(), concurrency)],
+        )
+        .await;
+        let c_temp = c.admit(0, 0).await.unwrap();
+        drop(c_temp);
+        database.set_failing(true);
+        tokio::time::advance(settings(1.0).node_ttl).await;
+        assert_eq!(c.admit(0, 0).await.err(), Some(Denied::Unavailable));
+    }
+
+    /// Serializing snapshot-to-commit on one node prevents two concurrent
+    /// reservations on A (60 and 40) from committing out of order around B
+    /// reserving 40 and overshooting a limit of 100.
+    #[tokio::test]
+    async fn reordered_reservations_on_one_node_cannot_exceed_limit() {
+        struct DelayedFirstReserve {
+            inner: Arc<dyn LimitStore>,
+            first_started: Arc<tokio::sync::Notify>,
+            release_first: Arc<tokio::sync::Notify>,
+        }
+
+        impl LimitStore for DelayedFirstReserve {
+            fn clear_node(&self) -> BoxFuture<'_, Result<(), StoreError>> {
+                self.inner.clear_node()
+            }
+            fn claim_window<'a>(
+                &'a self,
+                key: &'a WindowKey,
+                amount: u64,
+                limit: u64,
+            ) -> BoxFuture<'a, Result<u64, StoreError>> {
+                self.inner.claim_window(key, amount, limit)
+            }
+            fn claim_slots<'a>(
+                &'a self,
+                key: &'a ScopeKey,
+                amount: u32,
+                max: u32,
+                ttl: Duration,
+            ) -> BoxFuture<'a, Result<u32, StoreError>> {
+                self.inner.claim_slots(key, amount, max, ttl)
+            }
+            fn reserve<'a>(
+                &'a self,
+                reservations: &'a [Reservation],
+                ttl: Duration,
+            ) -> BoxFuture<'a, Result<ReserveOutcome, StoreError>> {
+                let pause = reservations.iter().any(|r| r.amount == 60);
+                Box::pin(async move {
+                    if pause {
+                        self.first_started.notify_one();
+                        self.release_first.notified().await;
+                    }
+                    self.inner.reserve(reservations, ttl).await
+                })
+            }
+            fn seed_ledgers<'a>(
+                &'a self,
+                seeds: &'a [(LedgerKey, u128)],
+            ) -> BoxFuture<'a, Result<(), StoreError>> {
+                self.inner.seed_ledgers(seeds)
+            }
+            fn flush<'a>(
+                &'a self,
+                batch: &'a FlushBatch,
+            ) -> BoxFuture<'a, Result<Vec<(ScopeKey, u32)>, StoreError>> {
+                self.inner.flush(batch)
+            }
+            fn prune_windows(&self, before: i64) -> BoxFuture<'_, Result<(), StoreError>> {
+                self.inner.prune_windows(before)
+            }
+        }
+
+        let database = database();
+        let wall = Wall::new();
+        let spend = Arc::new(FakeSpend::default());
+        let budget = limits(|l| l.budget = Some((100, Period::Total)));
+        let scopes = vec![(organization(), budget)];
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let wrapped: Arc<dyn LimitStore> = Arc::new(DelayedFirstReserve {
+            inner: database.store("node-a"),
+            first_started: Arc::clone(&first_started),
+            release_first: Arc::clone(&release_first),
+        });
+        let a_limits = ClusterLimits::with_wall_clock(
+            wrapped,
+            spend.clone(),
+            settings(0.1),
+            Arc::new(Metrics::default()),
+            wall.clock(),
+        );
+        let a = Arc::new(Limiter::clustered_with_wall_clock(
+            scopes.clone(),
+            a_limits,
+            wall.clock(),
+        ));
+        let b = Node::new(&database, "node-b", &spend, settings(0.1), &wall, scopes).await;
+
+        // Seed the ledger first (call 0).
+        let seed = a.acquire(&all(), Estimate::default()).await.unwrap();
+        seed.not_sent();
+
+        // Start A's first reservation (60), which pauses inside the store (call 1).
+        let a_first = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move {
+                a.acquire(
+                    &all(),
+                    Estimate {
+                        tokens: 0,
+                        cost: 60,
+                    },
+                )
+                .await
+            })
+        };
+        first_started.notified().await;
+
+        // Start A's second reservation (40) while the first is in flight.
+        let a_second = {
+            let a = Arc::clone(&a);
+            tokio::spawn(async move {
+                a.acquire(
+                    &all(),
+                    Estimate {
+                        tokens: 0,
+                        cost: 40,
+                    },
+                )
+                .await
+            })
+        };
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        // B reserves 40 before A's first reservation completes.
+        let b_res = b.admit(0, 40).await.unwrap();
+
+        // Release A's first reservation (60); A's second (40) must now be denied.
+        release_first.notify_one();
+        let a1 = a_first.await.unwrap();
+        let a2 = a_second.await.unwrap();
+        let total = usize::from(a1.is_ok()) * 60 + usize::from(a2.is_ok()) * 40 + 40;
+        assert!(total <= 100, "over-reserved: total={total}");
+        assert!(a1.is_ok());
+        assert!(a2.is_err());
+        drop((a1, b_res));
+    }
+
+    /// Retrying a flush whose commit acknowledgement was lost applies spent,
+    /// overage, and slot returns once, and still flushes new spend settled
+    /// before the retry.
+    #[tokio::test]
+    async fn ambiguous_flush_retries_apply_additive_updates_once() {
+        let database = database();
+        let wall = Wall::new();
+        let spend = Arc::new(FakeSpend::default());
+        let quota = limits(|l| {
+            l.token_quota = Some((500, Period::Total));
+            l.tokens_per_minute = Some(400);
+            l.max_concurrent_requests = Some(8);
+        });
+        let a = Node::new(
+            &database,
+            "node-a",
+            &spend,
+            settings(0.25),
+            &wall,
+            vec![(key(), quota)],
+        )
+        .await;
+        // Claim 2 slots (0.25 of 8) and the full 100-token window block (0.25 of
+        // 400), then settle 107 tokens so 7 overage must be flushed to the store.
+        let admission = a.admit(100, 0).await.unwrap();
+        admission.record(Some(usage(107)), None);
+        drop(admission);
+
+        // Flush commits in the store, then fails before ack.
+        database.set_fail_after_flush_commit(true);
+        assert!(a.limits.flush().await.is_err());
+
+        // Settle 10 more tokens while the first flush is unconfirmed.
+        let second = a.admit(10, 0).await.unwrap();
+        second.record(Some(usage(10)), None);
+        drop(second);
+
+        // Retry succeeds: batch 1 is deduplicated (107, not 214), batch 2 adds 10.
+        database.set_fail_after_flush_commit(false);
+        a.limits.flush().await.unwrap();
+
+        let scope = ScopeKey::new(&key(), &quota);
+        let ledger = LedgerKey {
+            scope: scope.clone(),
+            kind: LedgerKind::Quota,
+            period: 0,
+        };
+        let window = WindowKey {
+            scope: scope.clone(),
+            kind: WindowKind::Tokens,
+            start: window_start(wall.now()),
+        };
+        assert_eq!(MemoryDatabase::spent(&database, &ledger), Some(117));
+        assert_eq!(database.held(&ledger, "node-a"), 0);
+        // 100 initial block + 7 overage applied once + 100 second block = 207
+        // (would be 214 if overage were applied twice).
+        assert_eq!(database.window_used(&window), 207);
+        // 2 slots leased, 1 returned on the first flush (not 2 on retry) -> 1 left.
+        assert_eq!(database.leased(&scope), 1);
+    }
+
+    /// After a replacement reuses a dead node_id, the old process is fenced
+    /// from reserving, claiming slots, flushing, or clearing the replacement's
+    /// state.
+    #[tokio::test]
+    async fn stale_process_is_fenced_after_node_id_takeover() {
+        let database = database();
+        let ttl = Duration::from_secs(20);
+        let scope = ScopeKey::new(&key(), &limits(|l| l.max_concurrent_requests = Some(4)));
+        let ledger = LedgerKey {
+            scope: scope.clone(),
+            kind: LedgerKind::Budget,
+            period: 0,
+        };
+
+        let old = database.store("node-a");
+        old.seed_ledgers(&[(ledger.clone(), 0)]).await.unwrap();
+        assert_eq!(old.claim_slots(&scope, 2, 4, ttl).await.unwrap(), 2);
+        let res = |amount| Reservation {
+            key: ledger.clone(),
+            limit: 100,
+            amount,
+            pending_spent: 0,
+            own_held: 0,
+        };
+        assert_eq!(
+            old.reserve(&[res(30)], ttl).await.unwrap(),
+            ReserveOutcome::Reserved
+        );
+
+        // Partition exceeds TTL and a replacement takes over "node-a".
+        database.advance(25);
+        let replacement = database.store("node-a");
+        replacement.clear_node().await.unwrap();
+        assert_eq!(replacement.claim_slots(&scope, 2, 4, ttl).await.unwrap(), 2);
+        assert_eq!(
+            replacement.reserve(&[res(40)], ttl).await.unwrap(),
+            ReserveOutcome::Reserved
+        );
+
+        // Old process is fenced on every mutation.
+        assert_eq!(old.reserve(&[res(10)], ttl).await, Err(StoreError::NotLive));
+        assert_eq!(
+            old.claim_slots(&scope, 1, 4, ttl).await,
+            Err(StoreError::NotLive)
+        );
+        assert_eq!(
+            old.flush(&FlushBatch {
+                seq: 1,
+                holds: Vec::new(),
+                spent: vec![(ledger.clone(), 30)],
+                overage: Vec::new(),
+                returned: vec![(scope.clone(), 2)],
+            })
+            .await,
+            Err(StoreError::NotLive)
+        );
+        assert_eq!(old.clear_node().await, Err(StoreError::NotLive));
+
+        // Replacement's state is intact.
+        assert_eq!(database.held(&ledger, "node-a"), 40);
+        assert_eq!(MemoryDatabase::spent(&database, &ledger), Some(0));
+        assert_eq!(database.leased(&scope), 2);
+    }
 }
 
 mod postgres {
@@ -1054,7 +1410,7 @@ mod postgres {
                 assert_eq!(windows, 1);
                 // Amounts beyond BIGINT are exact.
                 let ledger = LedgerKey {
-                    scope,
+                    scope: scope.clone(),
                     kind: LedgerKind::Budget,
                     period: 0,
                 };
@@ -1067,6 +1423,83 @@ mod postgres {
                         .query_text("SELECT spent::TEXT FROM limit_ledgers")
                         .await,
                     huge.to_string()
+                );
+
+                // Replaying a flush with the same sequence applies additive
+                // updates (spent, overage, slot returns) only once.
+                let scope_key = ledger.scope.clone();
+                assert_eq!(store.claim_slots(&scope_key, 3, 4, ttl).await.unwrap(), 3);
+                let batch = FlushBatch {
+                    seq: 1,
+                    holds: vec![(ledger.clone(), 5)],
+                    spent: vec![(ledger.clone(), 10)],
+                    overage: vec![(window(60), 2)],
+                    returned: vec![(scope_key.clone(), 1)],
+                };
+                assert_eq!(
+                    store.flush(&batch).await.unwrap(),
+                    vec![(scope_key.clone(), 2)]
+                );
+                assert_eq!(
+                    store.flush(&batch).await.unwrap(),
+                    vec![(scope_key.clone(), 2)]
+                );
+                assert_eq!(schema.spent(&ledger).await, Some(huge + 10));
+                assert_eq!(
+                    schema
+                        .query_i64("SELECT used FROM limit_windows WHERE window_start = 60")
+                        .await,
+                    10
+                );
+
+                // Replacement takeover fences the old process on every mutation.
+                let new_started = schema.register_replacement("node-a").await;
+                let replacement =
+                    PostgresLimitStore::new(schema.pool.clone(), "node-a", new_started);
+                replacement.clear_node().await.unwrap();
+                assert_eq!(
+                    replacement
+                        .claim_slots(&scope_key, 2, 4, ttl)
+                        .await
+                        .unwrap(),
+                    2
+                );
+                let res = Reservation {
+                    key: ledger.clone(),
+                    limit: huge + 100,
+                    amount: 20,
+                    pending_spent: 0,
+                    own_held: 0,
+                };
+                assert_eq!(
+                    replacement
+                        .reserve(std::slice::from_ref(&res), ttl)
+                        .await
+                        .unwrap(),
+                    ReserveOutcome::Reserved
+                );
+                assert_eq!(store.reserve(&[res], ttl).await, Err(StoreError::NotLive));
+                assert_eq!(
+                    store.claim_slots(&scope_key, 1, 4, ttl).await,
+                    Err(StoreError::NotLive)
+                );
+                assert_eq!(store.flush(&batch).await, Err(StoreError::NotLive));
+                assert_eq!(store.clear_node().await, Err(StoreError::NotLive));
+                assert_eq!(
+                    schema
+                        .query_i64(
+                            "SELECT slots::BIGINT FROM concurrency_leases WHERE node_id = 'node-a'"
+                        )
+                        .await,
+                    2
+                );
+                assert_eq!(
+                    schema
+                        .query_text(
+                            "SELECT reserved::TEXT FROM ledger_holds WHERE node_id = 'node-a'"
+                        )
+                        .await,
+                    "20"
                 );
             },
         )

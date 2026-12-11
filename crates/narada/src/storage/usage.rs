@@ -281,9 +281,9 @@ async fn write_queue(
             }
             Sink::Postgres(ref postgres) => {
                 let records: Vec<UsageRecord> = events.iter().map(UsageRecord::from).collect();
-                if let Err(error) = postgres.insert_usage(&records).await {
+                if let Err(error) = super::bounded(postgres, postgres.insert_usage(&records)).await
+                {
                     storage.report(Operation::UsageInsert, &error);
-                    write_failed(&error, events.len());
                 }
                 let mut events = events;
                 events.clear();
@@ -475,8 +475,10 @@ pub(crate) mod tests {
         // The write is logged on a blocking-pool thread, which a scoped
         // subscriber does not reach; this child process runs only this test.
         tracing::dispatcher::set_global_default(log.subscriber()).unwrap();
+        let mut has_postgres = false;
         for database in TestDatabase::all().await {
             let storage = database.open(Settings::default()).await;
+            has_postgres |= storage.kind() == crate::config::StorageBackend::Postgres;
             let (recorder, writer) = storage.spawn_usage_writer().unwrap();
             // Break the table under the writer so that its inserts fail.
             database.execute(&storage, "DROP TABLE usage_events").await;
@@ -485,11 +487,17 @@ pub(crate) mod tests {
             writer.shutdown(deadline()).await;
         }
 
+        // Only SQLite emits the per-batch warning; PostgreSQL reports through
+        // the rate-limited storage observer.
         let warnings = log_events(&log, "Usage database write failed");
-        assert!(!warnings.is_empty());
-        for warning in &warnings {
-            assert_eq!(warning["level"], "WARN");
-            assert_eq!(warning["fields"]["dropped"], 2);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["level"], "WARN");
+        assert_eq!(warnings[0]["fields"]["dropped"], 2);
+        if has_postgres {
+            let observed = log_events(&log, "Storage operation failed");
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0]["level"], "WARN");
+            assert_eq!(observed[0]["fields"]["operation"], "usage_insert");
         }
         let text = log.text();
         assert!(!text.contains(MODEL_SENTINEL));
