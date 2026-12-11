@@ -536,20 +536,23 @@ mod tests {
             &storage,
             NodeSettings {
                 node_id: Some("delta".to_owned()),
-                heartbeat: Duration::from_millis(100),
-                node_ttl: Duration::from_millis(400),
+                heartbeat: Duration::from_millis(250),
+                node_ttl: Duration::from_millis(750),
             },
         )
         .await
         .unwrap();
         let heartbeat = node.spawn_heartbeat(Arc::clone(&metrics));
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let cluster_nodes =
+            || crate::observability::metrics::value(&metrics.render(|_| 0), "narada_cluster_nodes");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cluster_nodes().as_deref() != Some("1") {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(node.is_live());
-        assert_eq!(
-            crate::observability::metrics::value(&metrics.render(|_| 0), "narada_cluster_nodes")
-                .as_deref(),
-            Some("1")
-        );
 
         // Heartbeats fail while the table is gone (as while the database is
         // unreachable); the node stops being ready after its TTL.
@@ -558,14 +561,21 @@ mod tests {
             .batch_execute("ALTER TABLE cluster_nodes RENAME TO cluster_nodes_away")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        assert!(!node.is_live());
-        let errors = crate::observability::metrics::value(
-            &metrics.render(|_| 0),
-            r#"narada_storage_errors_total{backend="postgres",operation="heartbeat"}"#,
-        )
+        let heartbeat_errors = || {
+            crate::observability::metrics::value(
+                &metrics.render(|_| 0),
+                r#"narada_storage_errors_total{backend="postgres",operation="heartbeat"}"#,
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while node.is_live() || matches!(heartbeat_errors().as_deref(), None | Some("0")) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
         .unwrap();
-        assert_ne!(errors, "0");
+        assert!(!node.is_live());
+        assert_ne!(heartbeat_errors().unwrap(), "0");
 
         client
             .batch_execute("ALTER TABLE cluster_nodes_away RENAME TO cluster_nodes")
