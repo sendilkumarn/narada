@@ -19,12 +19,14 @@ use std::{
 };
 
 use crate::{
+    config::StorageBackend,
     limits::{Level, Rejection},
     metering::{
         Usage,
         pricing::{Picodollars, format_usd},
     },
     providers::capabilities::Provider,
+    storage::observe::Operation,
     transport::TransportError,
 };
 
@@ -62,7 +64,6 @@ const METHODS: [&str; 10] = [
     "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "OTHER",
 ];
 const STATUS_CLASSES: [&str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
-const PROVIDERS: [Provider; 2] = [Provider::OpenAi, Provider::Anthropic];
 const MODES: [&str; 2] = ["native", "translated"];
 const RESULTS: [&str; 6] = ["2xx", "3xx", "4xx", "5xx", "transport_error", "timeout"];
 const TOKEN_KINDS: [&str; 4] = ["input", "output", "cache_read", "cache_write"];
@@ -73,8 +74,121 @@ const LIMITS: [&str; 4] = [
     "budget_exceeded",
     "quota_exceeded",
 ];
+const CLAIM_KINDS: [LimitClaimKind; 5] = [
+    LimitClaimKind::Requests,
+    LimitClaimKind::Tokens,
+    LimitClaimKind::Concurrency,
+    LimitClaimKind::Budget,
+    LimitClaimKind::Quota,
+];
+const CLAIM_RESULTS: [LimitClaimResult; 4] = [
+    LimitClaimResult::Granted,
+    LimitClaimResult::Partial,
+    LimitClaimResult::Exhausted,
+    LimitClaimResult::Error,
+];
 const DENIALS: [Denial; 2] = [Denial::Route, Denial::Model];
 const SINKS: [UsageSinkKind; 2] = [UsageSinkKind::File, UsageSinkKind::Database];
+const WEBHOOK_RESULTS: [WebhookResult; 4] = [
+    WebhookResult::Success,
+    WebhookResult::Retried,
+    WebhookResult::Rejected,
+    WebhookResult::Failed,
+];
+const PLUGIN_HOOKS: [&str; 2] = ["request", "response"];
+const PLUGIN_RESULTS: [PluginResult; 9] = [
+    PluginResult::Allow,
+    PluginResult::Deny,
+    PluginResult::Replace,
+    PluginResult::Trap,
+    PluginResult::Fuel,
+    PluginResult::Memory,
+    PluginResult::Timeout,
+    PluginResult::InvalidOutput,
+    PluginResult::OutputTooLarge,
+];
+
+/// How a plugin call ended: its action, or its failure kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginResult {
+    Allow,
+    Deny,
+    Replace,
+    Trap,
+    Fuel,
+    Memory,
+    Timeout,
+    InvalidOutput,
+    OutputTooLarge,
+}
+
+impl PluginResult {
+    /// The `result` label value, also logged as the failure kind.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Replace => "replace",
+            Self::Trap => "trap",
+            Self::Fuel => "fuel",
+            Self::Memory => "memory",
+            Self::Timeout => "timeout",
+            Self::InvalidOutput => "invalid_output",
+            Self::OutputTooLarge => "output_too_large",
+        }
+    }
+}
+
+/// The call counters of one configured plugin, by hook and result.
+pub(crate) struct PluginCalls {
+    name: Arc<str>,
+    /// Whether the plugin declares the request and the response hook.
+    hooks: [bool; PLUGIN_HOOKS.len()],
+    calls: [[AtomicU64; PLUGIN_RESULTS.len()]; PLUGIN_HOOKS.len()],
+}
+
+impl PluginCalls {
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// Counts one call of the request (`response == false`) or response hook.
+    pub(crate) fn count(&self, response: bool, result: PluginResult) {
+        self.calls[usize::from(response)][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+const BACKENDS: [StorageBackend; 2] = [StorageBackend::Sqlite, StorageBackend::Postgres];
+
+fn backend_index(backend: StorageBackend) -> usize {
+    match backend {
+        StorageBackend::Sqlite => 0,
+        StorageBackend::Postgres => 1,
+    }
+}
+
+fn backend_name(backend: StorageBackend) -> &'static str {
+    match backend {
+        StorageBackend::Sqlite => "sqlite",
+        StorageBackend::Postgres => "postgres",
+    }
+}
+
+/// What made a node reload its catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReloadTrigger {
+    /// A `NOTIFY narada_catalog` from another node.
+    Notify,
+    /// The periodic version poll (also used after the listener reconnects).
+    Poll,
+}
+
+impl ReloadTrigger {
+    const ALL: [Self; 2] = [Self::Notify, Self::Poll];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::Poll => "poll",
+        }
+    }
+}
 
 /// The listener that served a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +228,52 @@ impl Denial {
     }
 }
 
+/// A shared limit a node claims from the cluster's limit store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimKind {
+    Requests,
+    Tokens,
+    Concurrency,
+    Budget,
+    Quota,
+}
+
+impl LimitClaimKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Concurrency => "concurrency",
+            Self::Budget => "budget",
+            Self::Quota => "quota",
+        }
+    }
+}
+
+/// How a claim on the shared limit store ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LimitClaimResult {
+    /// Everything asked for was granted.
+    Granted,
+    /// Less than asked for, but something, was granted.
+    Partial,
+    /// Nothing was granted: the limit is used up.
+    Exhausted,
+    /// The store could not be reached or failed.
+    Error,
+}
+
+impl LimitClaimResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Partial => "partial",
+            Self::Exhausted => "exhausted",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// A destination whose usage events can be dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UsageSinkKind {
@@ -127,6 +287,49 @@ impl UsageSinkKind {
             Self::File => "file",
             Self::Database => "database",
         }
+    }
+}
+
+/// How a webhook delivery attempt ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebhookResult {
+    /// The receiver answered `2xx`.
+    Success,
+    /// The attempt failed and the batch will be sent again.
+    Retried,
+    /// The receiver answered a permanent `4xx`; the batch was dropped.
+    Rejected,
+    /// Retries ran out (or shutdown's deadline came); the batch was dropped.
+    Failed,
+}
+
+impl WebhookResult {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Retried => "retried",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The counters of one configured webhook.
+#[derive(Default)]
+pub(crate) struct WebhookCounters {
+    deliveries: [AtomicU64; WEBHOOK_RESULTS.len()],
+    dropped: AtomicU64,
+}
+
+impl WebhookCounters {
+    pub(crate) fn delivery(&self, result: WebhookResult) {
+        self.deliveries[result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts events dropped from the queue or with a failed batch.
+    pub(crate) fn dropped(&self, events: usize) {
+        self.dropped
+            .fetch_add(u64::try_from(events).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 }
 
@@ -151,13 +354,6 @@ impl AttemptResult {
     /// The `result` label value.
     pub(crate) fn as_str(self) -> &'static str {
         RESULTS[self.index()]
-    }
-}
-
-fn provider_index(provider: Provider) -> usize {
-    match provider {
-        Provider::OpenAi => 0,
-        Provider::Anthropic => 1,
     }
 }
 
@@ -289,16 +485,27 @@ pub(crate) struct Metrics {
     start_time: Duration,
     routes: [Routes; 2],
     in_flight: [AtomicI64; 2],
-    upstream_attempts: [[[AtomicU64; RESULTS.len()]; MODES.len()]; PROVIDERS.len()],
-    upstream_headers: [Histogram; PROVIDERS.len()],
-    tokens: [[AtomicU64; TOKEN_KINDS.len()]; PROVIDERS.len()],
+    /// The configured providers, built-ins first; they index the
+    /// per-provider series.
+    providers: Vec<Provider>,
+    upstream_attempts: Vec<[[AtomicU64; RESULTS.len()]; MODES.len()]>,
+    upstream_headers: Vec<Histogram>,
+    tokens: Vec<[AtomicU64; TOKEN_KINDS.len()]>,
     /// Exact costs, in picodollars.
-    cost: [Mutex<Picodollars>; PROVIDERS.len()],
+    cost: Vec<Mutex<Picodollars>>,
     limit_rejections: [[AtomicU64; LIMITS.len()]; LEVELS.len()],
+    limit_claims: [[AtomicU64; CLAIM_RESULTS.len()]; CLAIM_KINDS.len()],
     auth_failures: [AtomicU64; 2],
     permission_denials: [AtomicU64; DENIALS.len()],
     usage_drops: [AtomicU64; SINKS.len()],
     catalog_swaps: AtomicU64,
+    /// Configured webhooks by name, registered at startup.
+    webhooks: Mutex<BTreeMap<Arc<str>, Arc<WebhookCounters>>>,
+    /// Configured plugins, in configuration order; rendered when nonempty.
+    plugins: RwLock<Vec<Arc<PluginCalls>>>,
+    storage_errors: [[AtomicU64; Operation::ALL.len()]; BACKENDS.len()],
+    cluster_nodes: AtomicU64,
+    catalog_reloads: [AtomicU64; ReloadTrigger::ALL.len()],
 }
 
 impl std::fmt::Debug for Metrics {
@@ -308,7 +515,16 @@ impl std::fmt::Debug for Metrics {
 }
 
 impl Default for Metrics {
+    /// A registry for the built-in providers.
     fn default() -> Self {
+        Self::new(Provider::BUILT_IN)
+    }
+}
+
+impl Metrics {
+    /// A registry with series for each of `providers`, in order.
+    pub(crate) fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
+        let providers: Vec<Provider> = providers.into_iter().collect();
         Self {
             started: Instant::now(),
             start_time: SystemTime::now()
@@ -316,17 +532,32 @@ impl Default for Metrics {
                 .unwrap_or_default(),
             routes: Default::default(),
             in_flight: Default::default(),
-            upstream_attempts: Default::default(),
-            upstream_headers: Default::default(),
-            tokens: Default::default(),
-            cost: Default::default(),
+            upstream_attempts: series_of(providers.len()),
+            upstream_headers: series_of(providers.len()),
+            tokens: series_of(providers.len()),
+            cost: series_of(providers.len()),
             limit_rejections: Default::default(),
+            limit_claims: Default::default(),
             auth_failures: Default::default(),
             permission_denials: Default::default(),
             usage_drops: Default::default(),
             catalog_swaps: AtomicU64::new(0),
+            providers,
+            webhooks: Mutex::default(),
+            plugins: RwLock::default(),
+            storage_errors: Default::default(),
+            cluster_nodes: AtomicU64::new(0),
+            catalog_reloads: Default::default(),
         }
     }
+
+    fn provider_index(&self, provider: Provider) -> Option<usize> {
+        self.providers.iter().position(|known| *known == provider)
+    }
+}
+
+fn series_of<T: Default>(len: usize) -> Vec<T> {
+    std::iter::repeat_with(T::default).take(len).collect()
 }
 
 /// Tracks one HTTP request from its start until its response body ends or
@@ -397,7 +628,9 @@ impl Metrics {
         result: AttemptResult,
         headers: Option<Duration>,
     ) {
-        let provider = provider_index(provider);
+        let Some(provider) = self.provider_index(provider) else {
+            return;
+        };
         self.upstream_attempts[provider][mode_index(mode)][result.index()]
             .fetch_add(1, Ordering::Relaxed);
         if let Some(headers) = headers {
@@ -412,7 +645,9 @@ impl Metrics {
         usage: Option<&Usage>,
         cost: Option<Picodollars>,
     ) {
-        let provider = provider_index(provider);
+        let Some(provider) = self.provider_index(provider) else {
+            return;
+        };
         if let Some(usage) = usage {
             for (counter, tokens) in self.tokens[provider].iter().zip([
                 usage.input_tokens,
@@ -434,6 +669,11 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts one claim on the cluster's shared limit store.
+    pub(crate) fn limit_claim(&self, kind: LimitClaimKind, result: LimitClaimResult) {
+        self.limit_claims[kind as usize][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn auth_failed(&self, listener: Listener) {
         self.auth_failures[listener.index()].fetch_add(1, Ordering::Relaxed);
     }
@@ -448,6 +688,49 @@ impl Metrics {
 
     pub(crate) fn catalog_swapped(&self) {
         self.catalog_swaps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The counters of the webhook `name` (a configured name), registering
+    /// it on first use.
+    pub(crate) fn webhook(&self, name: &str) -> Arc<WebhookCounters> {
+        Arc::clone(lock(&self.webhooks).entry(Arc::from(name)).or_default())
+    }
+
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    /// Registers a configured plugin's call counters, which start at zero
+    /// for each declared hook. Plugin names come from configuration.
+    pub(crate) fn register_plugin(
+        &self,
+        name: &str,
+        request: bool,
+        response: bool,
+    ) -> Arc<PluginCalls> {
+        let calls = Arc::new(PluginCalls {
+            name: Arc::from(name),
+            hooks: [request, response],
+            calls: Default::default(),
+        });
+        self.plugins
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&calls));
+        calls
+    }
+
+    /// Counts a failed database operation.
+    pub(crate) fn storage_error(&self, backend: StorageBackend, operation: Operation) {
+        self.storage_errors[backend_index(backend)][operation.index()]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sets the number of live cluster nodes seen by the last heartbeat.
+    pub(crate) fn set_cluster_nodes(&self, nodes: u64) {
+        self.cluster_nodes.store(nodes, Ordering::Relaxed);
+    }
+
+    /// Counts a catalog reloaded from the database.
+    pub(crate) fn catalog_reloaded(&self, trigger: ReloadTrigger) {
+        self.catalog_reloads[trigger as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders every metric. `open_breakers` counts the open circuit
@@ -555,7 +838,7 @@ impl Metrics {
             "counter",
             "Upstream attempts, by provider, mode, and result.",
         );
-        for (provider, by_mode) in PROVIDERS.iter().zip(&self.upstream_attempts) {
+        for (provider, by_mode) in self.providers.iter().zip(&self.upstream_attempts) {
             for (mode, by_result) in MODES.iter().zip(by_mode) {
                 for (result, counter) in RESULTS.iter().zip(by_result) {
                     sample(
@@ -578,7 +861,7 @@ impl Metrics {
             "histogram",
             "Time from sending an upstream request to its response headers, in seconds.",
         );
-        for (provider, histogram) in PROVIDERS.iter().zip(&self.upstream_headers) {
+        for (provider, histogram) in self.providers.iter().zip(&self.upstream_headers) {
             histogram.render(
                 &mut out,
                 "narada_upstream_response_header_seconds",
@@ -592,7 +875,7 @@ impl Metrics {
             "counter",
             "Metered tokens, by provider and kind.",
         );
-        for (provider, by_kind) in PROVIDERS.iter().zip(&self.tokens) {
+        for (provider, by_kind) in self.providers.iter().zip(&self.tokens) {
             for (kind, counter) in TOKEN_KINDS.iter().zip(by_kind) {
                 sample(
                     &mut out,
@@ -609,7 +892,7 @@ impl Metrics {
             "counter",
             "Metered cost in US dollars, by provider.",
         );
-        for (provider, cost) in PROVIDERS.iter().zip(&self.cost) {
+        for (provider, cost) in self.providers.iter().zip(&self.cost) {
             let cost = *lock(cost);
             let _ = writeln!(
                 out,
@@ -631,6 +914,23 @@ impl Metrics {
                     &mut out,
                     "narada_limit_rejections_total",
                     &[("level", level.as_str()), ("limit", limit)],
+                    load(counter),
+                );
+            }
+        }
+
+        family(
+            &mut out,
+            "narada_limit_claims_total",
+            "counter",
+            "Claims on the cluster's shared limit store, by kind and result.",
+        );
+        for (kind, by_result) in CLAIM_KINDS.iter().zip(&self.limit_claims) {
+            for (result, counter) in CLAIM_RESULTS.iter().zip(by_result) {
+                sample(
+                    &mut out,
+                    "narada_limit_claims_total",
+                    &[("kind", kind.as_str()), ("result", result.as_str())],
                     load(counter),
                 );
             }
@@ -672,7 +972,7 @@ impl Metrics {
             "gauge",
             "Open deployment circuit breakers, by provider.",
         );
-        for provider in PROVIDERS {
+        for &provider in &self.providers {
             sample(
                 &mut out,
                 "narada_circuit_breakers_open",
@@ -707,6 +1007,118 @@ impl Metrics {
             "narada_catalog_swaps_total {}",
             load(&self.catalog_swaps)
         );
+
+        let webhooks: Vec<_> = lock(&self.webhooks)
+            .iter()
+            .map(|(name, counters)| (Arc::clone(name), Arc::clone(counters)))
+            .collect();
+        if !webhooks.is_empty() {
+            family(
+                &mut out,
+                "narada_webhook_deliveries_total",
+                "counter",
+                "Webhook delivery attempts, by webhook and result.",
+            );
+            for (name, counters) in &webhooks {
+                for result in WEBHOOK_RESULTS {
+                    sample(
+                        &mut out,
+                        "narada_webhook_deliveries_total",
+                        &[("webhook", name), ("result", result.as_str())],
+                        load(&counters.deliveries[result as usize]),
+                    );
+                }
+            }
+            family(
+                &mut out,
+                "narada_webhook_events_dropped_total",
+                "counter",
+                "Webhook events dropped from a full queue or with a failed batch, by webhook.",
+            );
+            for (name, counters) in &webhooks {
+                sample(
+                    &mut out,
+                    "narada_webhook_events_dropped_total",
+                    &[("webhook", name)],
+                    load(&counters.dropped),
+                );
+            }
+        }
+        let plugins = self
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !plugins.is_empty() {
+            family(
+                &mut out,
+                "narada_plugin_calls_total",
+                "counter",
+                "WebAssembly plugin calls, by plugin, hook, and result.",
+            );
+            for plugin in &plugins {
+                for (hook, by_result) in PLUGIN_HOOKS.iter().zip(&plugin.calls) {
+                    if !plugin.hooks[usize::from(*hook == "response")] {
+                        continue;
+                    }
+                    for (result, counter) in PLUGIN_RESULTS.iter().zip(by_result) {
+                        sample(
+                            &mut out,
+                            "narada_plugin_calls_total",
+                            &[
+                                ("plugin", &plugin.name),
+                                ("hook", hook),
+                                ("result", result.as_str()),
+                            ],
+                            load(counter),
+                        );
+                    }
+                }
+            }
+        }
+
+        family(
+            &mut out,
+            "narada_storage_errors_total",
+            "counter",
+            "Failed database operations, by backend and operation.",
+        );
+        for backend in BACKENDS {
+            for operation in Operation::ALL {
+                sample(
+                    &mut out,
+                    "narada_storage_errors_total",
+                    &[
+                        ("backend", backend_name(backend)),
+                        ("operation", operation.as_str()),
+                    ],
+                    load(&self.storage_errors[backend_index(backend)][operation.index()]),
+                );
+            }
+        }
+
+        family(
+            &mut out,
+            "narada_cluster_nodes",
+            "gauge",
+            "Live cluster nodes seen by this node's last heartbeat; 0 without a cluster.",
+        );
+        let _ = writeln!(out, "narada_cluster_nodes {}", load(&self.cluster_nodes));
+
+        family(
+            &mut out,
+            "narada_catalog_reloads_total",
+            "counter",
+            "Catalogs reloaded from the database after another node changed it, by trigger.",
+        );
+        for trigger in ReloadTrigger::ALL {
+            sample(
+                &mut out,
+                "narada_catalog_reloads_total",
+                &[("trigger", trigger.as_str())],
+                load(&self.catalog_reloads[trigger as usize]),
+            );
+        }
         out
     }
 }
@@ -827,11 +1239,15 @@ mod tests {
                 "narada_tokens_total",
                 "narada_cost_usd_total",
                 "narada_limit_rejections_total",
+                "narada_limit_claims_total",
                 "narada_auth_failures_total",
                 "narada_permission_denials_total",
                 "narada_circuit_breakers_open",
                 "narada_usage_events_dropped_total",
                 "narada_catalog_swaps_total",
+                "narada_storage_errors_total",
+                "narada_cluster_nodes",
+                "narada_catalog_reloads_total",
             ]
         );
         assert!(text.ends_with('\n'));
@@ -846,6 +1262,44 @@ mod tests {
             .as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn webhook_families_appear_once_webhooks_are_registered() {
+        let metrics = Metrics::default();
+        let counters = metrics.webhook("billing");
+        assert!(Arc::ptr_eq(&counters, &metrics.webhook("billing")));
+        counters.delivery(WebhookResult::Success);
+        counters.delivery(WebhookResult::Retried);
+        counters.delivery(WebhookResult::Retried);
+        counters.dropped(3);
+        let text = render(&metrics);
+        for (series, expected) in [
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="success"}"#,
+                "1",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="retried"}"#,
+                "2",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="rejected"}"#,
+                "0",
+            ),
+            (
+                r#"narada_webhook_deliveries_total{webhook="billing",result="failed"}"#,
+                "0",
+            ),
+            (
+                r#"narada_webhook_events_dropped_total{webhook="billing"}"#,
+                "3",
+            ),
+        ] {
+            assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
+        }
+        assert_eq!(text.matches("# TYPE narada_webhook_").count(), 2);
+        assert!(!render(&Metrics::default()).contains("narada_webhook_"));
     }
 
     #[test]
@@ -1068,9 +1522,12 @@ mod tests {
         metrics.permission_denied(Denial::Model);
         metrics.usage_event_dropped(UsageSinkKind::Database);
         metrics.catalog_swapped();
+        metrics.storage_error(StorageBackend::Postgres, Operation::Heartbeat);
+        metrics.set_cluster_nodes(3);
+        metrics.catalog_reloaded(ReloadTrigger::Poll);
         let text = metrics.render(|provider| match provider {
-            Provider::OpenAi => 0,
             Provider::Anthropic => 3,
+            _ => 0,
         });
         for (series, expected) in [
             (
@@ -1094,9 +1551,44 @@ mod tests {
             (r#"narada_circuit_breakers_open{provider="anthropic"}"#, "3"),
             (r#"narada_circuit_breakers_open{provider="openai"}"#, "0"),
             ("narada_catalog_swaps_total", "1"),
+            (
+                r#"narada_storage_errors_total{backend="postgres",operation="heartbeat"}"#,
+                "1",
+            ),
+            (
+                r#"narada_storage_errors_total{backend="sqlite",operation="heartbeat"}"#,
+                "0",
+            ),
+            ("narada_cluster_nodes", "3"),
+            (r#"narada_catalog_reloads_total{trigger="poll"}"#, "1"),
+            (r#"narada_catalog_reloads_total{trigger="notify"}"#, "0"),
         ] {
             assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
         }
+    }
+
+    #[test]
+    fn plugin_calls_are_rendered_for_declared_hooks_only() {
+        let metrics = Metrics::default();
+        assert!(!render(&metrics).contains("narada_plugin_calls_total"));
+        let calls = metrics.register_plugin("pii-guard", false, true);
+        calls.count(true, PluginResult::Replace);
+        calls.count(true, PluginResult::Replace);
+        calls.count(true, PluginResult::OutputTooLarge);
+        let text = render(&metrics);
+        assert!(text.contains("# TYPE narada_plugin_calls_total counter"));
+        let series = |hook: &str, result: &str| {
+            value(
+                &text,
+                &format!(
+                    "narada_plugin_calls_total{{plugin=\"pii-guard\",hook=\"{hook}\",result=\"{result}\"}}"
+                ),
+            )
+        };
+        assert_eq!(series("response", "replace").as_deref(), Some("2"));
+        assert_eq!(series("response", "output_too_large").as_deref(), Some("1"));
+        assert_eq!(series("response", "allow").as_deref(), Some("0"));
+        assert_eq!(series("request", "allow"), None);
     }
 
     #[test]
@@ -1121,5 +1613,40 @@ mod tests {
             .as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn limit_claims_count_by_kind_and_result() {
+        let metrics = Metrics::default();
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Requests, LimitClaimResult::Granted);
+        metrics.limit_claim(LimitClaimKind::Concurrency, LimitClaimResult::Partial);
+        metrics.limit_claim(LimitClaimKind::Budget, LimitClaimResult::Exhausted);
+        metrics.limit_claim(LimitClaimKind::Quota, LimitClaimResult::Error);
+        let text = render(&metrics);
+        for (series, expected) in [
+            (
+                r#"narada_limit_claims_total{kind="requests",result="granted"}"#,
+                "2",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="concurrency",result="partial"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="budget",result="exhausted"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="quota",result="error"}"#,
+                "1",
+            ),
+            (
+                r#"narada_limit_claims_total{kind="tokens",result="granted"}"#,
+                "0",
+            ),
+        ] {
+            assert_eq!(value(&text, series).as_deref(), Some(expected), "{series}");
+        }
     }
 }

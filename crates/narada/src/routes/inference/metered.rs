@@ -7,11 +7,11 @@ use std::{
 };
 
 use axum::{
-    body::Body,
+    BoxError,
+    body::{Body, Bytes, HttpBody},
     http::{Response as HttpResponse, header},
     response::Response,
 };
-use hyper::body::Incoming;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -27,7 +27,8 @@ use crate::{
         usage::{Format, extractor},
     },
     observability::{metrics::Metrics, tracing as traces},
-    providers::capabilities::{Operation, Provider},
+    providers::capabilities::{Dialect, Operation, Provider},
+    routing::stats::InFlight,
 };
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
@@ -50,6 +51,8 @@ pub(crate) type CompletionHook =
 pub(super) struct RoutedAttempt {
     pub(super) alias: Arc<str>,
     pub(super) deployment_model: Arc<str>,
+    /// The zero-based index of the applied routing rule.
+    pub(super) rule: Option<u32>,
 }
 
 /// Everything a usage event needs that is known before the upstream answers.
@@ -72,6 +75,9 @@ pub(super) struct Attempt {
     /// The attempt's trace span, set when it is sent; it ends with the
     /// usage event.
     pub(super) span: tracing::Span,
+    /// Counts a routed attempt in flight on its deployment until the
+    /// attempt ends, and takes its response-header latency sample.
+    pub(super) load: Option<InFlight>,
 }
 
 impl Attempt {
@@ -96,17 +102,22 @@ impl Attempt {
             strip_usage: false,
             hook: None,
             span: tracing::Span::none(),
+            load: None,
         }
     }
 
     /// Wraps the upstream body so that its usage is reported once, when the
     /// body finishes, fails, or is dropped.
-    pub(super) fn observe(
+    pub(super) fn observe<B>(
         self,
         attempt_id: Uuid,
         started: SystemTime,
-        upstream: HttpResponse<Incoming>,
-    ) -> Observed {
+        upstream: HttpResponse<B>,
+    ) -> Observed
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
         let streaming = upstream
             .headers()
             .get(header::CONTENT_TYPE)
@@ -114,9 +125,9 @@ impl Attempt {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
         // Native OpenAI chat is the only OpenAI format; Anthropic bodies are
         // observed before translation.
-        let format = match self.provider {
-            Provider::OpenAi => Format::OpenAiChat,
-            Provider::Anthropic => Format::AnthropicMessages,
+        let format = match self.provider.dialect() {
+            Dialect::OpenAi => Format::OpenAiChat,
+            Dialect::Anthropic => Format::AnthropicMessages,
         };
         let strip = self.strip_usage && streaming;
         let report = Arc::new(Report {
@@ -313,6 +324,7 @@ impl Draft {
                 .routed
                 .as_ref()
                 .map(|routed| Arc::clone(&routed.deployment_model)),
+            rule: attempt.routed.as_ref().and_then(|routed| routed.rule),
             model: extracted.model,
             status,
             stream,

@@ -1,10 +1,12 @@
+/// The protocol a provider speaks: it selects the protocol module, the
+/// native route, and the capabilities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Provider {
+pub(crate) enum Dialect {
     OpenAi,
     Anthropic,
 }
 
-impl Provider {
+impl Dialect {
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
@@ -17,6 +19,57 @@ impl Provider {
             Self::OpenAi => &OPENAI_CAPABILITIES,
             Self::Anthropic => &ANTHROPIC_CAPABILITIES,
         }
+    }
+}
+
+/// A configured provider: the built-in `openai` or `anthropic`, or a custom
+/// provider (Milestone 12) with its name and dialect. Names are unique in a
+/// configuration, and custom names are interned (see
+/// [`super::registry`]), so the identity is cheap to copy and compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Provider {
+    name: &'static str,
+    dialect: Dialect,
+}
+
+#[allow(non_upper_case_globals)]
+impl Provider {
+    /// The built-in OpenAI provider. Named like a variant so that the
+    /// built-ins read as before custom providers existed.
+    pub(crate) const OpenAi: Self = Self {
+        name: "openai",
+        dialect: Dialect::OpenAi,
+    };
+    /// The built-in Anthropic provider.
+    pub(crate) const Anthropic: Self = Self {
+        name: "anthropic",
+        dialect: Dialect::Anthropic,
+    };
+}
+
+impl Provider {
+    /// The built-in providers, in their fixed order.
+    pub(crate) const BUILT_IN: [Self; 2] = [Self::OpenAi, Self::Anthropic];
+
+    /// A custom provider; `name` comes from the registry's interner.
+    pub(super) const fn custom(name: &'static str, dialect: Dialect) -> Self {
+        Self { name, dialect }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) const fn dialect(self) -> Dialect {
+        self.dialect
+    }
+
+    pub(crate) fn is_built_in(self) -> bool {
+        Self::BUILT_IN.contains(&self)
+    }
+
+    pub(crate) const fn capabilities(self) -> &'static Capabilities {
+        self.dialect.capabilities()
     }
 }
 

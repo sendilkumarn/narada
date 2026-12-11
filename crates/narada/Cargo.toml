@@ -14,16 +14,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# WebAssembly request and response hooks (Milestone 12, section 6).
+wasm = ["dep:wasmtime"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+deadpool-postgres.workspace = true
 getrandom.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
+rustls-native-certs.workspace = true
 hyper-util.workspace = true
 opentelemetry.workspace = true
 opentelemetry-http.workspace = true
@@ -34,14 +40,18 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
 toml.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+wasmtime = { workspace = true, optional = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 tower.workspace = true
+wat.workspace = true

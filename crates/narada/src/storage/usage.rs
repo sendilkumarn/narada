@@ -1,29 +1,28 @@
-//! Persisted usage events: a non-blocking recorder and a batching writer.
+//! Persisted usage events: a non-blocking recorder and a batching writer
+//! shared by both backends.
 //!
 //! [`DatabaseRecorder::record`] runs on request paths and only offers the
 //! event to a bounded queue. One writer task drains the queue and inserts
-//! each batch in one transaction on Tokio's blocking pool, on a connection
-//! of its own. This mirrors the usage file writer (`metering::sink`):
-//! `spawn_blocking` per batch reuses the runtime's bounded blocking pool,
-//! needs no thread lifecycle of its own, and lets shutdown stop the writer
-//! by a deadline with `timeout_at`. Its own connection means usage writes
-//! never wait for the shared connection's mutex; WAL lets them proceed
-//! alongside readers, and the busy timeout covers the brief overlap with
-//! management writes.
+//! each batch in one transaction. With SQLite the batch runs on Tokio's
+//! blocking pool on a connection of its own (see `sqlite::usage`); with
+//! PostgreSQL it is one statement on a pooled connection, bounded by the
+//! pool's wait timeout and the session's statement timeout. This mirrors
+//! the usage file writer (`metering::sink`): shutdown stops the writer by a
+//! deadline with `timeout_at`.
 
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::Connection;
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
 
-use super::{Storage, StorageError, millis};
+use super::{Backend, Storage, StorageError, millis, observe::Operation, postgres::Postgres};
 use crate::{
     metering::{event::UsageEvent, sink::UsageRecorder},
     observability::metrics::{Metrics, UsageSinkKind},
@@ -33,6 +32,73 @@ use crate::{
 const BATCH: usize = 256;
 /// Minimum time between `"Usage events dropped"` warnings.
 const DROP_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+
+/// One stored usage event, with owned values: what PostgreSQL inserts and
+/// what `narada db copy` reads from SQLite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsageRecord {
+    pub(crate) attempt_id: String,
+    pub(crate) request_id: String,
+    pub(crate) attempt: i64,
+    pub(crate) timestamp: i64,
+    pub(crate) key_id: String,
+    pub(crate) organization_id: Option<String>,
+    pub(crate) team_id: Option<String>,
+    pub(crate) route: String,
+    pub(crate) provider: String,
+    pub(crate) mode: String,
+    pub(crate) alias: Option<String>,
+    pub(crate) deployment_model: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) status: i64,
+    pub(crate) stream: bool,
+    pub(crate) outcome: String,
+    pub(crate) input_tokens: Option<i64>,
+    pub(crate) output_tokens: Option<i64>,
+    pub(crate) cache_read_tokens: Option<i64>,
+    pub(crate) cache_write_tokens: Option<i64>,
+    pub(crate) cost_picodollars: Option<i64>,
+    pub(crate) pricing_version: Option<i64>,
+    /// The applied routing rule (Milestone 12); `None` when no rule applied
+    /// or the event predates rules.
+    pub(crate) rule: Option<i32>,
+}
+
+impl From<&UsageEvent> for UsageRecord {
+    /// The same values SQLite stores: token counts beyond `i64::MAX`
+    /// saturate and costs beyond it are stored as unknown.
+    fn from(event: &UsageEvent) -> Self {
+        let saturate = |tokens: u64| i64::try_from(tokens).unwrap_or(i64::MAX);
+        let usage = event.usage;
+        Self {
+            attempt_id: event.attempt_id.to_string(),
+            request_id: event.request_id.to_string(),
+            attempt: i64::from(event.attempt),
+            timestamp: millis(event.timestamp),
+            key_id: event.key_id.to_string(),
+            organization_id: event.organization.as_deref().map(str::to_owned),
+            team_id: event.team.as_deref().map(str::to_owned),
+            route: event.route.to_owned(),
+            provider: event.provider.to_owned(),
+            mode: event.mode.to_owned(),
+            alias: event.alias.as_deref().map(str::to_owned),
+            deployment_model: event.deployment_model.as_deref().map(str::to_owned),
+            model: event.model.clone(),
+            status: i64::from(event.status),
+            stream: event.stream,
+            outcome: event.outcome.as_str().to_owned(),
+            input_tokens: usage.map(|usage| saturate(usage.input_tokens)),
+            output_tokens: usage.map(|usage| saturate(usage.output_tokens)),
+            cache_read_tokens: usage.map(|usage| saturate(usage.cache_read_tokens)),
+            cache_write_tokens: usage.map(|usage| saturate(usage.cache_write_tokens)),
+            cost_picodollars: event.cost.and_then(|cost| i64::try_from(cost).ok()),
+            pricing_version: event.pricing_version.map(millis),
+            // Rule indexes beyond `i32::MAX` cannot occur (rules are bounded
+            // by configuration) and are stored as unknown.
+            rule: event.rule.and_then(|rule| i32::try_from(rule).ok()),
+        }
+    }
+}
 
 /// Queues usage events for the database writer. Never blocks or waits.
 pub(crate) struct DatabaseRecorder {
@@ -48,9 +114,15 @@ pub(crate) struct DatabaseWriter {
     drops: Arc<Mutex<Drops>>,
 }
 
+/// Where the writer inserts batches.
+enum Sink {
+    Sqlite(Connection),
+    Postgres(Postgres),
+}
+
 impl Storage {
-    /// Opens a connection for usage writes and spawns the writer, whose
-    /// queue holds `usage_queue_capacity` events. Opening the connection
+    /// Spawns the usage writer, whose queue holds `usage_queue_capacity`
+    /// events. With SQLite this opens a connection for usage writes, which
     /// blocks briefly; call at startup within a Tokio runtime.
     ///
     /// # Errors
@@ -58,28 +130,20 @@ impl Storage {
     pub(crate) fn spawn_usage_writer(
         &self,
     ) -> Result<(DatabaseRecorder, DatabaseWriter), StorageError> {
-        let connection = self.connect_again()?;
+        let sink = match &self.backend {
+            Backend::Sqlite(sqlite) => Sink::Sqlite(sqlite.connect_again()?),
+            Backend::Postgres(postgres) => Sink::Postgres(postgres.clone()),
+        };
         let (sender, receiver) = mpsc::channel(self.settings().usage_queue_capacity.max(1));
         let (stop, stopped) = oneshot::channel();
         let drops = Arc::default();
-        let task = tokio::spawn(write_queue(receiver, stopped, connection));
+        let task = tokio::spawn(write_queue(receiver, stopped, sink, self.clone()));
         let recorder = DatabaseRecorder {
             sender,
             drops: Arc::clone(&drops),
             metrics: None,
         };
         Ok((recorder, DatabaseWriter { stop, task, drops }))
-    }
-
-    /// Inserts `events` in one transaction on the shared connection, ignoring
-    /// any whose attempt id is already stored, and returns how many were
-    /// inserted. Blocking.
-    ///
-    /// # Errors
-    /// A database error; nothing is inserted then.
-    #[cfg(test)]
-    pub(crate) fn insert_usage(&self, events: &[UsageEvent]) -> Result<usize, StorageError> {
-        insert_events(&mut self.connection(), events)
     }
 }
 
@@ -163,10 +227,22 @@ fn lock(drops: &Mutex<Drops>) -> MutexGuard<'_, Drops> {
     drops.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn write_failed(error: &StorageError, dropped: usize) {
+    // Neither the events nor the database's message: only the code.
+    tracing::warn!(
+        error = %error,
+        code = error.sqlite_code(),
+        sqlstate = error.sqlstate(),
+        dropped,
+        "Usage database write failed",
+    );
+}
+
 async fn write_queue(
     mut receiver: mpsc::Receiver<UsageEvent>,
     mut stop: oneshot::Receiver<()>,
-    mut connection: Connection,
+    mut sink: Sink,
+    storage: Storage,
 ) {
     let mut batch = Vec::with_capacity(BATCH);
     let mut stopping = false;
@@ -185,142 +261,59 @@ async fn write_queue(
             break;
         }
         let events = std::mem::take(&mut batch);
-        let written = tokio::task::spawn_blocking(move || {
-            if let Err(error) = insert_events(&mut connection, &events) {
-                // Neither the events nor SQLite's message: only the code.
-                tracing::warn!(
-                    error = %error,
-                    code = error.sqlite_code(),
-                    dropped = events.len(),
-                    "Usage database write failed",
-                );
+        match sink {
+            Sink::Sqlite(connection) => {
+                let written = tokio::task::spawn_blocking(move || {
+                    let mut connection = connection;
+                    let result = super::sqlite::usage::insert_events(&mut connection, &events);
+                    (connection, events, result)
+                })
+                .await;
+                match written {
+                    Ok((returned, mut events, result)) => {
+                        if let Err(error) = result {
+                            storage.report(Operation::UsageInsert, &error);
+                            write_failed(&error, events.len());
+                        }
+                        sink = Sink::Sqlite(returned);
+                        events.clear();
+                        batch = events;
+                    }
+                    Err(_) => {
+                        tracing::warn!("Usage database writer failed");
+                        return;
+                    }
+                }
             }
-            (connection, events)
-        })
-        .await;
-        match written {
-            Ok((returned, mut events)) => {
-                connection = returned;
+            Sink::Postgres(ref postgres) => {
+                let records: Vec<UsageRecord> = events.iter().map(UsageRecord::from).collect();
+                if let Err(error) = super::bounded(postgres, postgres.insert_usage(&records)).await
+                {
+                    storage.report(Operation::UsageInsert, &error);
+                }
+                let mut events = events;
                 events.clear();
                 batch = events;
             }
-            Err(_) => {
-                tracing::warn!("Usage database writer failed");
-                return;
-            }
         }
     }
-}
-
-fn insert_events(
-    connection: &mut Connection,
-    events: &[UsageEvent],
-) -> Result<usize, StorageError> {
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut inserted = 0;
-    {
-        let mut statement = transaction.prepare_cached(
-            "INSERT INTO usage_events (attempt_id, request_id, attempt, timestamp, key_id, \
-             organization_id, team_id, route, provider, mode, alias, deployment_model, model, \
-             status, stream, outcome, input_tokens, output_tokens, cache_read_tokens, \
-             cache_write_tokens, cost_picodollars, pricing_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22) \
-             ON CONFLICT (attempt_id) DO NOTHING",
-        )?;
-        for event in events {
-            let usage = event.usage;
-            inserted += statement.execute(params![
-                event.attempt_id.to_string(),
-                event.request_id.to_string(),
-                event.attempt,
-                millis(event.timestamp),
-                &*event.key_id,
-                event.organization.as_deref(),
-                event.team.as_deref(),
-                event.route,
-                event.provider,
-                event.mode,
-                event.alias.as_deref(),
-                event.deployment_model.as_deref(),
-                event.model.as_deref(),
-                event.status,
-                event.stream,
-                event.outcome.as_str(),
-                usage.map(|usage| saturate(usage.input_tokens)),
-                usage.map(|usage| saturate(usage.output_tokens)),
-                usage.map(|usage| saturate(usage.cache_read_tokens)),
-                usage.map(|usage| saturate(usage.cache_write_tokens)),
-                // Costs beyond `i64::MAX` picodollars (~9.2M USD) are stored as unknown.
-                event.cost.and_then(|cost| i64::try_from(cost).ok()),
-                event.pricing_version.map(millis),
-            ])?;
-        }
-    }
-    transaction.commit()?;
-    Ok(inserted)
-}
-
-/// Token counts beyond `i64::MAX` (never seen in practice) are stored as
-/// `i64::MAX`.
-fn saturate(tokens: u64) -> i64 {
-    i64::try_from(tokens).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use serde_json::Value;
     use tracing::instrument::WithSubscriber;
-    use uuid::Uuid;
 
+    pub(crate) use super::super::sqlite::usage::tests::event;
     use super::*;
     use crate::{
-        metering::{Outcome, Usage, pricing::Picodollars},
-        storage::testing::TempDir,
+        storage::{
+            Settings,
+            sqlite::usage::tests::MODEL_SENTINEL,
+            testing::{TempDir, TestDatabase},
+        },
         test_logs::{LogBuffer, is_isolated_child},
     };
-
-    const MODEL_SENTINEL: &str = "model-sentinel";
-
-    /// An event for attempt `attempt` of request `request` at `timestamp_ms`.
-    pub(crate) fn event(request: u128, attempt: u32, timestamp_ms: u64) -> UsageEvent {
-        UsageEvent {
-            timestamp: UNIX_EPOCH + Duration::from_millis(timestamp_ms),
-            request_id: Uuid::from_u128(request),
-            attempt_id: Uuid::from_u128(request << 32 | u128::from(attempt)),
-            attempt,
-            key_id: Arc::from("k1"),
-            organization: Some(Arc::from("acme")),
-            team: Some(Arc::from("search")),
-            route: "chat_completions",
-            provider: "openai",
-            mode: "native",
-            alias: None,
-            deployment_model: None,
-            model: Some(MODEL_SENTINEL.to_owned()),
-            status: 200,
-            stream: false,
-            outcome: Outcome::Completed,
-            usage: Some(Usage {
-                input_tokens: 1,
-                output_tokens: 2,
-                cache_read_tokens: 3,
-                cache_write_tokens: 4,
-            }),
-            cost_usd: None,
-            cost: Some(10),
-            pricing_version: Some(UNIX_EPOCH),
-        }
-    }
-
-    fn count(storage: &Storage) -> i64 {
-        storage
-            .connection()
-            .query_row("SELECT count(*) FROM usage_events", [], |row| row.get(0))
-            .unwrap()
-    }
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(5)
@@ -344,166 +337,57 @@ pub(crate) mod tests {
             .collect()
     }
 
-    #[test]
-    fn events_are_stored_once_per_attempt() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        let mut full = event(1, 1, 1_234);
-        full.alias = Some(Arc::from("fast"));
-        full.deployment_model = Some(Arc::from("gpt"));
-        full.stream = true;
-        full.outcome = Outcome::Incomplete;
-        full.status = 502;
-        full.pricing_version = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(7));
-        let mut unknown = event(1, 2, 1_235);
-        unknown.usage = None;
-        unknown.cost = Some(Picodollars::from(u64::MAX));
-        unknown.organization = None;
-        unknown.team = None;
-        unknown.model = None;
-        unknown.pricing_version = None;
-
-        assert_eq!(storage.insert_usage(&[full.clone(), unknown]).unwrap(), 2);
-        // A duplicate attempt id is ignored, alone or within a batch.
-        assert_eq!(
-            storage
-                .insert_usage(&[full.clone(), event(2, 1, 0)])
-                .unwrap(),
-            1
-        );
-        assert_eq!(count(&storage), 3);
-
-        let connection = storage.connection();
-        let row: (
-            String,
-            String,
-            i64,
-            i64,
-            String,
-            bool,
-            String,
-            Option<String>,
-            i64,
-        ) = connection
-            .query_row(
-                "SELECT attempt_id, request_id, attempt, timestamp, alias, stream, outcome, \
-                 deployment_model, pricing_version FROM usage_events WHERE attempt = 1 \
-                 AND request_id = ?1",
-                [full.request_id.to_string()],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                    ))
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            row,
-            (
-                full.attempt_id.to_string(),
-                full.request_id.to_string(),
-                1,
-                1_234,
-                "fast".to_owned(),
-                true,
-                "incomplete".to_owned(),
-                Some("gpt".to_owned()),
-                7_000,
-            )
-        );
-        let unknown: (Option<i64>, Option<i64>, Option<String>) = connection
-            .query_row(
-                "SELECT input_tokens, cost_picodollars, organization_id FROM usage_events \
-                 WHERE attempt = 2",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(unknown, (None, None, None));
+    async fn count(storage: &Storage) -> u64 {
+        storage.usage_count().await
     }
 
-    #[test]
-    fn oversized_token_counts_saturate() {
-        let dir = TempDir::new();
-        let storage = dir.open();
-        let mut huge = event(1, 1, 0);
-        huge.usage = Some(Usage {
-            input_tokens: u64::MAX,
-            ..Usage::default()
-        });
-        huge.cost = Some(Picodollars::try_from(i64::MAX).unwrap());
-        storage.insert_usage(&[huge]).unwrap();
-        let row: (i64, i64) = storage
-            .connection()
-            .query_row(
-                "SELECT input_tokens, cost_picodollars FROM usage_events",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(row, (i64::MAX, i64::MAX));
+    fn settings(usage_queue_capacity: usize) -> Settings {
+        Settings {
+            usage_queue_capacity,
+            ..Settings::default()
+        }
     }
 
     #[tokio::test]
     async fn shutdown_drains_the_queue() {
-        let dir = TempDir::new();
-        let storage = Storage::open(
-            &dir.file("drain"),
-            crate::storage::Settings {
-                usage_queue_capacity: 1_000,
-                ..crate::storage::Settings::default()
-            },
-        )
-        .unwrap();
-        let (recorder, writer) = storage.spawn_usage_writer().unwrap();
-        // The current-thread runtime cannot run the writer until we await.
-        for request in 1..=600 {
-            recorder.record(&event(request, 1, 0));
-        }
-        writer.shutdown(deadline()).await;
-        assert_eq!(count(&storage), 600);
+        for database in TestDatabase::all().await {
+            let storage = database.open(settings(1_000)).await;
+            let (recorder, writer) = storage.spawn_usage_writer().unwrap();
+            // The current-thread runtime cannot run the writer until we await.
+            for request in 1..=600 {
+                recorder.record(&event(request, 1, 0));
+            }
+            writer.shutdown(deadline()).await;
+            assert_eq!(count(&storage).await, 600, "{database:?}");
 
-        // The writer accepts nothing after shutdown; recording still returns.
-        recorder.record(&event(601, 1, 0));
-        assert_eq!(count(&storage), 600);
+            // The writer accepts nothing after shutdown; recording still returns.
+            recorder.record(&event(601, 1, 0));
+            assert_eq!(count(&storage).await, 600);
+        }
     }
 
     #[tokio::test]
     async fn a_full_queue_drops_events_without_blocking() {
-        let dir = TempDir::new();
-        let storage = Storage::open(
-            &dir.file("full"),
-            crate::storage::Settings {
-                usage_queue_capacity: 2,
-                ..crate::storage::Settings::default()
-            },
-        )
-        .unwrap();
-        let metrics = Arc::new(crate::observability::metrics::Metrics::default());
-        let (recorder, writer) = storage.spawn_usage_writer().unwrap();
-        let recorder = recorder.with_metrics(Arc::clone(&metrics));
-        for request in 1..=1_000 {
-            recorder.record(&event(request, 1, 0));
+        for database in TestDatabase::all().await {
+            let storage = database.open(settings(2)).await;
+            let metrics = Arc::new(crate::observability::metrics::Metrics::default());
+            let (recorder, writer) = storage.spawn_usage_writer().unwrap();
+            let recorder = recorder.with_metrics(Arc::clone(&metrics));
+            for request in 1..=1_000 {
+                recorder.record(&event(request, 1, 0));
+            }
+            writer.shutdown(deadline()).await;
+            assert_eq!(count(&storage).await, 2);
+            let text = metrics.render(|_| 0);
+            assert_eq!(
+                crate::observability::metrics::value(
+                    &text,
+                    r#"narada_usage_events_dropped_total{sink="database"}"#
+                )
+                .as_deref(),
+                Some("998")
+            );
         }
-        writer.shutdown(deadline()).await;
-        assert_eq!(count(&storage), 2);
-        let text = metrics.render(|_| 0);
-        assert_eq!(
-            crate::observability::metrics::value(
-                &text,
-                r#"narada_usage_events_dropped_total{sink="database"}"#
-            )
-            .as_deref(),
-            Some("998")
-        );
 
         let (recorder, mut receiver) = undrained(1);
         for request in 1..=1_000 {
@@ -570,14 +454,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let log = LogBuffer::default();
         async {
-            let storage = Storage::open(
-                &dir.file("drops"),
-                crate::storage::Settings {
-                    usage_queue_capacity: 1,
-                    ..crate::storage::Settings::default()
-                },
-            )
-            .unwrap();
+            let storage = Storage::open(&dir.file("drops"), settings(1)).unwrap();
             let (recorder, writer) = storage.spawn_usage_writer().unwrap();
             for request in 1..=3 {
                 recorder.record(&event(request, 1, 0));
@@ -600,29 +477,38 @@ pub(crate) mod tests {
         if !is_isolated_child("storage::usage::tests::write_failures_are_logged_without_data") {
             return;
         }
-        let dir = TempDir::new();
-        let storage = dir.open();
         let log = LogBuffer::default();
         // The write is logged on a blocking-pool thread, which a scoped
         // subscriber does not reach; this child process runs only this test.
         tracing::dispatcher::set_global_default(log.subscriber()).unwrap();
-        let (recorder, writer) = storage.spawn_usage_writer().unwrap();
-        // Break the table under the writer so that its inserts fail.
-        storage
-            .connection()
-            .execute_batch("DROP TABLE usage_events")
-            .unwrap();
-        recorder.record(&event(1, 1, 0));
-        recorder.record(&event(2, 1, 0));
-        writer.shutdown(deadline()).await;
+        let mut has_postgres = false;
+        for database in TestDatabase::all().await {
+            let storage = database.open(Settings::default()).await;
+            has_postgres |= storage.kind() == crate::config::StorageBackend::Postgres;
+            let (recorder, writer) = storage.spawn_usage_writer().unwrap();
+            // Break the table under the writer so that its inserts fail.
+            database.execute(&storage, "DROP TABLE usage_events").await;
+            recorder.record(&event(1, 1, 0));
+            recorder.record(&event(2, 1, 0));
+            writer.shutdown(deadline()).await;
+        }
 
+        // Only SQLite emits the per-batch warning; PostgreSQL reports through
+        // the rate-limited storage observer.
         let warnings = log_events(&log, "Usage database write failed");
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0]["level"], "WARN");
         assert_eq!(warnings[0]["fields"]["dropped"], 2);
+        if has_postgres {
+            let observed = log_events(&log, "Storage operation failed");
+            assert_eq!(observed.len(), 1);
+            assert_eq!(observed[0]["level"], "WARN");
+            assert_eq!(observed[0]["fields"]["operation"], "usage_insert");
+        }
         let text = log.text();
         assert!(!text.contains(MODEL_SENTINEL));
         assert!(!text.contains("usage_events"));
         assert!(!text.contains(crate::storage::testing::PATH_SENTINEL));
+        assert!(!text.contains("narada-test"), "{text}");
     }
 }

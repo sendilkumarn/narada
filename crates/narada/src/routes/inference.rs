@@ -1,6 +1,7 @@
 mod admitted;
 mod estimate;
 mod metered;
+mod respond;
 mod routed;
 
 pub(crate) use metered::Meter;
@@ -20,7 +21,7 @@ use axum::{
     Extension, Router,
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
-    http::header,
+    http::{HeaderMap, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -43,10 +44,12 @@ use crate::{
         metrics::{AttemptResult, Denial, Metrics},
         tracing::{self as traces, Routed},
     },
+    plugins::{self, Plugins, ResponseHooks},
     providers::{
         Adapter,
-        capabilities::{Operation, Provider},
+        capabilities::{Dialect, Operation, Provider},
     },
+    routing::{plan::NoDeployment, rules::Requester},
     translate::{
         self, anthropic,
         error::{TranslationError, TranslationErrorCode},
@@ -61,6 +64,7 @@ use crate::{limits::admission::Limiter, routing::plan::AliasTable};
 use self::{
     admitted::Admitted,
     metered::{Attempt, Observed, request_stream_usage},
+    respond::Sent,
 };
 
 /// The output token estimate of an unlimited gateway; never used while no
@@ -77,6 +81,8 @@ pub(crate) struct Inference {
     sink: UsageSink,
     default_output_tokens: u32,
     metrics: Arc<Metrics>,
+    /// WebAssembly hooks; always `None` without the `wasm` feature.
+    plugins: Option<Arc<Plugins>>,
 }
 
 /// Inference settings that do not change while serving.
@@ -108,7 +114,15 @@ impl Inference {
             sink,
             default_output_tokens: settings.default_output_tokens,
             metrics,
+            plugins: None,
         }
+    }
+
+    /// Runs `plugins` at the request and response hook points. Plugins make
+    /// every request buffered.
+    pub(crate) fn with_plugins(mut self, plugins: Option<Arc<Plugins>>) -> Self {
+        self.plugins = plugins;
+        self
     }
 
     /// Serves a fixed snapshot of `virtual_keys` and `aliases` priced by
@@ -177,7 +191,14 @@ impl Inference {
 
     /// Estimates a buffered request (section 4), pricing it with every
     /// (provider, model) that could serve it at the current time.
-    fn estimate(&self, snapshot: &Snapshot, operation: Operation, body: &[u8]) -> Estimate {
+    /// Aliased requests price the deployments the applied `rule` admits.
+    fn estimate(
+        &self,
+        snapshot: &Snapshot,
+        operation: Operation,
+        body: &[u8],
+        rule: Option<usize>,
+    ) -> Estimate {
         let request = estimate::request(body, operation, self.default_output_tokens);
         let Some(model) = request.model.as_deref() else {
             return estimate::estimate(request.tokens, []);
@@ -191,7 +212,9 @@ impl Inference {
         if aliases.contains(model) {
             return estimate::estimate(
                 request.tokens,
-                aliases.eligible_models(model, operation).filter_map(price),
+                aliases
+                    .eligible_models(model, rule, operation)
+                    .filter_map(price),
             );
         }
         let translated = (operation == Operation::ChatCompletions
@@ -216,7 +239,12 @@ impl Inference {
                 Operation::ChatCompletions => (CredentialHeaders::Bearer, ErrorDialect::Narada),
                 Operation::Messages => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
             };
+            // Custom providers serve only aliases.
             let native = inference.providers.iter().find(|(adapter, _)| {
+                let provider = adapter.provider();
+                provider.is_built_in() && provider.capabilities().supports_operation(operation)
+            });
+            let any_capable = inference.providers.iter().any(|(adapter, _)| {
                 adapter
                     .provider()
                     .capabilities()
@@ -242,11 +270,17 @@ impl Inference {
                         },
                     })
                 }
+                // A custom Anthropic-compatible provider can serve Messages
+                // aliases added later through the management API.
+                (Operation::Messages, None) if swappable && any_capable => {
+                    post(buffered).with_state(buffered_state)
+                }
                 (Operation::Messages, native) => {
                     // Model allowlists are checked against the buffered
                     // body, from which token and cost limits also estimate.
                     let buffer = snapshot.aliases().serves(operation)
-                        || (snapshot.needs_body() && native.is_some());
+                        || ((snapshot.needs_body() || inference.plugins.is_some())
+                            && native.is_some());
                     if buffer {
                         post(buffered).with_state(buffered_state)
                     } else if let Some(native) = native {
@@ -315,7 +349,10 @@ async fn dispatch(
     exceeded: Extension<UploadLimit>,
     request: Request,
 ) -> Response {
-    if snapshot.aliases().serves(state.buffered.operation) || snapshot.needs_body() {
+    if snapshot.aliases().serves(state.buffered.operation)
+        || snapshot.needs_body()
+        || state.buffered.inference.plugins.is_some()
+    {
         buffered(
             State(state.buffered),
             Extension(snapshot),
@@ -387,6 +424,20 @@ async fn buffered(
         return GatewayError::Unauthorized.into_response();
     };
     let inference = &state.inference;
+    // Request hooks see the body before alias resolution and admission; a
+    // replaced body goes through the checks below like a client's.
+    let (body, hooks) = match plugins::on_request(
+        inference.plugins.as_ref(),
+        state.operation,
+        &principal,
+        body,
+        |model| snapshot.aliases().contains(model),
+    )
+    .await
+    {
+        Ok(hooked) => hooked,
+        Err(response) => return response,
+    };
     let policy = principal.policy();
     // The client's model as sent, parsed once for the policy and alias routing.
     let model = (policy.restricts_models() || !snapshot.aliases().is_empty())
@@ -402,8 +453,22 @@ async fn buffered(
         return GatewayError::ModelNotPermitted.into_response();
     }
 
+    // Routing rules apply before admission, so that a request no deployment
+    // can serve reserves nothing.
+    let alias = model.filter(|model| snapshot.aliases().contains(model));
+    let rule = match &alias {
+        Some(alias) => match snapshot
+            .aliases()
+            .select(alias, &requester(&principal, &parts.headers))
+        {
+            Ok(rule) => rule,
+            Err(NoDeployment) => return GatewayError::NoDeployment.into_response(),
+        },
+        None => None,
+    };
+
     let estimate = if snapshot.limiter().needs_estimate() {
-        inference.estimate(&snapshot, state.operation, &body)
+        inference.estimate(&snapshot, state.operation, &body, rule)
     } else {
         Estimate::default()
     };
@@ -413,13 +478,15 @@ async fn buffered(
         request_id,
         &principal,
         estimate,
-    ) {
+    )
+    .await
+    {
         Ok(admitted) => admitted,
         Err(error) => return error.into_response(),
     };
     let meter = inference.meter(&snapshot);
 
-    if let Some(alias) = model.filter(|model| snapshot.aliases().contains(model)) {
+    if let Some(alias) = alias {
         if exceeded.0.load(Ordering::Acquire) {
             admitted.not_sent();
             return GatewayError::RequestBodyTooLarge.into_response();
@@ -430,9 +497,10 @@ async fn buffered(
             admitted,
             snapshot,
             meter,
+            hooks,
         };
         let response = state
-            .route_alias(alias, parts.headers, body, &caller, &exceeded)
+            .route_alias(alias, rule, parts.headers, body, &caller, &exceeded)
             .await;
         return caller.admitted.hold(response);
     }
@@ -466,7 +534,11 @@ async fn buffered(
             "translated",
         );
         attempt.hook = admitted.hook();
-        return match send_upstream(transport, request, attempt, &exceeded).await {
+        let sent = match send_upstream(transport, request, attempt, &exceeded).await {
+            Ok(sent) => sent.respond(&hooks).await,
+            Err(error) => return error.gateway_error().into_response(),
+        };
+        return match sent {
             Ok(observed) => {
                 let watch = translation_streams(&observed, &chat);
                 let (upstream, report) = observed.into_parts();
@@ -477,7 +549,7 @@ async fn buffered(
                     response
                 }))
             }
-            Err(error) => error.gateway_error().into_response(),
+            Err(response) => admitted.hold(response),
         };
     }
 
@@ -508,6 +580,7 @@ async fn buffered(
         Request::from_parts(parts, Body::from(body)),
         attempt,
         &exceeded,
+        &hooks,
     )
     .await
     {
@@ -524,6 +597,20 @@ struct Caller {
     /// The snapshot read at the request's start.
     snapshot: Arc<Snapshot>,
     meter: Meter,
+    /// The request's response hooks.
+    hooks: ResponseHooks,
+}
+
+/// What routing rules match about a request: the virtual key's tenancy and
+/// id (none for static keys) and the request headers.
+fn requester<'a>(principal: &'a Principal, headers: &'a HeaderMap) -> Requester<'a> {
+    let organization = principal.organization();
+    Requester {
+        organization,
+        team: principal.team(),
+        key_id: organization.map(|_| principal.key_id()),
+        headers,
+    }
 }
 
 /// The provider that serves `operation` natively.
@@ -536,9 +623,9 @@ fn native_provider(operation: Operation) -> Provider {
 
 /// The rewritten body when Narada must request stream usage from `provider`.
 fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
-    match provider {
-        Provider::OpenAi => request_stream_usage(body),
-        Provider::Anthropic => None,
+    match provider.dialect() {
+        Dialect::OpenAi => request_stream_usage(body),
+        Dialect::Anthropic => None,
     }
 }
 
@@ -585,7 +672,8 @@ async fn forward(
         request_id,
         &principal,
         Estimate::default(),
-    )?;
+    )
+    .await?;
     let mut attempt = Attempt::direct(
         native.inference.meter(&snapshot),
         request_id,
@@ -595,9 +683,16 @@ async fn forward(
         "native",
     );
     attempt.hook = admitted.hook();
-    forward_native(&native.upstream, request, attempt, &exceeded)
-        .await
-        .map(|response| admitted.hold(response))
+    // Plugins make every request buffered, so none apply here.
+    forward_native(
+        &native.upstream,
+        request,
+        attempt,
+        &exceeded,
+        &ResponseHooks::default(),
+    )
+    .await
+    .map(|response| admitted.hold(response))
 }
 
 async fn forward_native(
@@ -605,11 +700,16 @@ async fn forward_native(
     request: Request,
     attempt: Attempt,
     exceeded: &UploadLimit,
+    hooks: &ResponseHooks,
 ) -> Result<Response, GatewayError> {
-    let observed = send_upstream(transport, adapter.request(request), attempt, exceeded)
+    let sent = send_upstream(transport, adapter.request(request), attempt, exceeded)
         .await
         .map_err(ExchangeError::gateway_error)?;
-    Ok(native_response(adapter, observed.response))
+    // A hook's response replaces the upstream's after the attempt was sent.
+    Ok(match sent.respond(hooks).await {
+        Ok(observed) => native_response(adapter, observed.response),
+        Err(response) => response,
+    })
 }
 
 fn native_response(adapter: &Adapter, upstream: axum::http::Response<Body>) -> Response {
@@ -642,13 +742,14 @@ impl ExchangeError {
     }
 }
 
-/// Sends one upstream attempt and observes its response body for metering.
+/// Sends one upstream attempt. The response is observed for metering by
+/// [`Sent::observe`] or [`Sent::respond`].
 async fn send_upstream(
     transport: &Transport,
     request: Request,
     mut attempt: Attempt,
     exceeded: &UploadLimit,
-) -> Result<Observed, ExchangeError> {
+) -> Result<Sent, ExchangeError> {
     let attempt_id = Uuid::new_v4();
     let span = traces::attempt_span(
         attempt_id,
@@ -664,6 +765,11 @@ async fn send_upstream(
     let started = Instant::now();
     let result = transport.send(request).await;
     let elapsed = started.elapsed();
+    if result.is_ok()
+        && let Some(load) = &attempt.load
+    {
+        load.record_latency(elapsed);
+    }
     let upstream_duration_ms = elapsed.as_secs_f64() * 1_000.0;
     let attempt_result = match &result {
         Ok(upstream) => AttemptResult::Status(upstream.status().as_u16()),
@@ -719,7 +825,13 @@ async fn send_upstream(
             "Upstream exchange failed",
         ),
     }
-    result.map(|upstream| attempt.observe(attempt_id, started_at, upstream))
+    result.map(|response| Sent {
+        response,
+        attempt,
+        attempt_id,
+        started_at,
+        body_timeout: transport.response_header_timeout(),
+    })
 }
 
 #[derive(Clone, Default)]
@@ -788,8 +900,11 @@ impl HttpBody for TrackedUpload {
 mod tests {
     mod access;
     mod compat;
+    mod custom;
     mod limits;
     mod metering;
+    #[cfg(feature = "wasm")]
+    mod plugins;
     mod routed;
     mod spans;
 
@@ -839,7 +954,7 @@ mod tests {
             limit,
             header_timeout,
             AliasTable::new(
-                Vec::new(),
+                Vec::<(String, crate::routing::plan::AliasSpec)>::new(),
                 BreakerSettings {
                     failure_threshold: 5,
                     cooldown: Duration::from_secs(30),
@@ -888,11 +1003,11 @@ mod tests {
         providers
             .iter()
             .map(|(provider, address)| {
-                let adapter = match provider {
-                    Provider::OpenAi => Adapter::OpenAi(
+                let adapter = match provider.dialect() {
+                    Dialect::OpenAi => Adapter::OpenAi(
                         OpenAi::new(&format!("http://{address}/v1"), PROVIDER_KEY).unwrap(),
                     ),
-                    Provider::Anthropic => Adapter::Anthropic(
+                    Dialect::Anthropic => Adapter::Anthropic(
                         Anthropic::new(&format!("http://{address}"), ANTHROPIC_KEY).unwrap(),
                     ),
                 };
@@ -918,9 +1033,9 @@ mod tests {
     }
 
     fn path(provider: Provider) -> &'static str {
-        match provider {
-            Provider::OpenAi => Operation::ChatCompletions.path(),
-            Provider::Anthropic => Operation::Messages.path(),
+        match provider.dialect() {
+            Dialect::OpenAi => Operation::ChatCompletions.path(),
+            Dialect::Anthropic => Operation::Messages.path(),
         }
     }
 
@@ -971,8 +1086,13 @@ mod tests {
                 StatusCode::BAD_GATEWAY
             }
             GatewayError::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            GatewayError::NoAvailableDeployment => StatusCode::SERVICE_UNAVAILABLE,
-            GatewayError::ModelNotOnRoute => StatusCode::BAD_REQUEST,
+            GatewayError::NoAvailableDeployment
+            | GatewayError::NoDeployment
+            | GatewayError::LimitsUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            GatewayError::ModelNotOnRoute | GatewayError::InvalidJsonBody => {
+                StatusCode::BAD_REQUEST
+            }
+            GatewayError::PluginFailed => StatusCode::BAD_GATEWAY,
             GatewayError::RouteNotPermitted | GatewayError::ModelNotPermitted => {
                 StatusCode::FORBIDDEN
             }
@@ -1033,6 +1153,11 @@ mod tests {
                 "overloaded_error",
                 "No deployment is currently available",
             ),
+            NoDeployment => (
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
+            ),
             ModelNotOnRoute => (
                 "model_not_supported",
                 "invalid_request_error",
@@ -1055,11 +1180,22 @@ mod tests {
                 "Too many concurrent requests",
             ),
             BudgetExceeded { .. } => ("budget_exceeded", "rate_limit_error", "Budget exceeded"),
+            LimitsUnavailable => (
+                "limits_unavailable",
+                "api_error",
+                "Limits cannot be checked",
+            ),
             QuotaExceeded { .. } => ("quota_exceeded", "rate_limit_error", "Token quota exceeded"),
+            InvalidJsonBody => (
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+            ),
+            PluginFailed => ("plugin_failed", "api_error", "A policy plugin failed"),
         };
-        let expected = match provider {
-            Provider::OpenAi => json!({"error": {"code": code, "message": message}}),
-            Provider::Anthropic => {
+        let expected = match provider.dialect() {
+            Dialect::OpenAi => json!({"error": {"code": code, "message": message}}),
+            Dialect::Anthropic => {
                 json!({"type": "error", "error": {"type": kind, "message": message}})
             }
         };
@@ -1083,8 +1219,10 @@ mod tests {
 
     async fn passthrough(provider: Provider, upstream_status: StatusCode, bearer: bool) -> String {
         const UPLOAD: &[u8] = b"{ \"model\": \"request-body-sentinel\" }\n";
-        let (payload, upstream_id_header, request_headers, response_headers) = match provider {
-            Provider::OpenAi => (
+        let (payload, upstream_id_header, request_headers, response_headers) = match provider
+            .dialect()
+        {
+            Dialect::OpenAi => (
                 r#"{"error":{"message":"response-body-sentinel","type":"rate_limit_error"}}"#,
                 "x-request-id",
                 &[
@@ -1101,7 +1239,7 @@ mod tests {
                     ("openai-version", "2020-10-01"),
                 ][..],
             ),
-            Provider::Anthropic => (
+            Dialect::Anthropic => (
                 r#"{"type":"error","error":{"type":"overloaded_error","message":"response-body-sentinel"}}"#,
                 "request-id",
                 &[
@@ -1202,15 +1340,15 @@ mod tests {
             assert_eq!(headers[name], value);
         }
         assert_eq!(headers[header::HOST], address.to_string());
-        match provider {
-            Provider::OpenAi => {
+        match provider.dialect() {
+            Dialect::OpenAi => {
                 assert_eq!(
                     headers[header::AUTHORIZATION],
                     format!("Bearer {PROVIDER_KEY}")
                 );
                 assert!(!headers.contains_key("x-api-key"));
             }
-            Provider::Anthropic => {
+            Dialect::Anthropic => {
                 assert!(headers.get_all("x-api-key").iter().eq([ANTHROPIC_KEY]));
                 assert!(!headers.contains_key(header::AUTHORIZATION));
             }

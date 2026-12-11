@@ -1,20 +1,22 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use axum::http::HeaderMap;
 
 use super::{
     Adapter, Body, BufferedInference, Bytes, Caller, ExchangeError, GatewayError, IntoResponse,
-    Operation, REQUEST_ID_HEADER, Request, Response, UploadLimit, mark_upstream,
+    Operation, REQUEST_ID_HEADER, Request, Response, UploadLimit, estimate, mark_upstream,
     metered::{Attempt, RoutedAttempt},
     model_not_on_route, native_response, request_stream_usage_for, send_upstream, translate,
     translation_streams,
 };
 use crate::{
-    providers::{anthropic, openai},
+    metering::pricing::Picodollars,
+    providers::{anthropic, capabilities::Provider, openai},
     routing::{
         breaker::Transition,
         outcome::{self, Outcome},
         plan::{OsRng, PlanError},
+        strategy::Strategy,
     },
     translate::{ir::ChatRequest, openai::request::decode_alias},
 };
@@ -23,6 +25,7 @@ impl BufferedInference {
     pub(super) async fn route_alias(
         &self,
         alias: String,
+        rule: Option<usize>,
         headers: HeaderMap,
         body: Bytes,
         caller: &Caller,
@@ -35,11 +38,33 @@ impl BufferedInference {
             caller.admitted.not_sent();
             response
         };
-        let mut plan = match caller.snapshot.aliases().plan(
+        let aliases = caller.snapshot.aliases();
+        // The cost strategy prices this request's estimated tokens with each
+        // deployment's current price entry.
+        let tokens = (aliases.strategy(&alias) == Some(Strategy::Cost)).then(|| {
+            estimate::request(&body, self.operation, self.inference.default_output_tokens).tokens
+        });
+        let prices = caller.snapshot.prices();
+        let now = SystemTime::now();
+        let cost = |provider: Provider, model: &str| {
+            let tokens = tokens?;
+            let (price, _) = prices.price(provider, model, now)?;
+            Some(
+                Picodollars::from(tokens.input)
+                    .saturating_mul(Picodollars::from(price.input))
+                    .saturating_add(
+                        Picodollars::from(tokens.output)
+                            .saturating_mul(Picodollars::from(price.output)),
+                    ),
+            )
+        };
+        let mut plan = match aliases.plan_for(
             &alias,
+            rule,
             self.operation,
             &mut OsRng,
             self.inference.max_attempts,
+            cost,
         ) {
             Ok(plan) => plan,
             Err(PlanError::NotEligible) => return not_sent(model_not_on_route(self.operation)),
@@ -123,15 +148,17 @@ impl BufferedInference {
                 routed: Some(RoutedAttempt {
                     alias: Arc::clone(&alias_name),
                     deployment_model: Arc::clone(&deployment.model),
+                    rule: rule.and_then(|rule| u32::try_from(rule).ok()),
                 }),
                 strip_usage,
                 hook: caller.admitted.hook(),
                 span: tracing::Span::none(),
+                load: Some(deployment.stats.start()),
             };
             let result = send_upstream(transport, request, metered, exceeded).await;
             sent = true;
             let outcome = match &result {
-                Ok(observed) => outcome::classify_status(observed.response.status()),
+                Ok(sent) => outcome::classify_status(sent.status()),
                 Err(ExchangeError::Transport(error)) => outcome::classify_transport(error),
                 Err(ExchangeError::UploadLimit) => {
                     return GatewayError::RequestBodyTooLarge.into_response();
@@ -154,13 +181,21 @@ impl BufferedInference {
             if outcome == Outcome::Retryable
                 && let Some(next) = plan.next_attempt()
             {
-                if let Ok(observed) = result {
-                    observed.discard();
+                if let Ok(sent) = result {
+                    sent.observe().discard();
                 }
                 attempt = next;
                 continue;
             }
 
+            let result = match result {
+                // Response hooks see only the response that is returned.
+                Ok(sent) => match sent.respond(&caller.hooks).await {
+                    Ok(observed) => Ok(observed),
+                    Err(response) => return response,
+                },
+                Err(error) => Err(error),
+            };
             return match result {
                 Ok(observed) => match translated {
                     Some(chat) => {

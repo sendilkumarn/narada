@@ -22,6 +22,8 @@ pub(crate) enum GatewayError {
     UpstreamTimeout,
     UpstreamError,
     NoAvailableDeployment,
+    /// A routing rule matched, but no deployment carries its tags.
+    NoDeployment,
     ModelNotOnRoute,
     RouteNotPermitted,
     ModelNotPermitted,
@@ -35,6 +37,14 @@ pub(crate) enum GatewayError {
     QuotaExceeded {
         retry_after_seconds: Option<u64>,
     },
+    /// A request hook needs a JSON object body.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    InvalidJsonBody,
+    /// A plugin with `failure = "deny"` failed.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
+    PluginFailed,
+    /// A cluster limit needed the shared store, which failed.
+    LimitsUnavailable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +194,12 @@ impl GatewayError {
                 "overloaded_error",
                 "No deployment is currently available",
             ),
+            Self::NoDeployment => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
+            ),
             Self::ModelNotOnRoute => (
                 StatusCode::BAD_REQUEST,
                 "model_not_supported",
@@ -225,6 +241,24 @@ impl GatewayError {
                 "quota_exceeded",
                 "rate_limit_error",
                 "Token quota exceeded",
+            ),
+            Self::InvalidJsonBody => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+            ),
+            Self::PluginFailed => (
+                StatusCode::BAD_GATEWAY,
+                "plugin_failed",
+                "api_error",
+                "A policy plugin failed",
+            ),
+            Self::LimitsUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "limits_unavailable",
+                "api_error",
+                "Limits cannot be checked",
             ),
         }
     }
@@ -389,6 +423,15 @@ mod tests {
                 None,
             ),
             (
+                GatewayError::NoDeployment,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_deployment",
+                "overloaded_error",
+                "No deployment matches the routing rules",
+                None,
+                None,
+            ),
+            (
                 GatewayError::ModelNotOnRoute,
                 StatusCode::BAD_REQUEST,
                 "model_not_supported",
@@ -476,6 +519,24 @@ mod tests {
                 "quota_exceeded",
                 "rate_limit_error",
                 "Token quota exceeded",
+                None,
+                None,
+            ),
+            (
+                GatewayError::InvalidJsonBody,
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid_request_error",
+                "Request body must be a JSON object",
+                None,
+                None,
+            ),
+            (
+                GatewayError::PluginFailed,
+                StatusCode::BAD_GATEWAY,
+                "plugin_failed",
+                "api_error",
+                "A policy plugin failed",
                 None,
                 None,
             ),

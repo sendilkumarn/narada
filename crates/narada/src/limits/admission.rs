@@ -12,15 +12,39 @@ use tokio::time::Instant;
 use super::{
     Estimate, Level, Limits, Rejection, Scope, bucket::TokenBucket, ledger::Ledger, period,
 };
-use crate::metering::{Usage, pricing::Picodollars};
+use crate::{
+    cluster::limits::{
+        LedgerKey, ScopeKey, WindowKey, WindowKind,
+        node::{ClusterLimits, LedgerRefusal, LedgerRequest, Refusal},
+    },
+    metering::{Usage, pricing::Picodollars},
+};
 
-type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+pub(crate) type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
-/// Per-process limit state for every configured scope with limits.
+/// Limit state for every configured scope with limits: per process
+/// (Milestone 8), or shared with the cluster when built with
+/// [`Limiter::clustered`].
 pub(crate) struct Limiter {
     scopes: HashMap<Scope, Arc<Mutex<ScopeState>>>,
     needs_estimate: bool,
     wall_clock: WallClock,
+    cluster: Option<Clustered>,
+}
+
+/// The cluster's limits and each scope's key in the shared store.
+struct Clustered {
+    limits: ClusterLimits,
+    keys: HashMap<Scope, ScopeKey>,
+}
+
+/// Why [`Limiter::acquire`] refused a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Denied {
+    /// A limit at this level refused it.
+    Limited(Level, Rejection),
+    /// The cluster's limit store was needed and could not be used.
+    Unavailable,
 }
 
 /// The result of [`Limiter::reconfigure`].
@@ -32,7 +56,7 @@ pub(crate) struct Reconfigured {
 }
 
 /// A budget (cost in picodollars) or token quota ledger.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum LedgerKind {
     Budget,
     Quota,
@@ -86,14 +110,49 @@ impl Limiter {
         Self::from_states(scopes, wall_clock)
     }
 
+    /// Builds a limiter for `scopes` that enforces their limits across the
+    /// cluster through `cluster`. Scopes with empty limits are skipped.
+    pub(crate) fn clustered(scopes: Vec<(Scope, Limits)>, cluster: ClusterLimits) -> Self {
+        Self::clustered_with_wall_clock(scopes, cluster, Arc::new(SystemTime::now))
+    }
+
+    pub(crate) fn clustered_with_wall_clock(
+        scopes: Vec<(Scope, Limits)>,
+        cluster: ClusterLimits,
+        wall_clock: WallClock,
+    ) -> Self {
+        let scopes = scopes
+            .into_iter()
+            .filter(|(_, limits)| !limits.is_empty())
+            .map(|(scope, limits)| (scope, fresh_state(limits)))
+            .collect();
+        Self::from_parts(scopes, wall_clock, Some(cluster))
+    }
+
     fn from_states(scopes: HashMap<Scope, Arc<Mutex<ScopeState>>>, wall_clock: WallClock) -> Self {
+        Self::from_parts(scopes, wall_clock, None)
+    }
+
+    fn from_parts(
+        scopes: HashMap<Scope, Arc<Mutex<ScopeState>>>,
+        wall_clock: WallClock,
+        cluster: Option<ClusterLimits>,
+    ) -> Self {
         let needs_estimate = scopes
             .values()
             .any(|state| lock(state).limits.needs_estimate());
+        let cluster = cluster.map(|limits| Clustered {
+            keys: scopes
+                .iter()
+                .map(|(scope, state)| (scope.clone(), ScopeKey::new(scope, &lock(state).limits)))
+                .collect(),
+            limits,
+        });
         Self {
             scopes,
             needs_estimate,
             wall_clock,
+            cluster,
         }
     }
 
@@ -104,7 +163,21 @@ impl Limiter {
     /// empty ledgers). Removed scopes are dropped; admissions already holding
     /// their state settle on it. Scopes with empty limits are skipped, and
     /// the wall clock is kept.
+    ///
+    /// A clustered limiter stays clustered. Its shared state is keyed by a
+    /// hash of each scope's limits, so changed scopes start new shared rows
+    /// (seeded from stored usage by the cluster) and `fresh` is empty.
     pub(crate) fn reconfigure(&self, scopes: Vec<(Scope, Limits)>) -> Reconfigured {
+        if let Some(cluster) = &self.cluster {
+            return Reconfigured {
+                limiter: Self::clustered_with_wall_clock(
+                    scopes,
+                    cluster.limits.clone(),
+                    Arc::clone(&self.wall_clock),
+                ),
+                fresh: Vec::new(),
+            };
+        }
         // As in `new`, a scope listed twice takes its last limits.
         let configured: HashMap<Scope, Limits> = scopes
             .into_iter()
@@ -146,6 +219,10 @@ impl Limiter {
         now: SystemTime,
     ) -> Vec<SpendQuery> {
         let mut queries = Vec::new();
+        if self.cluster.is_some() {
+            // The cluster seeds its shared ledgers itself.
+            return queries;
+        }
         let mut push = |scope: &Scope, state: &Arc<Mutex<ScopeState>>| {
             let limits = lock(state).limits;
             if let Some((_, budget_period)) = limits.budget {
@@ -219,8 +296,155 @@ impl Limiter {
     }
 
     /// Admits a request across `scopes`, in check order (key, team,
-    /// organization); scopes without limits are ignored. All-or-nothing: on
-    /// any failure everything taken is released.
+    /// organization), with the process's clocks: locally, or across the
+    /// cluster for a clustered limiter. Scopes without limits are ignored.
+    /// All-or-nothing: on any failure, and if the returned future is
+    /// dropped, everything taken is released.
+    ///
+    /// In a cluster, each scope's concurrency, request, and token checks
+    /// run first, from this node's lease and claimed allowance (claiming
+    /// new blocks from the store when short); then every budget and quota
+    /// is reserved in one store transaction. Requests within allowance
+    /// already claimed never wait on the store.
+    ///
+    /// # Errors
+    /// Returns the level and reason of the first failing check, or
+    /// [`Denied::Unavailable`] if the store was needed and failed.
+    pub(crate) async fn acquire(
+        &self,
+        scopes: &[Scope],
+        estimate: Estimate,
+    ) -> Result<Admission, Denied> {
+        let wall = (self.wall_clock)();
+        let Some(cluster) = &self.cluster else {
+            return self
+                .admit(scopes, estimate, Instant::now(), wall)
+                .map_err(|(level, rejection)| Denied::Limited(level, rejection));
+        };
+        let mut pending = PendingHold(ClusterHold {
+            limits: cluster.limits.clone(),
+            slots: Vec::new(),
+            windows: Vec::new(),
+            ledgers: Vec::new(),
+        });
+        let mut ledgers = Vec::new();
+        let mut levels = Vec::new();
+        for scope in scopes {
+            let (Some(state), Some(key)) = (self.scopes.get(scope), cluster.keys.get(scope)) else {
+                continue;
+            };
+            let limits = lock(state).limits;
+            let level = scope.level();
+            let refused = |refusal| match refusal {
+                Refusal::Limited(rejection) => Denied::Limited(level, rejection),
+                Refusal::Unavailable => Denied::Unavailable,
+            };
+            if let Some(max) = limits.max_concurrent_requests {
+                cluster
+                    .limits
+                    .acquire_slot(key, max)
+                    .await
+                    .map_err(refused)?;
+                pending.hold().slots.push(key.clone());
+            }
+            for (kind, limit, amount) in [
+                (
+                    WindowKind::Requests,
+                    limits.requests_per_minute.map(u64::from),
+                    1,
+                ),
+                (
+                    WindowKind::Tokens,
+                    limits.tokens_per_minute,
+                    estimate.tokens,
+                ),
+            ] {
+                let Some(limit) = limit else {
+                    continue;
+                };
+                let amount = amount.min(limit);
+                let start = cluster
+                    .limits
+                    .take_window(key, kind, limit, amount, wall)
+                    .await
+                    .map_err(refused)?;
+                pending.hold().windows.push((
+                    WindowKey {
+                        scope: key.clone(),
+                        kind,
+                        start,
+                    },
+                    amount,
+                ));
+            }
+            if let Some((limit, budget_period)) = limits.budget {
+                ledgers.push(ledger_request(
+                    scope,
+                    key,
+                    LedgerKind::Budget,
+                    (limit, budget_period),
+                    estimate.cost,
+                    wall,
+                ));
+                levels.push(level);
+            }
+            if let Some((limit, quota_period)) = limits.token_quota {
+                ledgers.push(ledger_request(
+                    scope,
+                    key,
+                    LedgerKind::Quota,
+                    (u128::from(limit), quota_period),
+                    u128::from(estimate.tokens),
+                    wall,
+                ));
+                levels.push(level);
+            }
+        }
+        if !ledgers.is_empty() {
+            match cluster.limits.reserve(&ledgers, wall).await {
+                Ok(()) => {
+                    pending.hold().ledgers = ledgers
+                        .into_iter()
+                        .map(|request| (request.key, request.amount))
+                        .collect();
+                }
+                Err(LedgerRefusal::Limited(index)) => {
+                    let (Some(request), Some(level)) = (ledgers.get(index), levels.get(index))
+                    else {
+                        return Err(Denied::Unavailable);
+                    };
+                    let retry_after_seconds = period::current(request.period, wall).1;
+                    let rejection = match request.key.kind {
+                        LedgerKind::Budget => Rejection::BudgetExceeded {
+                            retry_after_seconds,
+                        },
+                        LedgerKind::Quota => Rejection::QuotaExceeded {
+                            retry_after_seconds,
+                        },
+                    };
+                    return Err(Denied::Limited(*level, rejection));
+                }
+                Err(LedgerRefusal::Unavailable) => return Err(Denied::Unavailable),
+            }
+        }
+        let hold = pending.finish();
+        if hold.is_empty() {
+            return Ok(Admission::none());
+        }
+        Ok(Admission {
+            inner: Some(Arc::new(Inner {
+                taken: Vec::new(),
+                cluster: Some(hold),
+                estimate,
+                records: Mutex::new(Records::default()),
+                wall_clock: Arc::clone(&self.wall_clock),
+            })),
+        })
+    }
+
+    /// Admits a request across `scopes` with the local, per-process state,
+    /// in check order (key, team, organization); scopes without limits are
+    /// ignored. All-or-nothing: on any failure everything taken is released.
     ///
     /// # Errors
     /// Returns the level and reason of the first failing check.
@@ -252,11 +476,99 @@ impl Limiter {
         Ok(Admission {
             inner: Some(Arc::new(Inner {
                 taken,
+                cluster: None,
                 estimate,
                 records: Mutex::new(Records::default()),
                 wall_clock: Arc::clone(&self.wall_clock),
             })),
         })
+    }
+}
+
+fn ledger_request(
+    scope: &Scope,
+    key: &ScopeKey,
+    kind: LedgerKind,
+    (limit, ledger_period): (u128, super::Period),
+    amount: u128,
+    wall: SystemTime,
+) -> LedgerRequest {
+    LedgerRequest {
+        scope: scope.clone(),
+        key: LedgerKey {
+            scope: key.clone(),
+            kind,
+            period: period::current(ledger_period, wall).0,
+        },
+        limit,
+        period: ledger_period,
+        amount,
+    }
+}
+
+/// What one admission took from the cluster's limits on this node.
+struct ClusterHold {
+    limits: ClusterLimits,
+    slots: Vec<ScopeKey>,
+    /// Windows and the amounts taken from them.
+    windows: Vec<(WindowKey, u64)>,
+    /// Ledgers and the amounts reserved in them.
+    ledgers: Vec<(LedgerKey, u128)>,
+}
+
+impl ClusterHold {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.windows.is_empty() && self.ledgers.is_empty()
+    }
+
+    /// Replaces everything taken with `actual`, locally and without
+    /// waiting: slots return to the lease, window allowance is refunded or
+    /// charged, and ledger reservations become settled spend that the next
+    /// flush writes.
+    fn settle(&self, actual: Actual) {
+        for key in &self.slots {
+            self.limits.release_slot(key);
+        }
+        for (key, taken) in &self.windows {
+            let used = match key.kind {
+                WindowKind::Requests => u64::from(actual.consumed_request),
+                WindowKind::Tokens => actual.tokens,
+            };
+            self.limits.settle_window(key, *taken, used);
+        }
+        for (key, reserved) in &self.ledgers {
+            let spent = match key.kind {
+                LedgerKind::Budget => actual.cost,
+                LedgerKind::Quota => u128::from(actual.tokens),
+            };
+            self.limits.settle_ledger(key, *reserved, spent);
+        }
+    }
+}
+
+/// What an admission in progress took; released if it is dropped before
+/// [`PendingHold::finish`].
+struct PendingHold(ClusterHold);
+
+impl PendingHold {
+    fn hold(&mut self) -> &mut ClusterHold {
+        &mut self.0
+    }
+
+    /// Hands what was taken to the admission.
+    fn finish(mut self) -> ClusterHold {
+        ClusterHold {
+            limits: self.0.limits.clone(),
+            slots: std::mem::take(&mut self.0.slots),
+            windows: std::mem::take(&mut self.0.windows),
+            ledgers: std::mem::take(&mut self.0.ledgers),
+        }
+    }
+}
+
+impl Drop for PendingHold {
+    fn drop(&mut self) {
+        self.0.settle(Actual::released(Estimate::default()));
     }
 }
 
@@ -430,6 +742,7 @@ pub(crate) struct Admission {
 
 struct Inner {
     taken: Vec<Taken>,
+    cluster: Option<ClusterHold>,
     estimate: Estimate,
     records: Mutex<Records>,
     wall_clock: WallClock,
@@ -504,6 +817,9 @@ impl Drop for Inner {
         let wall = (self.wall_clock)();
         for taken in &self.taken {
             taken.settle(actual, now, wall);
+        }
+        if let Some(hold) = &self.cluster {
+            hold.settle(actual);
         }
     }
 }

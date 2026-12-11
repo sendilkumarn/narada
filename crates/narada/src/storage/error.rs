@@ -1,15 +1,20 @@
-//! Storage errors that never reveal paths, stored values, or SQLite messages.
+//! Storage errors that never reveal paths, URLs, stored values, or database
+//! messages.
 
 use std::io;
 
+use deadpool_postgres::PoolError;
 use rusqlite::ffi;
+use tokio_postgres::error::SqlState;
 
 /// A storage failure.
 ///
 /// `Display` never contains file paths, SQL values, or SQLite's message text
 /// (which can quote values). Sources are kept only when they are known to be
 /// free of data: OS errors (which carry no path) and SQLite result codes
-/// (whose descriptions are static text).
+/// (whose descriptions are static text). PostgreSQL errors keep only their
+/// SQLSTATE code: server messages can quote values, and connection errors
+/// can name the host.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StorageError {
     /// The database file could not be created, opened, or inspected.
@@ -47,6 +52,20 @@ pub(crate) enum StorageError {
     /// Any other SQLite failure, with its result code when known.
     #[error("database operation failed")]
     Database(#[source] Option<ffi::Error>),
+    /// Any other PostgreSQL failure, with its SQLSTATE when known.
+    #[error("database operation failed")]
+    Postgres(Option<SqlState>),
+    /// PostgreSQL cannot be reached, a connection was lost, or no pooled
+    /// connection became free in time.
+    #[error("the database is unavailable")]
+    Unavailable(Option<SqlState>),
+    /// The stored catalog version differs from the one the change was
+    /// validated against.
+    #[error("the catalog changed concurrently")]
+    Stale,
+    /// The TLS settings for PostgreSQL cannot be used.
+    #[error("cannot configure TLS for PostgreSQL: {0}")]
+    Tls(&'static str),
 }
 
 impl StorageError {
@@ -57,6 +76,62 @@ impl StorageError {
             _ => None,
         }
     }
+
+    /// The PostgreSQL SQLSTATE behind this error, if any; safe to log.
+    pub(crate) fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Postgres(Some(code)) | Self::Unavailable(Some(code)) => Some(code.code()),
+            _ => None,
+        }
+    }
+
+    /// Whether the database could not be reached.
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+/// Whether a SQLSTATE means the server or connection is unavailable:
+/// connection exceptions, insufficient resources, operator intervention
+/// (shutdown, statement timeout), and a database that cannot be connected
+/// to.
+fn unavailable(code: &SqlState) -> bool {
+    let code = code.code();
+    code.starts_with("08") || code.starts_with("53") || code.starts_with("57")
+}
+
+impl From<tokio_postgres::Error> for StorageError {
+    /// Keeps only the SQLSTATE; never the message, detail, or host.
+    fn from(error: tokio_postgres::Error) -> Self {
+        match error.code() {
+            Some(code) if unavailable(code) => Self::Unavailable(Some(code.clone())),
+            Some(code) => Self::Postgres(Some(code.clone())),
+            None => {
+                let io = std::error::Error::source(&error)
+                    .is_some_and(|source| source.is::<io::Error>());
+                if io || error.is_closed() {
+                    Self::Unavailable(None)
+                } else {
+                    Self::Postgres(None)
+                }
+            }
+        }
+    }
+}
+
+impl From<PoolError> for StorageError {
+    fn from(error: PoolError) -> Self {
+        match error {
+            PoolError::Backend(error) => error.into(),
+            PoolError::Timeout(_) | PoolError::Closed => Self::Unavailable(None),
+            _ => Self::Postgres(None),
+        }
+    }
+}
+
+/// The SQLSTATE of a PostgreSQL error, for mapping constraint violations.
+pub(crate) fn sqlstate(error: &tokio_postgres::Error) -> Option<&str> {
+    error.code().map(SqlState::code)
 }
 
 impl From<rusqlite::Error> for StorageError {
@@ -78,7 +153,7 @@ impl From<rusqlite::Error> for StorageError {
 
 /// How a constraint violation relates to the change that caused it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Constraint {
+pub(crate) enum Constraint {
     /// A UNIQUE or PRIMARY KEY violation.
     Unique,
     /// A FOREIGN KEY violation.
@@ -86,7 +161,7 @@ pub(super) enum Constraint {
 }
 
 /// The constraint `error` violated, if it is one this module maps.
-pub(super) fn constraint(error: &rusqlite::Error) -> Option<Constraint> {
+pub(crate) fn constraint(error: &rusqlite::Error) -> Option<Constraint> {
     match error.sqlite_extended_error_code()? {
         ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
             Some(Constraint::Unique)

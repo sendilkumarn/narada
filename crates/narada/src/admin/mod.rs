@@ -21,6 +21,9 @@ mod query;
 mod status;
 mod throttle;
 
+/// An audit event as `GET /admin/v1/audit` shows it.
+pub(crate) use json::audit_event as audit_json;
+
 use std::sync::Arc;
 
 use axum::{
@@ -40,6 +43,8 @@ use uuid::Uuid;
 use crate::{
     auth::{CredentialHeaders, extract_token},
     catalog::EntityError,
+    cluster::Node,
+    config::StorageBackend,
     control::{AdminKeys, Control, ControlError, snapshot::Live},
     observability::metrics::{Listener, Metrics},
     providers::capabilities::Provider,
@@ -72,12 +77,16 @@ pub(crate) struct Admin {
     pub(crate) keys: AdminKeys,
     /// The management service; `None` without storage.
     pub(crate) control: Option<Arc<Control>>,
+    /// This node's cluster registration; `None` without PostgreSQL.
+    pub(crate) cluster: Option<Node>,
     /// The snapshot inference serves, for status and breaker gauges.
     pub(crate) live: Live,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) metrics_public: bool,
     /// The enabled inference providers.
     pub(crate) providers: Vec<Provider>,
+    /// The custom providers and whether each is enabled.
+    pub(crate) custom_providers: Vec<(Provider, bool)>,
 }
 
 /// The state of authentication, status, and metrics.
@@ -86,7 +95,12 @@ pub(crate) struct Shared {
     live: Live,
     metrics: Arc<Metrics>,
     storage: bool,
+    /// The storage backend, if any.
+    backend: Option<StorageBackend>,
+    control: Option<Arc<Control>>,
+    cluster: Option<Node>,
     providers: Vec<Provider>,
+    custom_providers: Vec<(Provider, bool)>,
 }
 
 /// The admin router. Binding and serving are the server's.
@@ -94,17 +108,23 @@ pub(crate) fn router(admin: Admin) -> Router {
     let Admin {
         keys,
         control,
+        cluster,
         live,
         metrics,
         metrics_public,
         providers,
+        custom_providers,
     } = admin;
     let shared = Arc::new(Shared {
         keys,
         live,
         metrics: Arc::clone(&metrics),
         storage: control.is_some(),
+        backend: control.as_ref().map(|control| control.storage().kind()),
+        control: control.clone(),
+        cluster,
         providers,
+        custom_providers,
     });
     let metrics_route = Router::new().route(
         "/metrics",
@@ -279,6 +299,10 @@ pub(crate) enum AdminError {
     Conflict(&'static str),
     /// A management endpoint without storage.
     StorageDisabled,
+    /// The database cannot be reached (503).
+    StorageUnavailable,
+    /// Other nodes kept changing the catalog (409).
+    CatalogConflict,
     /// A malformed body or query (400).
     BadRequest(String),
     /// A well-formed body with an invalid field (422).
@@ -323,6 +347,18 @@ impl AdminError {
                 "storage_disabled",
                 "conflict_error",
                 "This endpoint requires storage.sqlite_path",
+            ),
+            Self::StorageUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "api_error",
+                "The database is unavailable; retry later",
+            ),
+            Self::CatalogConflict => (
+                StatusCode::CONFLICT,
+                "catalog_conflict",
+                "conflict_error",
+                "The catalog changed concurrently on another node; retry the change",
             ),
             Self::BadRequest(message) => (
                 StatusCode::BAD_REQUEST,
@@ -405,6 +441,7 @@ impl From<ControlError> for AdminError {
             ControlError::Entity(EntityError::Conflict(message)) => Self::Conflict(message),
             ControlError::NotFound => Self::NotFound,
             ControlError::Storage(error) => error.into(),
+            ControlError::CatalogConflict => Self::CatalogConflict,
             ControlError::Internal => {
                 tracing::warn!("Admin request failed");
                 Self::Internal
@@ -418,11 +455,21 @@ impl From<StorageError> for AdminError {
         match error {
             StorageError::Conflict => Self::Conflict("the change conflicts with stored data"),
             StorageError::NotFound => Self::NotFound,
+            StorageError::Stale => Self::CatalogConflict,
+            error @ StorageError::Unavailable(_) => {
+                tracing::warn!(
+                    error = %error,
+                    sqlstate = error.sqlstate(),
+                    "Admin request failed"
+                );
+                Self::StorageUnavailable
+            }
             error => {
                 // Storage errors never contain paths or values.
                 tracing::warn!(
                     error = %error,
                     code = error.sqlite_code(),
+                    sqlstate = error.sqlstate(),
                     "Admin request failed"
                 );
                 Self::Internal

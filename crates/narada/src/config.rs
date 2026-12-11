@@ -1,5 +1,14 @@
+mod custom;
+
+pub(crate) use custom::CustomProviderConfig;
+mod plugins;
+
+#[cfg(any(test, feature = "wasm"))]
+pub(crate) use plugins::FailurePolicy;
+pub(crate) use plugins::PluginConfig;
+
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env::{self, VarError},
     fmt, fs, io, mem,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -17,10 +26,12 @@ use thiserror::Error;
 use crate::{
     access::keys::{self, Digest},
     catalog::{
-        Catalog, DeploymentProvider,
+        Catalog,
         spec::{CatalogSpec, ModelSpec, OrganizationSpec, PricingSpec},
         validate::{TENANT_ID_EXPECTED, valid_tenancy_id},
     },
+    providers::{capabilities::Provider, registry::Registry},
+    webhooks::{self, FileWebhook, WebhookConfig},
 };
 
 const MAX_SHUTDOWN_SECONDS: u64 = 86_400;
@@ -59,9 +70,14 @@ pub(crate) struct Config {
     pub(crate) metering: MeteringConfig,
     pub(crate) limits: LimitsConfig,
     storage: StorageConfig,
+    cluster: ClusterConfig,
     admin: AdminConfig,
     pub(crate) telemetry: TelemetryConfig,
     catalog: Catalog,
+    /// `[[webhooks]]`, each with its secret from the environment.
+    pub(crate) webhooks: Vec<WebhookConfig>,
+    /// WebAssembly plugins, in the order they run.
+    pub(crate) plugins: Vec<PluginConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,11 +91,14 @@ struct FileConfig {
     metering: MeteringConfig,
     limits: LimitsConfig,
     storage: StorageConfig,
+    cluster: ClusterConfig,
     admin: FileAdminConfig,
     telemetry: TelemetryConfig,
     models: Vec<ModelSpec>,
     organizations: Vec<OrganizationSpec>,
     pricing: Vec<PricingSpec>,
+    webhooks: Vec<FileWebhook>,
+    plugins: Vec<plugins::PluginSpec>,
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
@@ -284,13 +303,50 @@ fn parse_otlp_headers(value: &str) -> Result<Vec<(String, String)>, ()> {
     Ok(headers)
 }
 
-/// Optional SQLite storage (`[storage]`).
+/// The environment variable holding the PostgreSQL URL. It carries
+/// credentials, so it is read only from the environment and never shown.
+pub(crate) const POSTGRES_URL_ENV: &str = "NARADA_STORAGE_POSTGRES_URL";
+const POSTGRES_POOL_SIZE_RANGE: std::ops::RangeInclusive<usize> = 1..=1024;
+const POSTGRES_CONNECT_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 1..=300;
+
+/// How connections to PostgreSQL use TLS (`storage.postgres_tls`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PostgresTls {
+    /// Plain TCP.
+    Disable,
+    /// Encrypted; the server's certificate is not verified.
+    Require,
+    /// Encrypted; the certificate and host name are verified against the
+    /// platform roots.
+    #[default]
+    VerifyFull,
+}
+
+/// Which database holds the catalog, usage, and audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageBackend {
+    Sqlite,
+    Postgres,
+}
+
+/// Optional storage (`[storage]`): a SQLite file or a PostgreSQL database.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct StorageConfig {
     sqlite_path: Option<PathBuf>,
     usage_retention_days: Option<u32>,
     usage_queue_capacity: usize,
+    postgres_tls: PostgresTls,
+    postgres_pool_size: usize,
+    postgres_connect_timeout_seconds: u64,
+    /// Read only from [`POSTGRES_URL_ENV`].
+    #[serde(skip)]
+    postgres_url: Option<Secret>,
+    /// A `postgres_url` key in the file, which is refused; its value is
+    /// never kept.
+    #[serde(rename = "postgres_url")]
+    postgres_url_in_file: Option<serde::de::IgnoredAny>,
 }
 
 impl Default for StorageConfig {
@@ -299,18 +355,51 @@ impl Default for StorageConfig {
             sqlite_path: None,
             usage_retention_days: None,
             usage_queue_capacity: 10_000,
+            postgres_tls: PostgresTls::default(),
+            postgres_pool_size: 16,
+            postgres_connect_timeout_seconds: 5,
+            postgres_url: None,
+            postgres_url_in_file: None,
         }
     }
 }
 
 impl StorageConfig {
-    /// The database file; `None` disables storage.
+    /// The database file; `None` disables SQLite storage.
     pub(crate) fn sqlite_path(&self) -> Option<&Path> {
         self.sqlite_path.as_deref()
     }
 
+    /// The PostgreSQL URL; `None` disables PostgreSQL. Secret.
+    pub(crate) fn postgres_url(&self) -> Option<&Secret> {
+        self.postgres_url.as_ref()
+    }
+
+    pub(crate) fn postgres_tls(&self) -> PostgresTls {
+        self.postgres_tls
+    }
+
+    pub(crate) fn postgres_pool_size(&self) -> usize {
+        self.postgres_pool_size
+    }
+
+    pub(crate) fn postgres_connect_timeout(&self) -> Duration {
+        Duration::from_secs(self.postgres_connect_timeout_seconds)
+    }
+
+    /// The configured backend; `None` disables storage.
+    pub(crate) fn backend(&self) -> Option<StorageBackend> {
+        if self.postgres_url.is_some() {
+            Some(StorageBackend::Postgres)
+        } else if self.sqlite_path.is_some() {
+            Some(StorageBackend::Sqlite)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn is_enabled(&self) -> bool {
-        self.sqlite_path.is_some()
+        self.backend().is_some()
     }
 
     /// Days of usage events kept; `None` keeps all usage.
@@ -354,10 +443,51 @@ impl StorageConfig {
             "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
             "an integer from 1 to 1000000",
             str::parse,
+        )?;
+        apply_override(
+            &mut self.postgres_url,
+            &lookup,
+            POSTGRES_URL_ENV,
+            "a postgres:// or postgresql:// URL with a host and a user, or empty to disable \
+             PostgreSQL",
+            parse_postgres_url,
+        )?;
+        apply_override(
+            &mut self.postgres_tls,
+            &lookup,
+            "NARADA_STORAGE_POSTGRES_TLS",
+            "disable, require, or verify-full",
+            parse_enum,
+        )?;
+        apply_override(
+            &mut self.postgres_pool_size,
+            &lookup,
+            "NARADA_STORAGE_POSTGRES_POOL_SIZE",
+            "an integer from 1 to 1024",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.postgres_connect_timeout_seconds,
+            &lookup,
+            "NARADA_STORAGE_POSTGRES_CONNECT_TIMEOUT_SECONDS",
+            "an integer from 1 to 300",
+            str::parse,
         )
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.postgres_url_in_file.is_some() {
+            return Err(ConfigError::InvalidSetting(
+                "storage.postgres_url is not accepted in the configuration file because it \
+                 holds credentials; set NARADA_STORAGE_POSTGRES_URL instead",
+            ));
+        }
+        if self.postgres_url.is_some() && self.sqlite_path.is_some() {
+            return Err(ConfigError::InvalidSetting(
+                "NARADA_STORAGE_POSTGRES_URL and storage.sqlite_path are mutually exclusive; \
+                 set only one",
+            ));
+        }
         for (valid, message) in [
             (
                 self.sqlite_path
@@ -373,6 +503,191 @@ impl StorageConfig {
             (
                 USAGE_QUEUE_CAPACITY_RANGE.contains(&self.usage_queue_capacity),
                 "storage.usage_queue_capacity must be between 1 and 1000000",
+            ),
+            (
+                POSTGRES_POOL_SIZE_RANGE.contains(&self.postgres_pool_size),
+                "storage.postgres_pool_size must be between 1 and 1024",
+            ),
+            (
+                POSTGRES_CONNECT_TIMEOUT_RANGE.contains(&self.postgres_connect_timeout_seconds),
+                "storage.postgres_connect_timeout_seconds must be between 1 and 300",
+            ),
+        ] {
+            if !valid {
+                return Err(ConfigError::InvalidSetting(message));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parses the PostgreSQL URL. Errors carry nothing of the value.
+fn parse_postgres_url(value: &str) -> Result<Option<Secret>, ()> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !(value.starts_with("postgres://") || value.starts_with("postgresql://")) {
+        return Err(());
+    }
+    let parsed: tokio_postgres::Config = value.parse().map_err(|_| ())?;
+    if parsed.get_hosts().is_empty() || parsed.get_user().is_none() {
+        return Err(());
+    }
+    Ok(Some(Secret::new(value.to_owned())))
+}
+
+const HEARTBEAT_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 1..=60;
+const MAX_NODE_TTL_SECONDS: u64 = 600;
+const CATALOG_POLL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+const LEASE_FRACTION_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
+const FLUSH_MILLIS_RANGE: std::ops::RangeInclusive<u64> = 50..=60_000;
+const NODE_ID_MAX_CHARS: usize = 64;
+
+/// Cluster settings (`[cluster]`), accepted only with PostgreSQL. Every
+/// field is optional so that setting any of them without PostgreSQL can be
+/// refused; accessors return the defaults.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ClusterConfig {
+    node_id: Option<String>,
+    heartbeat_seconds: Option<u64>,
+    node_ttl_seconds: Option<u64>,
+    catalog_poll_seconds: Option<u64>,
+    lease_fraction: Option<f64>,
+    flush_millis: Option<u64>,
+}
+
+impl ClusterConfig {
+    /// The configured node id; `None` means one is generated per process.
+    pub(crate) fn node_id(&self) -> Option<&str> {
+        self.node_id.as_deref()
+    }
+
+    pub(crate) fn heartbeat(&self) -> Duration {
+        Duration::from_secs(self.heartbeat_seconds.unwrap_or(5))
+    }
+
+    /// How long a node stays live after its last heartbeat.
+    pub(crate) fn node_ttl(&self) -> Duration {
+        Duration::from_secs(self.node_ttl_seconds.unwrap_or(20))
+    }
+
+    pub(crate) fn catalog_poll(&self) -> Duration {
+        Duration::from_secs(self.catalog_poll_seconds.unwrap_or(10))
+    }
+
+    /// The share of a limit a node claims at a time (0.001–1.0).
+    pub(crate) fn lease_fraction(&self) -> f64 {
+        self.lease_fraction.unwrap_or(0.05)
+    }
+
+    /// The interval between flushes of settled spend and holds.
+    pub(crate) fn flush_interval(&self) -> Duration {
+        Duration::from_millis(self.flush_millis.unwrap_or(1_000))
+    }
+
+    fn is_set(&self) -> bool {
+        self.node_id.is_some()
+            || self.heartbeat_seconds.is_some()
+            || self.node_ttl_seconds.is_some()
+            || self.catalog_poll_seconds.is_some()
+            || self.lease_fraction.is_some()
+            || self.flush_millis.is_some()
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        fn optional<T: std::str::FromStr>(value: &str) -> Result<Option<T>, T::Err> {
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                value.parse().map(Some)
+            }
+        }
+        apply_override(
+            &mut self.node_id,
+            &lookup,
+            "NARADA_CLUSTER_NODE_ID",
+            "1 to 64 characters from a-z, 0-9, '-', or '_', or empty to generate one",
+            |value| {
+                Ok::<_, std::convert::Infallible>((!value.is_empty()).then(|| value.to_owned()))
+            },
+        )?;
+        apply_override(
+            &mut self.heartbeat_seconds,
+            &lookup,
+            "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+            "an integer from 1 to 60",
+            optional,
+        )?;
+        apply_override(
+            &mut self.node_ttl_seconds,
+            &lookup,
+            "NARADA_CLUSTER_NODE_TTL_SECONDS",
+            "an integer from 3 times cluster.heartbeat_seconds to 600",
+            optional,
+        )?;
+        apply_override(
+            &mut self.catalog_poll_seconds,
+            &lookup,
+            "NARADA_CLUSTER_CATALOG_POLL_SECONDS",
+            "an integer from 1 to 3600",
+            optional,
+        )?;
+        apply_override(
+            &mut self.lease_fraction,
+            &lookup,
+            "NARADA_CLUSTER_LEASE_FRACTION",
+            "a decimal from 0.001 to 1.0",
+            optional,
+        )?;
+        apply_override(
+            &mut self.flush_millis,
+            &lookup,
+            "NARADA_CLUSTER_FLUSH_MILLIS",
+            "an integer from 50 to 60000",
+            optional,
+        )
+    }
+
+    fn validate(&self, storage: &StorageConfig) -> Result<(), ConfigError> {
+        if self.is_set() && storage.postgres_url.is_none() {
+            return Err(ConfigError::InvalidSetting(
+                "cluster settings require NARADA_STORAGE_POSTGRES_URL",
+            ));
+        }
+        let heartbeat = self.heartbeat().as_secs();
+        let ttl = self.node_ttl().as_secs();
+        for (valid, message) in [
+            (
+                self.node_id
+                    .as_deref()
+                    .is_none_or(|id| valid_tenancy_id(id, NODE_ID_MAX_CHARS, false)),
+                "cluster.node_id must be 1 to 64 characters from a-z, 0-9, '-', or '_'",
+            ),
+            (
+                HEARTBEAT_SECONDS_RANGE.contains(&heartbeat),
+                "cluster.heartbeat_seconds must be between 1 and 60",
+            ),
+            (
+                ttl >= heartbeat.saturating_mul(3) && ttl <= MAX_NODE_TTL_SECONDS,
+                "cluster.node_ttl_seconds must be at least 3 times cluster.heartbeat_seconds \
+                 and at most 600",
+            ),
+            (
+                CATALOG_POLL_SECONDS_RANGE.contains(&self.catalog_poll().as_secs()),
+                "cluster.catalog_poll_seconds must be between 1 and 3600",
+            ),
+            (
+                LEASE_FRACTION_RANGE.contains(&self.lease_fraction()),
+                "cluster.lease_fraction must be between 0.001 and 1.0",
+            ),
+            (
+                self.flush_millis
+                    .is_none_or(|millis| FLUSH_MILLIS_RANGE.contains(&millis)),
+                "cluster.flush_millis must be between 50 and 60000",
             ),
         ] {
             if !valid {
@@ -882,6 +1197,8 @@ pub(crate) struct ProvidersConfig {
     pub(crate) openai: ProviderConfig,
     #[serde(deserialize_with = "ProviderConfig::deserialize_anthropic")]
     pub(crate) anthropic: ProviderConfig,
+    /// Custom providers by name, in name order (Milestone 12).
+    pub(crate) custom: BTreeMap<String, custom::CustomProviderConfig>,
 }
 
 impl Default for ProvidersConfig {
@@ -889,21 +1206,23 @@ impl Default for ProvidersConfig {
         Self {
             openai: ProviderConfig::default(),
             anthropic: ProviderConfig {
-                provider: Provider::Anthropic,
+                provider: BuiltIn::Anthropic,
                 ..ProviderConfig::default()
             },
+            custom: BTreeMap::new(),
         }
     }
 }
 
+/// A built-in provider's settings table.
 #[derive(Clone, Copy, Debug, Default)]
-enum Provider {
+enum BuiltIn {
     #[default]
     OpenAi,
     Anthropic,
 }
 
-impl Provider {
+impl BuiltIn {
     fn default_base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
@@ -982,7 +1301,7 @@ const ANTHROPIC_SETTINGS: ProviderSettings =
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ProviderConfig {
     #[serde(skip)]
-    provider: Provider,
+    provider: BuiltIn,
     base_url: Option<String>,
     #[serde(skip)]
     api_key: Option<Secret>,
@@ -995,7 +1314,7 @@ pub(crate) struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            provider: Provider::OpenAi,
+            provider: BuiltIn::OpenAi,
             base_url: None,
             api_key: None,
             connect_timeout_seconds: 10,
@@ -1011,7 +1330,7 @@ impl ProviderConfig {
         deserializer: D,
     ) -> Result<Self, D::Error> {
         Ok(Self {
-            provider: Provider::Anthropic,
+            provider: BuiltIn::Anthropic,
             ..Self::deserialize(deserializer)?
         })
     }
@@ -1306,12 +1625,33 @@ pub(crate) enum ConfigError {
         path: String,
         expected: &'static str,
     },
+    /// An environment variable whose name depends on configuration, such
+    /// as a webhook secret, is invalid. Never holds the value.
+    #[error("invalid value for {name}; expected {expected}")]
+    InvalidNamedEnv {
+        name: String,
+        expected: &'static str,
+    },
+    /// A required environment variable is not set.
+    #[error("missing {name}; expected {expected}")]
+    MissingEnv {
+        name: String,
+        expected: &'static str,
+    },
+    /// A secret was written in the file; it belongs in the environment.
+    #[error("invalid {path}; secrets are not read from the file, set {name} in the environment")]
+    EnvOnly { path: String, name: String },
 }
 
 impl Config {
     /// Storage settings (`[storage]`).
     pub(crate) fn storage(&self) -> &StorageConfig {
         &self.storage
+    }
+
+    /// Cluster settings (`[cluster]`); used only with PostgreSQL.
+    pub(crate) fn cluster(&self) -> &ClusterConfig {
+        &self.cluster
     }
 
     /// Admin listener settings and keys (`[admin]`).
@@ -1345,11 +1685,38 @@ impl Config {
             .enablement(&self.gateway, self.gateway_access_without_static_keys())
     }
 
-    pub(crate) fn enablement(&self, provider: DeploymentProvider) -> ProviderEnablement {
+    /// The enablement of a configured provider. A provider the
+    /// configuration does not define is disabled.
+    pub(crate) fn enablement(&self, provider: Provider) -> ProviderEnablement {
         match provider {
-            DeploymentProvider::OpenAi => self.openai_enablement(),
-            DeploymentProvider::Anthropic => self.anthropic_enablement(),
+            Provider::OpenAi => self.openai_enablement(),
+            Provider::Anthropic => self.anthropic_enablement(),
+            _ => match self.providers.custom.get(provider.name()) {
+                Some(custom) => custom.enablement(
+                    provider.name(),
+                    !self.gateway.api_keys.is_empty() || self.gateway_access_without_static_keys(),
+                ),
+                None => ProviderEnablement::Disabled {
+                    missing_settings: "providers.custom",
+                },
+            },
         }
+    }
+
+    /// The built-in and custom providers this configuration defines.
+    pub(crate) fn provider_registry(&self) -> Registry {
+        custom::registry(&self.providers.custom)
+    }
+
+    /// The custom providers with their settings, in name order.
+    pub(crate) fn custom_providers(
+        &self,
+    ) -> impl Iterator<Item = (Provider, &custom::CustomProviderConfig)> {
+        let registry = self.provider_registry();
+        self.providers
+            .custom
+            .iter()
+            .filter_map(move |(name, settings)| Some((registry.get(name)?, settings)))
     }
 
     /// Checks the rules that apply only to `serve`, so that `narada db
@@ -1384,24 +1751,33 @@ impl Config {
                 }
             });
         }
-        if self.storage.is_enabled() {
-            for (empty, message) in [
-                (
-                    self.catalog.organizations().is_empty(),
+        if let Some(backend) = self.storage.backend() {
+            let messages = match backend {
+                StorageBackend::Sqlite => [
                     "organizations must be empty when storage.sqlite_path is set; \
                      copy them into the database with narada db import",
-                ),
-                (
-                    self.catalog.models().is_empty(),
                     "models must be empty when storage.sqlite_path is set; \
                      copy them into the database with narada db import",
-                ),
-                (
-                    self.catalog.pricing().is_empty(),
                     "pricing must be empty when storage.sqlite_path is set; \
                      copy it into the database with narada db import",
-                ),
-            ] {
+                ],
+                StorageBackend::Postgres => [
+                    "organizations must be empty when NARADA_STORAGE_POSTGRES_URL is set; \
+                     copy them into the database with narada db import",
+                    "models must be empty when NARADA_STORAGE_POSTGRES_URL is set; \
+                     copy them into the database with narada db import",
+                    "pricing must be empty when NARADA_STORAGE_POSTGRES_URL is set; \
+                     copy it into the database with narada db import",
+                ],
+            };
+            for (empty, message) in [
+                self.catalog.organizations().is_empty(),
+                self.catalog.models().is_empty(),
+                self.catalog.pricing().is_empty(),
+            ]
+            .into_iter()
+            .zip(messages)
+            {
                 if !empty {
                     return Err(ConfigError::InvalidSetting(message));
                 }
@@ -1501,11 +1877,14 @@ impl Config {
         )?;
         config.providers.openai.apply_env_overrides(&lookup)?;
         config.providers.anthropic.apply_env_overrides(&lookup)?;
+        custom::load_credentials(&mut config.providers.custom, &lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
         config.metering.apply_env_overrides(&lookup)?;
         config.limits.apply_env_overrides(&lookup)?;
         config.storage.apply_env_overrides(&lookup)?;
+        webhooks::config::resolve(&mut config.webhooks, &lookup, config.storage.is_enabled())?;
+        config.cluster.apply_env_overrides(&lookup)?;
         apply_override(
             &mut config.admin.host,
             &lookup,
@@ -1546,13 +1925,14 @@ impl Config {
         config.metering.validate()?;
         config.limits.validate()?;
         config.storage.validate()?;
+        config.cluster.validate(&config.storage)?;
         config.admin.validate(&config.server)?;
         config.telemetry.validate()?;
         Ok(config)
     }
 
     fn parse_file(path: &Path, input: &str) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(input).map_err(|error| {
+        let mut file: FileConfig = toml::from_str(input).map_err(|error| {
             // TOML diagnostics can include source lines and invalid values.
             let prefix = error
                 .span()
@@ -1573,13 +1953,18 @@ impl Config {
         })?;
 
         let admin = file.admin.validate()?;
-        let catalog = Catalog::from_spec(
+        // Deployments and prices may name the custom providers.
+        custom::validate(&mut file.providers.custom)?;
+        let webhooks = webhooks::config::from_file(file.webhooks)?;
+        let plugins = plugins::validate(file.plugins)?;
+        let catalog = Catalog::from_spec_with(
             CatalogSpec {
                 organizations: file.organizations,
                 models: file.models,
                 pricing: file.pricing,
             },
             "",
+            &custom::registry(&file.providers.custom),
         )?;
         Ok(Self {
             server: file.server,
@@ -1590,9 +1975,12 @@ impl Config {
             metering: file.metering,
             limits: file.limits,
             storage: file.storage,
+            cluster: file.cluster,
             admin,
             telemetry: file.telemetry,
             catalog,
+            webhooks,
+            plugins,
             ..Self::default()
         })
     }
@@ -1885,7 +2273,10 @@ mod tests {
             "NARADA_GATEWAY_API_KEYS",
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
+            "NARADA_PROVIDER_GROQ_API_KEY",
             "NARADA_TELEMETRY_OTLP_HEADERS",
+            "NARADA_WEBHOOK_BILLING_SECRET",
+            "NARADA_STORAGE_POSTGRES_URL",
         ];
         let default_names = [
             "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
@@ -1910,6 +2301,9 @@ mod tests {
             "NARADA_METERING_USAGE_QUEUE_CAPACITY",
             "NARADA_LIMITS_DEFAULT_OUTPUT_TOKENS",
             "NARADA_STORAGE_USAGE_QUEUE_CAPACITY",
+            "NARADA_STORAGE_POSTGRES_TLS",
+            "NARADA_STORAGE_POSTGRES_POOL_SIZE",
+            "NARADA_STORAGE_POSTGRES_CONNECT_TIMEOUT_SECONDS",
             "NARADA_ADMIN_HOST",
             "NARADA_ADMIN_PORT",
             "NARADA_ADMIN_METRICS_PUBLIC",
@@ -1923,11 +2317,21 @@ mod tests {
             "NARADA_ADMIN_KEYS",
             "NARADA_TELEMETRY_OTLP_ENDPOINT",
         ];
+        // Cluster settings need the PostgreSQL URL.
+        let cluster_names = [
+            "NARADA_CLUSTER_NODE_ID",
+            "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+            "NARADA_CLUSTER_NODE_TTL_SECONDS",
+            "NARADA_CLUSTER_CATALOG_POLL_SECONDS",
+            "NARADA_CLUSTER_LEASE_FRACTION",
+            "NARADA_CLUSTER_FLUSH_MILLIS",
+        ];
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
         let mut expected = [
             secret_names.as_slice(),
             default_names.as_slice(),
             example_names.as_slice(),
+            cluster_names.as_slice(),
         ]
         .concat();
         commented_names.sort_unstable();
@@ -1948,6 +2352,45 @@ mod tests {
         assert_eq!(with_examples.storage().usage_retention_days(), Some(90));
         assert_eq!(with_examples.admin().keys().len(), 1);
         assert!(with_examples.check_serve().is_ok());
+        let clustered: Vec<_> = commented
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                cluster_names.contains(name) || *name == "NARADA_STORAGE_POSTGRES_URL"
+            })
+            .collect();
+        let clustered = Config::load_with_env(None, env_from(&clustered)).unwrap();
+        let cluster_defaults = Config::default();
+        assert_eq!(
+            clustered.storage().backend(),
+            Some(StorageBackend::Postgres)
+        );
+        assert_eq!(clustered.cluster().node_id(), Some("node-a"));
+        for (example, default) in [
+            (
+                clustered.cluster().heartbeat(),
+                cluster_defaults.cluster().heartbeat(),
+            ),
+            (
+                clustered.cluster().node_ttl(),
+                cluster_defaults.cluster().node_ttl(),
+            ),
+            (
+                clustered.cluster().catalog_poll(),
+                cluster_defaults.cluster().catalog_poll(),
+            ),
+            (
+                clustered.cluster().flush_interval(),
+                cluster_defaults.cluster().flush_interval(),
+            ),
+        ] {
+            assert_eq!(example, default);
+        }
+        assert!(
+            (clustered.cluster().lease_fraction() - cluster_defaults.cluster().lease_fraction())
+                .abs()
+                < f64::EPSILON
+        );
         let default_overrides: Vec<_> = commented
             .into_iter()
             .filter(|(name, _)| default_names.contains(name))
@@ -2251,14 +2694,53 @@ mod tests {
         let [first, second] = alias.deployments() else {
             panic!("expected two deployments");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), "claude-haiku-5-5");
         assert_eq!(first.priority(), 0);
         assert_eq!(first.weight(), 3);
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "gpt-5-mini");
         assert_eq!(second.priority(), 1);
         assert_eq!(second.weight(), 1);
+        assert_eq!(
+            alias.strategy(),
+            crate::routing::strategy::Strategy::Priority
+        );
+        assert_eq!(first.tags(), ["eu"]);
+        assert!(second.tags().is_empty());
+        let [rule] = alias.rules() else {
+            panic!("expected one rule");
+        };
+        assert_eq!(
+            rule.organizations.as_deref(),
+            Some(&["acme".to_owned()][..])
+        );
+        assert_eq!(
+            rule.header.as_ref().map(|header| header.name.as_str()),
+            Some("x-narada-route-region")
+        );
+        assert_eq!(rule.require_tags, ["eu"]);
+    }
+
+    #[test]
+    fn custom_provider_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [providers.custom.groq]");
+        let config = load_file(
+            "custom-provider-example",
+            &input,
+            env_from(&[
+                ("NARADA_GATEWAY_API_KEYS", "replace-me-with-a-16-char-key"),
+                ("NARADA_PROVIDER_GROQ_API_KEY", "replace-me"),
+            ]),
+        )
+        .unwrap();
+        let [(groq, settings)] = config.custom_providers().collect::<Vec<_>>()[..] else {
+            panic!("expected one custom provider");
+        };
+        assert_eq!(groq.name(), "groq");
+        assert_eq!(settings.base_url(), "https://api.groq.com/openai/v1");
+        assert_eq!(settings.headers().len(), 1);
+        assert_eq!(config.enablement(groq), ProviderEnablement::Enabled);
     }
 
     /// Returns the example file with the commented block that starts at
@@ -2287,6 +2769,22 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         format!("{settings}{uncommented}\n{remainder}")
+    }
+
+    #[test]
+    fn storage_and_cluster_examples_can_be_uncommented_and_loaded() {
+        let storage = uncomment_example_block("# [storage]");
+        let config = load_file("storage-example", &storage, no_env).unwrap();
+        assert_eq!(config.storage().backend(), Some(StorageBackend::Sqlite));
+        assert_eq!(config.storage().postgres_tls(), PostgresTls::VerifyFull);
+
+        let cluster = uncomment_example_block("# [cluster]");
+        let url = [(POSTGRES_URL_ENV, "postgres://u@h/d")];
+        let config = load_file("cluster-example", &cluster, env_from(&url)).unwrap();
+        assert_eq!(config.cluster().node_id(), Some("node-a"));
+        assert_eq!(config.cluster().node_ttl(), Duration::from_secs(20));
+        // Without the URL the same file is refused.
+        assert!(load_file("cluster-example-alone", &cluster, no_env).is_err());
     }
 
     const MODEL_DEPLOYMENT: &str =
@@ -4033,7 +4531,7 @@ mod tests {
         let [entry] = config.catalog().pricing() else {
             panic!("expected one pricing entry");
         };
-        assert_eq!(entry.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(entry.provider(), Provider::OpenAi);
         assert_eq!(entry.model(), "gpt-5-mini*");
         assert_eq!(
             unix_seconds(Some(entry.effective_from())),
@@ -4073,7 +4571,7 @@ mod tests {
         let [first, second, third] = config.catalog().pricing() else {
             panic!("expected three pricing entries");
         };
-        assert_eq!(first.provider(), DeploymentProvider::Anthropic);
+        assert_eq!(first.provider(), Provider::Anthropic);
         assert_eq!(first.model(), longest_model);
         assert_eq!(first.effective_from(), SystemTime::UNIX_EPOCH);
         assert_eq!(
@@ -4085,7 +4583,7 @@ mod tests {
             ),
             (1_000_000, 2_000_000, 0, 1_000_000_000_000)
         );
-        assert_eq!(second.provider(), DeploymentProvider::OpenAi);
+        assert_eq!(second.provider(), Provider::OpenAi);
         assert_eq!(second.model(), "*");
         assert_eq!(
             unix_seconds(Some(second.effective_from())),
@@ -4809,6 +5307,287 @@ mod tests {
         }
     }
 
+    const POSTGRES_URL: &str =
+        "postgres://url-user-sentinel:url-password-sentinel@url-host-sentinel:5432/narada";
+
+    #[test]
+    fn postgres_settings_default_and_come_from_file_and_environment() {
+        let defaults = Config::load_with_env(None, no_env).unwrap();
+        let storage = defaults.storage();
+        assert_eq!(storage.backend(), None);
+        assert!(storage.postgres_url().is_none());
+        assert_eq!(storage.postgres_tls(), PostgresTls::VerifyFull);
+        assert_eq!(storage.postgres_pool_size(), 16);
+        assert_eq!(storage.postgres_connect_timeout(), Duration::from_secs(5));
+        let cluster = defaults.cluster();
+        assert_eq!(cluster.node_id(), None);
+        assert_eq!(cluster.heartbeat(), Duration::from_secs(5));
+        assert_eq!(cluster.node_ttl(), Duration::from_secs(20));
+        assert_eq!(cluster.catalog_poll(), Duration::from_secs(10));
+        assert!((cluster.lease_fraction() - 0.05).abs() < f64::EPSILON);
+        assert_eq!(cluster.flush_interval(), Duration::from_secs(1));
+
+        let input = "[storage]\npostgres_tls = 'require'\npostgres_pool_size = 1024\n\
+                     postgres_connect_timeout_seconds = 300\n\
+                     [cluster]\nnode_id = 'node-a_1'\nheartbeat_seconds = 2\n\
+                     node_ttl_seconds = 6\ncatalog_poll_seconds = 3600\n\
+                     lease_fraction = 1.0\nflush_millis = 50\n";
+        let config = load_file(
+            "postgres-settings",
+            input,
+            env_from(&[(POSTGRES_URL_ENV, POSTGRES_URL)]),
+        )
+        .unwrap();
+        let storage = config.storage();
+        assert_eq!(storage.backend(), Some(StorageBackend::Postgres));
+        assert!(storage.is_enabled());
+        assert_eq!(storage.postgres_url().unwrap().expose(), POSTGRES_URL);
+        assert_eq!(storage.postgres_tls(), PostgresTls::Require);
+        assert_eq!(storage.postgres_pool_size(), 1024);
+        assert_eq!(storage.postgres_connect_timeout(), Duration::from_secs(300));
+        let cluster = config.cluster();
+        assert_eq!(cluster.node_id(), Some("node-a_1"));
+        assert_eq!(cluster.heartbeat(), Duration::from_secs(2));
+        assert_eq!(cluster.node_ttl(), Duration::from_secs(6));
+        assert_eq!(cluster.catalog_poll(), Duration::from_secs(3600));
+        assert!((cluster.lease_fraction() - 1.0).abs() < f64::EPSILON);
+        assert_eq!(cluster.flush_interval(), Duration::from_millis(50));
+        // Debug output never shows the URL.
+        let debug = format!("{config:?}");
+        for sentinel in [
+            "url-user-sentinel",
+            "url-password-sentinel",
+            "url-host-sentinel",
+        ] {
+            assert!(!debug.contains(sentinel), "{debug}");
+        }
+
+        let overridden = load_file(
+            "postgres-override",
+            input,
+            env_from(&[
+                (POSTGRES_URL_ENV, "postgresql://u@h/d"),
+                ("NARADA_STORAGE_POSTGRES_TLS", "disable"),
+                ("NARADA_STORAGE_POSTGRES_POOL_SIZE", "1"),
+                ("NARADA_STORAGE_POSTGRES_CONNECT_TIMEOUT_SECONDS", "1"),
+                ("NARADA_CLUSTER_NODE_ID", "b"),
+                ("NARADA_CLUSTER_HEARTBEAT_SECONDS", "60"),
+                ("NARADA_CLUSTER_NODE_TTL_SECONDS", "600"),
+                ("NARADA_CLUSTER_CATALOG_POLL_SECONDS", "1"),
+                ("NARADA_CLUSTER_LEASE_FRACTION", "0.001"),
+                ("NARADA_CLUSTER_FLUSH_MILLIS", "60000"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(overridden.storage().postgres_tls(), PostgresTls::Disable);
+        assert_eq!(overridden.storage().postgres_pool_size(), 1);
+        assert_eq!(overridden.cluster().node_id(), Some("b"));
+        assert_eq!(overridden.cluster().node_ttl(), Duration::from_secs(600));
+        assert!((overridden.cluster().lease_fraction() - 0.001).abs() < f64::EPSILON);
+        assert_eq!(
+            overridden.cluster().flush_interval(),
+            Duration::from_secs(60)
+        );
+
+        // An empty URL disables PostgreSQL; the TOML settings stay valid.
+        let unset = Config::load_with_env(None, env_from(&[(POSTGRES_URL_ENV, "")])).unwrap();
+        assert_eq!(unset.storage().backend(), None);
+    }
+
+    #[test]
+    fn postgres_url_errors_never_contain_the_url() {
+        let expected = format!(
+            "invalid value for {POSTGRES_URL_ENV}; expected a postgres:// or postgresql:// URL \
+             with a host and a user, or empty to disable PostgreSQL"
+        );
+        for url in [
+            "mysql://url-user-sentinel:url-password-sentinel@url-host-sentinel/db",
+            "url-host-sentinel",
+            "postgres://url-user-sentinel:url-password-sentinel@url-host-sentinel/db?bogus=1",
+            "postgres:///url-host-sentinel",
+            "postgres://url-host-sentinel/db",
+        ] {
+            let error =
+                Config::load_with_env(None, env_from(&[(POSTGRES_URL_ENV, url)])).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{url}");
+            for sentinel in [
+                "url-user-sentinel",
+                "url-password-sentinel",
+                "url-host-sentinel",
+            ] {
+                assert_omits_value(&error, sentinel);
+            }
+        }
+
+        // The URL is environment-only; a file key is refused without its value.
+        let error = load_file(
+            "postgres-url-in-file",
+            &format!("[storage]\npostgres_url = '{POSTGRES_URL}'"),
+            no_env,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: storage.postgres_url is not accepted in the configuration \
+             file because it holds credentials; set NARADA_STORAGE_POSTGRES_URL instead"
+        );
+        for sentinel in [
+            "url-user-sentinel",
+            "url-password-sentinel",
+            "url-host-sentinel",
+        ] {
+            assert_omits_value(&error, sentinel);
+        }
+
+        // Both backends at once are refused, naming both settings.
+        let error = Config::load_with_env(
+            None,
+            env_from(&[
+                (POSTGRES_URL_ENV, POSTGRES_URL),
+                ("NARADA_STORAGE_SQLITE_PATH", "narada-placeholder.db"),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: NARADA_STORAGE_POSTGRES_URL and storage.sqlite_path are \
+             mutually exclusive; set only one"
+        );
+        assert_omits_value(&error, "url-password-sentinel");
+    }
+
+    #[test]
+    fn cluster_settings_require_postgres_and_stay_in_range() {
+        for (field, name, value) in [
+            ("node_id = 'a'", "NARADA_CLUSTER_NODE_ID", "a"),
+            (
+                "heartbeat_seconds = 5",
+                "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+                "5",
+            ),
+            (
+                "lease_fraction = 0.5",
+                "NARADA_CLUSTER_LEASE_FRACTION",
+                "0.5",
+            ),
+            ("flush_millis = 100", "NARADA_CLUSTER_FLUSH_MILLIS", "100"),
+        ] {
+            for error in [
+                load_file("cluster-alone", &format!("[cluster]\n{field}"), no_env).unwrap_err(),
+                Config::load_with_env(None, env_from(&[(name, value)])).unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.to_string(),
+                    "invalid configuration: cluster settings require NARADA_STORAGE_POSTGRES_URL"
+                );
+            }
+        }
+        for (name, value, message) in [
+            (
+                "NARADA_CLUSTER_NODE_ID",
+                "Upper-Case",
+                "cluster.node_id must be 1 to 64 characters from a-z, 0-9, '-', or '_'",
+            ),
+            (
+                "NARADA_CLUSTER_NODE_ID",
+                &"a".repeat(65),
+                "cluster.node_id must be 1 to 64 characters from a-z, 0-9, '-', or '_'",
+            ),
+            (
+                "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+                "0",
+                "cluster.heartbeat_seconds must be between 1 and 60",
+            ),
+            (
+                "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+                "61",
+                "cluster.heartbeat_seconds must be between 1 and 60",
+            ),
+            // The default TTL (20) is less than 3 × 10.
+            (
+                "NARADA_CLUSTER_HEARTBEAT_SECONDS",
+                "10",
+                "cluster.node_ttl_seconds must be at least 3 times cluster.heartbeat_seconds \
+                 and at most 600",
+            ),
+            (
+                "NARADA_CLUSTER_NODE_TTL_SECONDS",
+                "601",
+                "cluster.node_ttl_seconds must be at least 3 times cluster.heartbeat_seconds \
+                 and at most 600",
+            ),
+            (
+                "NARADA_CLUSTER_CATALOG_POLL_SECONDS",
+                "3601",
+                "cluster.catalog_poll_seconds must be between 1 and 3600",
+            ),
+            (
+                "NARADA_CLUSTER_LEASE_FRACTION",
+                "0.0009",
+                "cluster.lease_fraction must be between 0.001 and 1.0",
+            ),
+            (
+                "NARADA_CLUSTER_LEASE_FRACTION",
+                "NaN",
+                "cluster.lease_fraction must be between 0.001 and 1.0",
+            ),
+            (
+                "NARADA_CLUSTER_FLUSH_MILLIS",
+                "49",
+                "cluster.flush_millis must be between 50 and 60000",
+            ),
+            (
+                "NARADA_STORAGE_POSTGRES_POOL_SIZE",
+                "1025",
+                "storage.postgres_pool_size must be between 1 and 1024",
+            ),
+            (
+                "NARADA_STORAGE_POSTGRES_CONNECT_TIMEOUT_SECONDS",
+                "0",
+                "storage.postgres_connect_timeout_seconds must be between 1 and 300",
+            ),
+        ] {
+            let error = Config::load_with_env(
+                None,
+                env_from(&[(POSTGRES_URL_ENV, POSTGRES_URL), (name, value)]),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("invalid configuration: {message}"),
+                "{name}={value}"
+            );
+        }
+        let error = Config::load_with_env(
+            None,
+            env_from(&[
+                (POSTGRES_URL_ENV, POSTGRES_URL),
+                ("NARADA_STORAGE_POSTGRES_TLS", "prefer"),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid value for NARADA_STORAGE_POSTGRES_TLS; expected disable, require, or verify-full"
+        );
+    }
+
+    #[test]
+    fn postgres_storage_requires_an_empty_toml_catalog_at_serve() {
+        let input = "[[organizations]]\nid = 'acme'\n";
+        let config = load_file(
+            "postgres-catalog",
+            input,
+            env_from(&[(POSTGRES_URL_ENV, POSTGRES_URL)]),
+        )
+        .unwrap();
+        assert_eq!(
+            config.check_serve().unwrap_err().to_string(),
+            "invalid configuration: organizations must be empty when \
+             NARADA_STORAGE_POSTGRES_URL is set; copy them into the database with narada db import"
+        );
+    }
+
     fn admin_key_toml(id: &str, sha256: &str) -> String {
         format!("[[admin.keys]]\nid = '{id}'\nsha256 = '{sha256}'\n")
     }
@@ -5295,7 +6074,7 @@ mod tests {
         let openai = ("NARADA_OPENAI_API_KEY", "openai-key-placeholder");
         let config = load_file("storage-enablement", storage, env_from(&[openai])).unwrap();
         assert_eq!(config.openai_enablement(), Enabled);
-        assert_eq!(config.enablement(DeploymentProvider::OpenAi), Enabled);
+        assert_eq!(config.enablement(Provider::OpenAi), Enabled);
         // Provider credentials are still required, and named alone.
         assert_eq!(
             config.anthropic_enablement(),
@@ -5304,7 +6083,7 @@ mod tests {
             }
         );
         assert_eq!(
-            config.enablement(DeploymentProvider::Anthropic),
+            config.enablement(Provider::Anthropic),
             config.anthropic_enablement()
         );
 
@@ -5332,5 +6111,287 @@ mod tests {
         let catalog = config.take_catalog();
         assert_eq!(catalog.organizations().len(), 1);
         assert!(config.catalog().is_empty());
+    }
+
+    const WEBHOOK_SECRET: &str = "webhook-secret-sentinel-0123456789abcdef";
+
+    fn webhook_toml(name: &str, extra: &str) -> String {
+        format!(
+            "[[webhooks]]\nname = '{name}'\nurl = 'https://hooks.example.com/{name}'\n\
+             events = ['usage']\n{extra}\n"
+        )
+    }
+
+    fn webhook_env(name: &str) -> Result<String, VarError> {
+        if name.starts_with("NARADA_WEBHOOK_") {
+            Ok(WEBHOOK_SECRET.to_owned())
+        } else {
+            Err(VarError::NotPresent)
+        }
+    }
+
+    #[test]
+    fn webhook_example_can_be_uncommented_and_loaded() {
+        let input = uncomment_example_block("# [[webhooks]]");
+        assert!(input.contains("\n[[webhooks]]\n"));
+        let error = load_file("webhook-example-missing", &input, no_env).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "missing NARADA_WEBHOOK_BILLING_SECRET; expected a webhook signing secret of 32 \
+             to 1024 visible ASCII characters"
+        );
+        let config = load_file("webhook-example", &input, webhook_env).unwrap();
+        let [webhook] = config.webhooks.as_slice() else {
+            panic!("expected one webhook");
+        };
+        assert_eq!(&*webhook.name, "billing");
+        assert_eq!(webhook.url, "https://billing.example.com/narada");
+        assert_eq!(webhook.events, [webhooks::EventKind::Usage]);
+        assert_eq!(webhook.secret.as_ref().unwrap().expose(), WEBHOOK_SECRET);
+        // The example states the defaults.
+        let defaults = &load_file(
+            "webhook-defaults",
+            &webhook_toml("billing", ""),
+            webhook_env,
+        )
+        .unwrap()
+        .webhooks[0];
+        assert_eq!(
+            (
+                webhook.batch_max_events,
+                webhook.flush,
+                webhook.queue_capacity,
+                webhook.max_retries,
+                webhook.timeout
+            ),
+            (
+                defaults.batch_max_events,
+                defaults.flush,
+                defaults.queue_capacity,
+                defaults.max_retries,
+                defaults.timeout
+            )
+        );
+        assert_eq!(
+            (
+                defaults.batch_max_events,
+                defaults.flush,
+                defaults.queue_capacity,
+                defaults.max_retries,
+                defaults.timeout
+            ),
+            (
+                100,
+                Duration::from_secs(1),
+                10_000,
+                5,
+                Duration::from_secs(10)
+            )
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(WEBHOOK_SECRET));
+        assert!(!debug.contains("billing.example.com"));
+    }
+
+    #[test]
+    fn webhooks_accept_inclusive_bounds() {
+        let mut input = webhook_toml(
+            "a",
+            "batch_max_events = 1\nflush_millis = 50\nqueue_capacity = 1\n\
+             max_retries = 0\ntimeout_seconds = 1",
+        );
+        input.push_str(&webhook_toml(
+            &format!("b{}", "_9".repeat(15) + "z"),
+            "batch_max_events = 1000\nflush_millis = 60000\nqueue_capacity = 1000000\n\
+             max_retries = 20\ntimeout_seconds = 300",
+        ));
+        for index in 0..6 {
+            input.push_str(&webhook_toml(&format!("w{index}"), ""));
+        }
+        let config = load_file("webhook-bounds", &input, webhook_env).unwrap();
+        assert_eq!(config.webhooks.len(), 8);
+        assert_eq!(config.webhooks[1].name.len(), 32);
+        assert_eq!(config.webhooks[1].timeout, Duration::from_secs(300));
+
+        input.push_str(&webhook_toml("w9", ""));
+        let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid configuration: at most 8 webhooks may be configured"
+        );
+    }
+
+    #[test]
+    fn webhook_entries_report_the_indexed_field_without_values() {
+        let url = "a URL";
+        for (input, path, expected, sentinel) in [
+            (
+                webhook_toml("Billing_Sentinel", ""),
+                "webhooks[0].name",
+                webhooks::config::NAME_EXPECTED,
+                "Billing_Sentinel",
+            ),
+            (
+                webhook_toml("x", "") + &webhook_toml("x", ""),
+                "webhooks[1].name",
+                "a name unique among webhooks",
+                "unique-sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'http://hooks-sentinel.example.com/'\n\
+                 events = ['usage']\n"
+                    .to_owned(),
+                "webhooks[0].url",
+                url,
+                "hooks-sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/?token=sentinel'\n\
+                 events = ['usage']\n"
+                    .to_owned(),
+                "webhooks[0].url",
+                url,
+                "sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\nevents = []\n"
+                    .to_owned(),
+                "webhooks[0].events",
+                "a nonempty list of unique events: \"usage\" or \"audit\"",
+                "sentinel",
+            ),
+            (
+                "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\n\
+                 events = ['usage', 'usage']\n"
+                    .to_owned(),
+                "webhooks[0].events",
+                "a nonempty list of unique events: \"usage\" or \"audit\"",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "batch_max_events = 1001"),
+                "webhooks[0].batch_max_events",
+                "an integer from 1 to 1000",
+                "1001",
+            ),
+            (
+                webhook_toml("a", "batch_max_events = 0"),
+                "webhooks[0].batch_max_events",
+                "an integer from 1 to 1000",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "flush_millis = 49"),
+                "webhooks[0].flush_millis",
+                "an integer from 50 to 60000",
+                "49",
+            ),
+            (
+                webhook_toml("a", "flush_millis = 60001"),
+                "webhooks[0].flush_millis",
+                "an integer from 50 to 60000",
+                "60001",
+            ),
+            (
+                webhook_toml("a", "queue_capacity = 0"),
+                "webhooks[0].queue_capacity",
+                "an integer from 1 to 1000000",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "queue_capacity = 1000001"),
+                "webhooks[0].queue_capacity",
+                "an integer from 1 to 1000000",
+                "1000001",
+            ),
+            (
+                webhook_toml("a", "max_retries = 21"),
+                "webhooks[0].max_retries",
+                "an integer from 0 to 20",
+                "21",
+            ),
+            (
+                webhook_toml("a", "timeout_seconds = 0"),
+                "webhooks[0].timeout_seconds",
+                "an integer from 1 to 300",
+                "sentinel",
+            ),
+            (
+                webhook_toml("a", "timeout_seconds = 301"),
+                "webhooks[0].timeout_seconds",
+                "an integer from 1 to 300",
+                "301",
+            ),
+        ] {
+            let expected = if expected == url {
+                "an absolute https URL, or an http URL with a loopback host, with a host and \
+                 without user info, query, or fragment"
+            } else {
+                expected
+            };
+            assert_invalid_entry(&input, path, expected, sentinel);
+        }
+        // Unknown fields and event names are TOML errors without values.
+        for input in [
+            webhook_toml("a", "headers_sentinel = 1"),
+            "[[webhooks]]\nname = 'a'\nurl = 'https://h.example.com/'\n\
+             events = ['sentinel']\n"
+                .to_owned(),
+            "[[webhooks]]\nname = 'a'\nevents = ['usage']\n".to_owned(),
+        ] {
+            let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+            assert!(matches!(error, ConfigError::Toml { .. }), "{input}");
+            assert_omits_value(&error, "sentinel");
+        }
+    }
+
+    #[test]
+    fn webhook_secrets_come_only_from_the_environment() {
+        let input = webhook_toml("billing", "secret = 'toml-secret-sentinel'");
+        let error = Config::parse_file(Path::new("test.toml"), &input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid webhooks[0].secret; secrets are not read from the file, set \
+             NARADA_WEBHOOK_BILLING_SECRET in the environment"
+        );
+        assert_omits_value(&error, "toml-secret-sentinel");
+
+        let input = webhook_toml("bill_2", "");
+        for value in [
+            "short-secret-sentinel".to_owned(),
+            format!("{}\u{1}", "s".repeat(40)),
+            "secret sentinel with spaces in it, long enough".to_owned(),
+            "x".repeat(1025),
+        ] {
+            let pairs = [("NARADA_WEBHOOK_BILL_2_SECRET", value.as_str())];
+            let error = load_file("webhook-secret", &input, env_from(&pairs)).unwrap_err();
+            assert!(matches!(
+                &error,
+                ConfigError::InvalidNamedEnv { name, .. } if name == "NARADA_WEBHOOK_BILL_2_SECRET"
+            ));
+            assert_omits_value(&error, &value);
+        }
+        for value in ["s".repeat(32), "~".repeat(1024)] {
+            let pairs = [("NARADA_WEBHOOK_BILL_2_SECRET", value.as_str())];
+            let config = load_file("webhook-secret-ok", &input, env_from(&pairs)).unwrap();
+            assert_eq!(config.webhooks[0].secret.as_ref().unwrap().expose(), value);
+        }
+    }
+
+    #[test]
+    fn audit_webhooks_require_storage() {
+        let input = "[[webhooks]]\nname = 'audit'\nurl = 'http://127.0.0.1:8080/hook'\n\
+                     events = ['usage', 'audit']\n";
+        let error = load_file("webhook-audit", input, webhook_env).unwrap_err();
+        assert!(matches!(
+            &error,
+            ConfigError::InvalidEntry { path, .. } if path == "webhooks[0].events"
+        ));
+        let with_storage = |name: &str| match name {
+            "NARADA_STORAGE_SQLITE_PATH" => Ok("/var/lib/narada/narada.db".to_owned()),
+            name => webhook_env(name),
+        };
+        let config = load_file("webhook-audit-storage", input, with_storage).unwrap();
+        assert!(config.webhooks[0].wants(webhooks::EventKind::Audit));
     }
 }

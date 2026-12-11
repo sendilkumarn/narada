@@ -4,7 +4,6 @@
 use std::{
     pin::Pin,
     task::{Context, Poll},
-    time::SystemTime,
 };
 
 use axum::{
@@ -20,7 +19,7 @@ use crate::{
     error::GatewayError,
     limits::{
         Estimate,
-        admission::{Admission, Limiter},
+        admission::{Admission, Denied, Limiter},
     },
     observability::metrics::Metrics,
 };
@@ -31,11 +30,15 @@ pub(super) struct Admitted(Option<Admission>);
 
 impl Admitted {
     /// Admits the request across the principal's levels. Static keys and
-    /// unlimited deployments hold nothing.
+    /// unlimited deployments hold nothing. With cluster limits, this waits
+    /// on the shared store only when a new block, lease, or reservation is
+    /// needed.
     ///
     /// # Errors
-    /// Returns the limit error of the first failing check, after logging it.
-    pub(super) fn admit(
+    /// Returns the limit error of the first failing check, or
+    /// `limits_unavailable` when the cluster's store is needed and fails,
+    /// after logging it.
+    pub(super) async fn admit(
         metrics: &Metrics,
         limiter: &Limiter,
         request_id: Uuid,
@@ -48,15 +51,9 @@ impl Admitted {
         let Some(scopes) = principal.limit_scopes() else {
             return Ok(Self(None));
         };
-        limiter
-            .admit(
-                &scopes,
-                estimate,
-                tokio::time::Instant::now(),
-                SystemTime::now(),
-            )
-            .map(|admission| Self(Some(admission)))
-            .map_err(|(level, rejection)| {
+        match limiter.acquire(&scopes, estimate).await {
+            Ok(admission) => Ok(Self(Some(admission))),
+            Err(Denied::Limited(level, rejection)) => {
                 tracing::info!(
                     %request_id,
                     key_id = principal.key_id(),
@@ -65,8 +62,18 @@ impl Admitted {
                     "Request limited"
                 );
                 metrics.limit_rejected(level, rejection);
-                GatewayError::from(rejection)
-            })
+                Err(GatewayError::from(rejection))
+            }
+            Err(Denied::Unavailable) => {
+                tracing::info!(
+                    %request_id,
+                    key_id = principal.key_id(),
+                    limit = "limits_unavailable",
+                    "Request limited"
+                );
+                Err(GatewayError::LimitsUnavailable)
+            }
+        }
     }
 
     /// A completion hook that records one attempt's usage and cost.

@@ -5,12 +5,14 @@ mod admin;
 mod auth;
 mod catalog;
 mod cli;
+mod cluster;
 mod config;
 mod control;
 mod error;
 mod limits;
 mod metering;
 mod observability;
+mod plugins;
 mod providers;
 mod routes;
 mod routing;
@@ -20,6 +22,7 @@ mod storage;
 mod telemetry;
 mod translate;
 mod transport;
+mod webhooks;
 
 #[cfg(test)]
 mod robustness_tests;

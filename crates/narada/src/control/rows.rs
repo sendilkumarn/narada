@@ -12,6 +12,7 @@ use crate::{
         spec::{CatalogSpec, KeySpec, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     },
     config::ConfigError,
+    providers::registry::Registry,
     storage::{
         catalog::{CatalogRows, KeyRow, ModelAliasRow, OrganizationRow, PricingRow, TeamRow},
         millis,
@@ -49,6 +50,8 @@ pub(crate) struct Stored {
     pub(crate) stamps: HashMap<EntityId, Stamp>,
     /// One per price entry, in [`Catalog::pricing`] order.
     pub(crate) pricing: Vec<PricingRef>,
+    /// The stored catalog version (PostgreSQL only); set by the caller.
+    pub(crate) version: Option<i64>,
 }
 
 const ORGANIZATION_EXPECTED: &str = "a JSON organization without teams";
@@ -77,8 +80,9 @@ fn parse<T: DeserializeOwned>(
 ///
 /// # Errors
 /// Returns [`ConfigError::InvalidEntry`] naming the first invalid row or
-/// field. Messages never hold a value.
-pub(crate) fn load(rows: CatalogRows) -> Result<Stored, ConfigError> {
+/// field, including a deployment or price entry whose provider `providers`
+/// does not define. Messages never hold a value.
+pub(crate) fn load(rows: CatalogRows, providers: &Registry) -> Result<Stored, ConfigError> {
     let CatalogRows {
         organizations: organization_rows,
         teams: team_rows,
@@ -205,9 +209,10 @@ pub(crate) fn load(rows: CatalogRows) -> Result<Stored, ConfigError> {
     }
 
     Ok(Stored {
-        catalog: Catalog::from_spec(spec, "stored ")?,
+        catalog: Catalog::from_spec_with(spec, "stored ", providers)?,
         stamps,
         pricing,
+        version: None,
     })
 }
 
@@ -283,7 +288,7 @@ pub(crate) fn import_rows(
     for (id, entry) in (1..).zip(catalog.pricing()) {
         rows.pricing.push(PricingRow {
             id,
-            provider: entry.provider().as_str().to_owned(),
+            provider: entry.provider().name().to_owned(),
             model: entry.model().to_owned(),
             effective_from: millis(entry.effective_from()),
             spec: pricing_spec(entry)?,
@@ -296,7 +301,10 @@ pub(crate) fn import_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{audit::AuditRecord, testing::TempDir};
+    use crate::{
+        providers::capabilities::Dialect,
+        storage::{audit::AuditRecord, testing::TempDir},
+    };
 
     const CATALOG: &str = r#"
 [[organizations]]
@@ -324,10 +332,15 @@ disabled = true
 
 [[models]]
 name = "fast"
+strategy = "least_in_flight"
 [[models.deployments]]
 provider = "openai"
 model = "gpt-test"
 weight = 3
+tags = ["eu"]
+[[models.rules]]
+when = { team = ["search"], header = { name = "x-narada-route-region", values = ["eu"] } }
+require_tags = ["eu"]
 
 [[pricing]]
 provider = "openai"
@@ -353,15 +366,20 @@ output_per_million = "10"
         }
     }
 
-    #[test]
-    fn catalogs_round_trip_through_the_database() {
+    #[tokio::test]
+    async fn catalogs_round_trip_through_the_database() {
         let dir = TempDir::new();
         let storage = dir.open();
         let catalog = toml_catalog();
         storage
             .import(import_rows(&catalog, 7).unwrap(), audit())
+            .await
             .unwrap();
-        let stored = load(storage.load_catalog().unwrap()).unwrap();
+        let stored = load(
+            storage.load_catalog().await.unwrap().rows,
+            &Registry::default(),
+        )
+        .unwrap();
 
         // Rows come back ordered by id; the entities are the same.
         let ids: Vec<_> = stored
@@ -408,7 +426,7 @@ output_per_million = "10"
         let mut broken = rows.clone();
         broken.organizations[0].spec =
             r#"{"id":"globex","limits":{"budget_usd":"-1-sentinel"}}"#.to_owned();
-        let error = load(broken).unwrap_err().to_string();
+        let error = load(broken, &Registry::default()).unwrap_err().to_string();
         assert!(
             error.starts_with("invalid stored organizations[0].limits.budget_usd"),
             "{error}"
@@ -417,7 +435,7 @@ output_per_million = "10"
 
         let mut broken = rows.clone();
         broken.keys[0].spec = "not-json-sentinel".to_owned();
-        let error = load(broken).unwrap_err().to_string();
+        let error = load(broken, &Registry::default()).unwrap_err().to_string();
         assert!(
             error.starts_with("invalid stored organizations[1].teams[0].keys[0]"),
             "{error}"
@@ -426,12 +444,47 @@ output_per_million = "10"
 
         let mut broken = rows.clone();
         broken.keys[1].sha256 = format!("{:064x}", 9);
-        let error = load(broken).unwrap_err().to_string();
+        let error = load(broken, &Registry::default()).unwrap_err().to_string();
         assert!(error.contains("keys[1].sha256"), "{error}");
 
         let mut broken = rows;
         broken.model_aliases[0].name = "other".to_owned();
-        let error = load(broken).unwrap_err().to_string();
+        let error = load(broken, &Registry::default()).unwrap_err().to_string();
         assert!(error.contains("stored models[0].name"), "{error}");
+    }
+
+    #[test]
+    fn stored_rows_may_name_only_configured_custom_providers() {
+        let mut rows = import_rows(&toml_catalog(), 7).unwrap();
+        rows.model_aliases[0].spec =
+            r#"{"name":"fast","deployments":[{"provider":"groq","model":"m"}]}"#.to_owned();
+        rows.model_aliases[0].name = "fast".to_owned();
+        rows.pricing[0].spec = r#"{"provider":"groq","model":"m*","effective_from":"2026-01-01T00:00:00Z","input_per_million":"1","output_per_million":"2"}"#.to_owned();
+
+        // Without the custom provider, as in a TOML file without it.
+        let error = load(rows.clone(), &Registry::default())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "invalid stored models[0].deployments[0].provider; expected openai or anthropic"
+        );
+        let other = Registry::with_custom([("other", Dialect::OpenAi)]);
+        let error = load(rows.clone(), &other).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "invalid stored models[0].deployments[0].provider; \
+             expected openai, anthropic, or a configured custom provider"
+        );
+
+        let registry = Registry::with_custom([("groq", Dialect::Anthropic)]);
+        let stored = load(rows, &registry).unwrap();
+        let groq = registry.get("groq").unwrap();
+        let model = stored.catalog.model("fast").unwrap();
+        assert_eq!(model.deployments()[0].provider(), groq);
+        assert!(model_spec(model).unwrap().contains(r#""provider":"groq""#));
+        assert_eq!(stored.catalog.pricing()[0].provider(), groq);
+        let rows = import_rows(&stored.catalog, 8).unwrap();
+        assert_eq!(rows.pricing[0].provider, "groq");
     }
 }

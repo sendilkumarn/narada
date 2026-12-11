@@ -39,16 +39,30 @@ use crate::{
     server::BodyTimeout,
 };
 
+/// A condition readiness also requires, such as a recent cluster heartbeat.
+type ReadinessCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Whether `/ready` answers `200`: the server is serving and, with a
+/// cluster, the node's last successful heartbeat is within its TTL.
 #[derive(Clone, Default)]
-pub(crate) struct Readiness(Arc<AtomicBool>);
+pub(crate) struct Readiness {
+    serving: Arc<AtomicBool>,
+    check: Option<ReadinessCheck>,
+}
 
 impl Readiness {
+    /// Readiness that also requires `check`.
+    pub(crate) fn with_check(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.check = Some(Arc::new(check));
+        self
+    }
+
     pub(crate) fn set_ready(&self, ready: bool) {
-        self.0.store(ready, Ordering::Release);
+        self.serving.store(ready, Ordering::Release);
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.serving.load(Ordering::Acquire) && self.check.as_ref().is_none_or(|check| check())
     }
 }
 
@@ -311,6 +325,26 @@ mod tests {
         let ready = request(&app, Method::GET, "/ready").await;
         assert_eq!(ready.status(), StatusCode::OK);
         assert_eq!(json_body(ready).await, json!({"status": "ready"}));
+    }
+
+    #[tokio::test]
+    async fn readiness_follows_its_check_and_health_does_not() {
+        let healthy = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&healthy);
+        let readiness = Readiness::default().with_check(move || check.load(Ordering::Acquire));
+        let app = router(readiness.clone(), 32, None, &Arc::default());
+        readiness.set_ready(true);
+        let not_ready = request(&app, Method::GET, "/ready").await;
+        assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            request(&app, Method::GET, "/health").await.status(),
+            StatusCode::OK
+        );
+        healthy.store(true, Ordering::Release);
+        assert_eq!(
+            request(&app, Method::GET, "/ready").await.status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

@@ -97,7 +97,12 @@ pub(super) fn model(view: &View, model: &Model) -> Value {
     let spec = model.to_spec();
     let stamp = view.stamp(&EntityId::Model(spec.name.clone()));
     with_stamp(
-        json!({"name": spec.name, "deployments": spec.deployments}),
+        json!({
+            "name": spec.name,
+            "deployments": spec.deployments,
+            "strategy": model.strategy().as_str(),
+            "rules": spec.rules,
+        }),
         stamp,
     )
 }
@@ -160,7 +165,7 @@ fn count(value: u128) -> Value {
     }
 }
 
-pub(super) fn audit_event(event: &AuditEvent) -> Value {
+pub(crate) fn audit_event(event: &AuditEvent) -> Value {
     json!({
         "id": event.id,
         "timestamp": time_ms(event.timestamp_ms),

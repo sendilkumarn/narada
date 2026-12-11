@@ -151,7 +151,7 @@ fn tenancy() -> Vec<VirtualKey> {
 
 fn no_aliases() -> AliasTable {
     AliasTable::new(
-        Vec::new(),
+        Vec::<(String, crate::routing::plan::AliasSpec)>::new(),
         BreakerSettings {
             failure_threshold: 5,
             cooldown: Duration::from_secs(30),
@@ -209,9 +209,9 @@ fn assert_never_contacted(listener: &std::net::TcpListener) {
 /// the OpenAI route and `x-api-key` on the Anthropic route.
 fn keyed(provider: Provider, key: &str, body: impl Into<Body>) -> Request {
     let builder = Request::post(path(provider)).header(header::CONTENT_TYPE, "application/json");
-    let builder = match provider {
-        Provider::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
-        Provider::Anthropic => builder.header("x-api-key", key),
+    let builder = match provider.dialect() {
+        Dialect::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
+        Dialect::Anthropic => builder.header("x-api-key", key),
     };
     builder.body(body.into()).unwrap()
 }
@@ -409,6 +409,7 @@ async fn allowed_models_reach_the_provider_without_client_credentials() {
                 model: "deployment-model".to_owned(),
                 priority: 0,
                 weight: 1,
+                tags: Vec::new(),
             }],
         )],
         BreakerSettings {
@@ -488,9 +489,9 @@ async fn uploads_stream_unbuffered_when_no_level_restricts_models() {
     // The chat route always buffers its uploads to request stream usage.
     for provider in [Provider::Anthropic] {
         let path = path(provider);
-        let (credential_header, key) = match provider {
-            Provider::OpenAi => ("authorization", format!("Bearer {CHAT_ONLY_KEY}")),
-            Provider::Anthropic => ("x-api-key", ROUTE_KEY.to_owned()),
+        let (credential_header, key) = match provider.dialect() {
+            Dialect::OpenAi => ("authorization", format!("Bearer {CHAT_ONLY_KEY}")),
+            Dialect::Anthropic => ("x-api-key", ROUTE_KEY.to_owned()),
         };
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let routes_only = tenancy()

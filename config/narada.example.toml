@@ -27,6 +27,22 @@ response_header_timeout_seconds = 600
 pool_idle_timeout_seconds = 90
 pool_max_idle_per_host = 32
 
+# Custom providers speak the OpenAI or Anthropic protocol (dialect) at their
+# own base URL. Names are 1-32 characters from a-z, 0-9, and '_', starting
+# with a letter. The credential comes only from the environment,
+# NARADA_PROVIDER_<NAME>_API_KEY (here NARADA_PROVIDER_GROQ_API_KEY), and
+# must be unset with auth = "none". Static headers are non-secret. Name the
+# provider in model alias deployments and pricing entries.
+# [providers.custom.groq]
+# dialect = "openai"             # openai | anthropic
+# base_url = "https://api.groq.com/openai/v1" # https, or http for loopback hosts.
+# auth = "bearer"                # bearer | x-api-key | none
+# headers = { "x-team" = "gateway" }
+# connect_timeout_seconds = 10
+# response_header_timeout_seconds = 600
+# pool_idle_timeout_seconds = 90
+# pool_max_idle_per_host = 32
+
 [translation]
 default_max_tokens = 4096
 
@@ -50,10 +66,26 @@ usage_queue_capacity = 10000
 # Optional SQLite storage. When set, the database is the source of truth for
 # organizations, models, and pricing: remove those sections from this file and
 # seed the database once with `narada db import`. Unset keeps TOML-only behavior.
+# For several nodes, use PostgreSQL instead of sqlite_path: set the URL in
+# NARADA_STORAGE_POSTGRES_URL (environment only; it holds credentials). The
+# postgres_* settings apply only then.
 # [storage]
 # sqlite_path = "/var/lib/narada/narada.db"
 # usage_retention_days = 90      # 1-36500; unset keeps all usage.
 # usage_queue_capacity = 10000
+# postgres_tls = "verify-full"   # disable | require | verify-full
+# postgres_pool_size = 16        # 1-1024 connections per node.
+# postgres_connect_timeout_seconds = 5
+
+# Cluster settings, accepted only with NARADA_STORAGE_POSTGRES_URL. See
+# docs/deployment.md.
+# [cluster]
+# node_id = "node-a"             # Unset generates one per process.
+# heartbeat_seconds = 5          # 1-60
+# node_ttl_seconds = 20          # At least 3 x heartbeat_seconds, at most 600.
+# catalog_poll_seconds = 10      # 1-3600
+# lease_fraction = 0.05          # 0.001-1.0 of a limit claimed at a time.
+# flush_millis = 1000            # 50-60000
 
 # The admin listener serves the management API, /metrics, and the dashboard,
 # and runs only when at least one admin key is set. Without [storage], the
@@ -78,12 +110,25 @@ usage_queue_capacity = 10000
 # service_name = "narada"
 # sample_ratio = 1.0             # 0.0-1.0, the share of new traces sampled.
 
+# WebAssembly request and response hooks, run in order. Requires a binary
+# built with the `wasm` feature (the Docker image is); other builds refuse to
+# start. Modules have no imports; see docs/plugins.md for the ABI.
+# [[plugins]]
+# name = "private-key-guard"
+# path = "/etc/narada/plugins/private_key_guard.wasm"
+# sha256 = "0000000000000000000000000000000000000000000000000000000000000004"
+# hooks = ["request", "response"]
+# failure = "deny"               # deny (502 plugin_failed) | allow (skip)
+# fuel = 10000000                # 1000-10000000000 per call
+# max_memory_bytes = 16777216    # 65536-1073741824
+# timeout_millis = 50            # 1-10000
+
 # Prices are configured in TOML only (or in the database with storage), as decimal strings in USD per million
 # tokens. The entry with the longest matching model pattern applies, then the
 # latest effective_from at or before the attempt. Cache prices default to
 # input_per_million.
 # [[pricing]]
-# provider = "openai"            # openai | anthropic
+# provider = "openai"            # openai | anthropic | a custom provider
 # model = "gpt-5-mini*"          # Exact, or a prefix ending in '*'.
 # effective_from = 2026-01-01T00:00:00Z
 # input_per_million = "0.25"     # Uncached input tokens.
@@ -94,17 +139,24 @@ usage_queue_capacity = 10000
 # Model aliases are configured in TOML. Enable each provider used by an alias.
 # [[models]]
 # name = "fast"
+# strategy = "priority" # priority | least_latency | least_in_flight | cost
 #
 # [[models.deployments]]
 # provider = "anthropic"
 # model = "claude-haiku-5-5"
 # priority = 0 # Lower priorities are tried first.
 # weight = 3   # Relative share within the same priority.
+# tags = ["eu"]
 #
 # [[models.deployments]]
 # provider = "openai"
 # model = "gpt-5-mini"
 # priority = 1
+#
+# # The first matching rule restricts the alias to deployments with its tags.
+# [[models.rules]]
+# when = { organization = ["acme"], header = { name = "x-narada-route-region", values = ["eu"] } }
+# require_tags = ["eu"]
 
 # Virtual keys are configured in TOML only. Store each key's lowercase hex
 # SHA-256 from `narada keys generate` or `narada keys hash`, never the key.
@@ -152,3 +204,18 @@ usage_queue_capacity = 10000
 # expires_at = 2027-03-01T00:00:00Z # An offset date-time is required.
 # disabled = false
 # routes = ["chat_completions"]
+
+# Webhooks POST signed batches of usage and/or audit events to your own
+# receivers (at most 8). Each signing secret is read only from the
+# environment variable NARADA_WEBHOOK_<NAME uppercased>_SECRET (32 to 1024
+# visible ASCII characters), never from this file. The URL must be https, or
+# http only for a loopback host. Audit events require storage.
+# [[webhooks]]
+# name = "billing"                     # 1-32 of a-z, 0-9, _ (starts with a letter)
+# url = "https://billing.example.com/narada"
+# events = ["usage"]                   # "usage" and/or "audit"
+# batch_max_events = 100               # 1-1000 events per request
+# flush_millis = 1000                  # 50-60000; a partial batch waits at most this long
+# queue_capacity = 10000               # 1-1000000 events; more are dropped
+# max_retries = 5                      # 0-20
+# timeout_seconds = 10                 # 1-300 per attempt

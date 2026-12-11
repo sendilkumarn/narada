@@ -4,7 +4,7 @@ Narada is an AI gateway project intended to sit between applications and
 model providers. It will give clients a common operational entry point while
 preserving provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–10)
+## Implemented architecture (Milestones 1–11)
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -33,7 +33,8 @@ the unpublished `narada-bench` crate (see below), plus metrics and opt-in
 trace export. The implemented modules preserve clear boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
-  `providers.openai`, `providers.anthropic`, `translation`
+  `providers.openai`, `providers.anthropic`, `providers.custom.<name>`
+  (Milestone 12, in `config::custom`), `translation`
   (`translation.default_max_tokens`), `routing` (`max_attempts`,
   `breaker_failure_threshold`, `breaker_cooldown_seconds`), `[[models]]`
   aliases, `[metering]` and `[[pricing]]` entries, and `[[organizations]]` tenancy (teams, keys, route and model
@@ -63,11 +64,19 @@ trace export. The implemented modules preserve clear boundaries:
   error classification. Each enabled provider gets its own `Transport` instance
   with that provider's settings. No provider knowledge.
 - `providers`: Shared header-forwarding helpers (`providers::headers`), static
-  per-provider capability declarations (`providers::capabilities`), one adapter
-  module per provider (`providers::openai`, `providers::anthropic`), and an
-  `Adapter` enum dispatching to them. Adapters build upstream requests (URL,
-  provider credential, allowlisted headers, and translated Anthropic requests)
-  and filter upstream response headers. No socket handling.
+  per-dialect capability declarations (`providers::capabilities`), one
+  protocol module per dialect (`providers::openai`, `providers::anthropic`),
+  and an `Adapter` enum dispatching to them. A `Provider` is a name and a
+  dialect: the built-in `openai` and `anthropic`, or a custom provider
+  (Milestone 12) that reuses its dialect's module with its own base URL, auth
+  style (`bearer`, `x-api-key`, or none), and static headers (an `Endpoint`).
+  `providers::registry` maps configured names to providers; catalog
+  validation, the stored catalog loader, and the management service resolve
+  deployment and price providers through it, so unknown names fail
+  validation. Custom providers are configuration only and never stored.
+  Adapters build upstream requests (URL, provider credential, allowlisted and
+  static headers, and translated Anthropic requests) and filter upstream
+  response headers. No socket handling.
 - `translate`: Protocol translation through a provider-neutral internal
   representation (`translate::ir`), stateless codecs with no I/O
   (`translate::openai` and `translate::anthropic`), a bounded incremental SSE
@@ -87,6 +96,17 @@ trace export. The implemented modules preserve clear boundaries:
     permits and Tokio-clock cooldowns.
   - `routing::outcome`: Classification of transport errors and upstream status
     codes as retryable or final before response headers are sent.
+  - `routing::strategy`, `routing::stats`, `routing::rules` (Milestone 12):
+    the alias `strategy` (`priority`, `least_latency`, `least_in_flight`,
+    `cost`) that `routing::plan` applies when ordering a request's
+    deployments; per-node, per-(`provider`, `model`) statistics (a lock-free
+    latency EWMA with α = 0.2 and an in-flight counter whose guard each routed
+    attempt holds until its usage event); and deployment tags with alias
+    rules matched on the principal's organization, team, key id, or an
+    `x-narada-route-*` header. The first matching rule restricts the plan and
+    the estimate to deployments carrying its tags; a match with no such
+    deployment fails `503 no_deployment` before admission.
+    `providers` never forwards `x-narada-*` headers upstream.
 - `routes::inference`: Capability-driven route mounting that wires
   authentication, provider adapters, transports, error dialects, translation,
   and routing. When a route needs to inspect `model` (on
@@ -147,21 +167,39 @@ trace export. The implemented modules preserve clear boundaries:
   and cost when the last attempt finishes, and releases the concurrency slot
   when the body ends or is dropped. Rejections are `429` gateway errors.
 - `cli`: The `keys generate` and `keys hash` subcommands, which never load the
-  server configuration, and `db import` and `db backup`, which load it to open
-  storage.
+  server configuration, and `db import`, `db backup` (SQLite only), and
+  `db copy --from-sqlite` (into PostgreSQL), which load it to open storage.
 - `catalog`: Organizations (with teams and keys), model aliases, and pricing as
   one validated catalog. Spec types serialize to TOML and JSON with the TOML
   field names, one validation implementation serves TOML, database rows, and
   API input, and the catalog builds the runtime pieces of a snapshot (key
   store, policies, alias table, price table, and limiter configuration).
-- `storage`: Optional SQLite (`rusqlite`, bundled) with versioned migrations
-  in `PRAGMA user_version`, catalog rows, the batched usage writer behind a
-  bounded queue, usage and spend queries, audit rows, online backup, and
-  retention. All SQLite work runs off the async runtime, and request paths
-  never wait on it.
+- `storage`: A `Storage` facade with one async API over two backends with the
+  same semantics (ADR-011, ADR-013): catalog rows, the batched usage writer
+  behind a bounded queue, usage and spend queries, audit rows, and retention.
+  Backend SQL stays in its backend. `storage::sqlite` is the Milestone 9
+  backend (`rusqlite`, bundled; migrations in `PRAGMA user_version`; online
+  backup), run on Tokio's blocking pool. `storage::postgres` uses
+  `tokio-postgres` with a bounded `deadpool-postgres` pool and rustls TLS
+  (`ring`, platform roots); embedded migrations under
+  `storage/postgres/migrations/` are applied under an advisory lock and
+  tracked in `narada_schema`; every catalog transaction locks and increments
+  `catalog_state.version` and sends `NOTIFY narada_catalog`. `storage::copy`
+  copies a SQLite database into PostgreSQL, and `storage::observe` counts
+  failed operations and logs PostgreSQL failures (rate-limited, SQLSTATE
+  only). Request paths never wait on storage except limit admission.
 - `control`: The management service. It applies a validated change to storage
   and its audit row in one transaction, builds a new snapshot, and swaps it in.
-  It owns the admin key store.
+  With PostgreSQL the change commits only at the catalog version it was
+  validated against; otherwise it reloads and retries (three attempts), and
+  `Control::reload` applies changes made by other nodes. It owns the admin key
+  store.
+- `cluster`: Coordination over PostgreSQL (ADR-013). `cluster::node` registers
+  the node in `cluster_nodes`, heartbeats, reports liveness to `/ready`, and
+  deregisters at shutdown; its `Node` handle carries the shared pool, the node
+  id, and the TTL for the cluster limit store. `cluster::catalog` listens for
+  `narada_catalog` notifications on a dedicated connection (reconnecting with
+  bounded backoff) and polls the version, calling `Control::reload`.
 - `admin`: The admin router on a separate listener, admin authentication, the
   handlers for `/admin/v1`, and the JSON shapes. It depends on `control`, not on
   the inference routes. The listener runs whenever admin keys exist; without
@@ -174,6 +212,31 @@ trace export. The implemented modules preserve clear boundaries:
   - `admin::status`: The status endpoint and the `/metrics` handler.
   - `admin::dashboard`: See below.
   A response layer adds `nosniff` and `no-store` to every admin response.
+- `webhooks` (Milestone 12): `[[webhooks]]` settings (`webhooks::config`) and,
+  per webhook, a bounded queue and one worker (`webhooks::delivery`) that
+  batches, signs, and delivers events with retries over its own `Transport`.
+  It implements the usage sink's `UsageRecorder` and the control service's
+  `AuditPublisher`; neither producer knows about webhooks or waits for them.
+- `plugins`: WebAssembly request and response hooks (Milestone 12;
+  [plugins](plugins.md)). The `[[plugins]]` settings are parsed and validated in
+  every build (`config::plugins`). The runtime is compiled only with the `wasm`
+  cargo feature:
+  - `plugins::runtime`: One wasmtime engine with Cranelift, fuel, and epoch
+    interruption, and no WASI or component model. It compiles each module at
+    startup and checks for no imports and the ABI exports. It runs each call
+    with a fresh store and instance, and a `StoreLimits`-based limiter that
+    traps on the memory cap. Calls run on the blocking pool behind a semaphore
+    sized to the CPU count. One Tokio task advances the epoch every
+    millisecond while calls run, and it idles otherwise.
+  - `plugins::protocol`: The input documents and the strict parsing and
+    validation of outputs.
+  The inference pipeline calls one narrow function per hook point:
+  `plugins::on_request` on the buffered body after authentication and before
+  model policy, alias resolution, and admission, and
+  `ResponseHooks::on_response` through `routes::inference`'s `Sent::respond`
+  on the returned attempt, before `metering::observe` wraps the body. Without
+  the feature, `Plugins` has no values and both hook points return their input
+  unchanged. Configured plugins then fail startup.
 - `server`: Listener binding and startup stay in `server`; the connection loop
   lives in `server::connection`, described below.
 - `observability`: Metrics and traces with no HTTP-route knowledge of their
@@ -202,7 +265,9 @@ enforcement, routing, provider calls, streaming, and usage metering. The
 control plane is partially implemented in Milestone 9: with storage enabled it
 owns the tenancy catalog, model aliases, pricing, key lifecycle, usage queries,
 the audit log, and the management API. Milestone 10 adds the dashboard and metrics
-to it. PostgreSQL and distributed operation are planned for Milestone 11.
+to it. Milestone 11 lets several processes share it through PostgreSQL: each
+node keeps its own snapshot and catches up by version, notification, and
+polling.
 
 ### Live snapshot
 
@@ -214,8 +279,9 @@ atomically. Each inference request reads one snapshot at its start and uses it
 throughout, so authentication, routing, and limits never wait on the database
 and a request never sees a half-applied change.
 
-Across swaps, circuit breaker state is kept for each deployment whose alias,
-provider, and model are unchanged. Limit state is kept for each scope whose
+Across swaps, circuit breaker state and routing statistics (latency average
+and in-flight attempts) are kept for each deployment whose alias, provider,
+and model are unchanged. Limit state is kept for each scope whose
 limits are unchanged; a changed scope starts with full buckets and recomputes
 budget and quota spend from stored usage, and removed scopes are dropped, while
 requests in flight settle on the state they were admitted with. A deleted,
@@ -286,6 +352,17 @@ versioned TOML pricing so costs stay attributable to the applicable rules. The
 per-attempt completion hook reconciles reservations with metered usage.
 Coordinated limits across processes are planned.
 
+Webhooks (`webhooks/`, Milestone 12) stream usage and audit events to operator
+receivers. They are fed through narrow interfaces: the usage sink fans events
+out to `UsageRecorder`s (the database writer and the webhooks), and the
+control service hands each audit event to an `AuditPublisher` only after its
+change has committed. Producers only offer events to one bounded queue per
+webhook. One worker task per webhook batches events of one type by size or
+`flush_millis`, signs each attempt with HMAC-SHA256 (`ring`), and sends one
+batch at a time over the shared hyper/rustls transport, retrying with capped
+exponential backoff. Queues drain within the shutdown grace period, alongside
+the usage writers; drops are counted in metrics and logged with rate limiting.
+
 ### Connection layer
 
 `server::connection` serves both listeners with hyper's HTTP/1 connection
@@ -335,9 +412,10 @@ The standalone executable and container are the initial deployment modes.
 Without storage, runtime state is in memory, plus the optional usage file. With
 `storage.sqlite_path`, one process owns a SQLite database (ADR-011) that holds
 the catalog, usage events, and audit rows; an admin listener, off unless admin
-keys exist and on localhost by default, manages it. Distributed operation is
-planned to use a shared PostgreSQL database and coordinated limits and budgets
-(Milestone 11). Observability (ADR-012) has three parts: structured local
+keys exist and on localhost by default, manages it. With
+`NARADA_STORAGE_POSTGRES_URL`, any number of nodes share one PostgreSQL
+database (ADR-013) behind a load balancer; circuit breakers, connection pools,
+and in-flight state stay per node. See the [deployment guide](deployment.md). Observability (ADR-012) has three parts: structured local
 logs; Prometheus metrics at `/metrics` on the admin listener, kept in memory
 per process and without tenant labels; and opt-in OTLP trace export. Metrics
 and traces are explicit operator choices and exclude sensitive content.
