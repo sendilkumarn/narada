@@ -173,8 +173,9 @@ impl<F: StreamFormat> Extract for SseExtractor<F> {
             let event = match self.parser.next_event(&mut bytes) {
                 Ok(Some(event)) => event,
                 Ok(None) => return,
-                // Past the event bound or on invalid UTF-8, keep what was seen.
+                // Past the event bound or on invalid UTF-8, usage is unknown.
                 Err(_) => {
+                    self.extracted.usage = None;
                     self.stopped = true;
                     return;
                 }
@@ -183,6 +184,7 @@ impl<F: StreamFormat> Extract for SseExtractor<F> {
                 continue;
             }
             let Ok(data) = serde_json::from_str::<Value>(&event.data) else {
+                self.extracted.usage = None;
                 self.stopped = true;
                 return;
             };
