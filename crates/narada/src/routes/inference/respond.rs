@@ -1,10 +1,10 @@
 //! The response hook point: an upstream response before metering reads it.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::{
     body::{Body, to_bytes},
-    http::{Response as HttpResponse, StatusCode},
+    http::{Response as HttpResponse, StatusCode, response::Parts},
     response::{IntoResponse, Response},
 };
 use hyper::body::Incoming;
@@ -22,6 +22,34 @@ pub(super) struct Sent {
     pub(super) attempt: Attempt,
     pub(super) attempt_id: Uuid,
     pub(super) started_at: SystemTime,
+    pub(super) body_timeout: Duration,
+}
+
+/// Emits an incomplete attempt if the response-hook future is dropped (for
+/// example on client disconnect or error) before normal body observation is
+/// installed. Disarmed once ownership is transferred to [`Attempt::observe`].
+struct UnobservedGuard {
+    pending: Option<(Attempt, Uuid, SystemTime, Parts)>,
+}
+
+impl UnobservedGuard {
+    fn take(&mut self) -> Option<(Attempt, Uuid, SystemTime, Parts)> {
+        self.pending.take()
+    }
+}
+
+impl Drop for UnobservedGuard {
+    fn drop(&mut self) {
+        if let Some((attempt, attempt_id, started_at, parts)) = self.pending.take() {
+            attempt
+                .observe(
+                    attempt_id,
+                    started_at,
+                    HttpResponse::from_parts(parts, Body::empty()),
+                )
+                .discard();
+        }
+    }
 }
 
 impl Sent {
@@ -48,22 +76,29 @@ impl Sent {
             attempt,
             attempt_id,
             started_at,
+            body_timeout,
         } = self;
         let provider = attempt.provider;
         let (parts, body) = response.into_parts();
         let status = parts.status.as_u16();
-        let Ok(bytes) = to_bytes(Body::new(body), RESPONSE_BODY_LIMIT).await else {
-            // The attempt's event is recorded as incomplete.
-            attempt
-                .observe(
-                    attempt_id,
-                    started_at,
-                    HttpResponse::from_parts(parts, Body::empty()),
-                )
-                .discard();
+        let mut guard = UnobservedGuard {
+            pending: Some((attempt, attempt_id, started_at, parts)),
+        };
+        let bytes = match tokio::time::timeout(
+            body_timeout,
+            to_bytes(Body::new(body), RESPONSE_BODY_LIMIT),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => return Err(GatewayError::UpstreamError.into_response()),
+            Err(_) => return Err(GatewayError::UpstreamTimeout.into_response()),
+        };
+        let hook_result = hooks.on_response(provider, status, &bytes).await;
+        let Some((attempt, attempt_id, started_at, parts)) = guard.take() else {
             return Err(GatewayError::UpstreamError.into_response());
         };
-        match hooks.on_response(provider, status, &bytes).await {
+        match hook_result {
             Ok(replaced) => {
                 let body = Body::from(replaced.unwrap_or(bytes));
                 Ok(attempt.observe(

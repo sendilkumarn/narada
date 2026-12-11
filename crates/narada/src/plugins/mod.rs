@@ -36,8 +36,7 @@ pub(crate) use runtime::Plugins;
 #[cfg(not(feature = "wasm"))]
 pub(crate) enum Plugins {}
 
-/// Loads the configured plugins; `None` when there are none. Must run
-/// within a Tokio runtime.
+/// Loads the configured plugins; `None` when there are none.
 ///
 /// # Errors
 /// Fails when plugins are configured without the `wasm` feature, or when a

@@ -244,6 +244,12 @@ impl Inference {
                 let provider = adapter.provider();
                 provider.is_built_in() && provider.capabilities().supports_operation(operation)
             });
+            let any_capable = inference.providers.iter().any(|(adapter, _)| {
+                adapter
+                    .provider()
+                    .capabilities()
+                    .supports_operation(operation)
+            });
             let buffered_state = BufferedInference {
                 inference: Arc::clone(&inference),
                 operation,
@@ -263,6 +269,11 @@ impl Inference {
                             operation,
                         },
                     })
+                }
+                // A custom Anthropic-compatible provider can serve Messages
+                // aliases added later through the management API.
+                (Operation::Messages, None) if swappable && any_capable => {
+                    post(buffered).with_state(buffered_state)
                 }
                 (Operation::Messages, native) => {
                     // Model allowlists are checked against the buffered
@@ -819,6 +830,7 @@ async fn send_upstream(
         attempt,
         attempt_id,
         started_at,
+        body_timeout: transport.response_header_timeout(),
     })
 }
 

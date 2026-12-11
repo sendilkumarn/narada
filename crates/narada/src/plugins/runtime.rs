@@ -2,15 +2,12 @@
 
 use std::{
     fs,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 use wasmtime::{
     Engine, ExternType, Instance, Module, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder,
     Trap, ValType,
@@ -64,8 +61,8 @@ pub(super) enum Verdict {
 }
 
 impl Plugins {
-    /// Reads, verifies, and compiles each plugin. Must run within a Tokio
-    /// runtime, which runs the epoch ticker.
+    /// Reads, verifies, and compiles each plugin and starts the epoch ticker
+    /// thread.
     pub(super) fn load(
         configs: &[PluginConfig],
         request_body_limit: usize,
@@ -81,13 +78,20 @@ impl Plugins {
             .map(|(index, config)| Plugin::load(&engine, index, config, metrics))
             .collect::<Result<_>>()?;
         let slots = std::thread::available_parallelism().map_or(1, usize::from);
+        let ticker = Ticker::spawn(engine.clone())
+            .context("cannot start the WebAssembly epoch ticker thread")?;
         Ok(Self {
-            ticker: Ticker::spawn(engine.clone()),
+            ticker,
             engine,
             plugins,
             slots: Arc::new(Semaphore::new(slots)),
             request_body_limit,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn slots(&self) -> &Arc<Semaphore> {
+        &self.slots
     }
 
     /// The plugins that declare the request (`response == false`) or
@@ -154,11 +158,21 @@ impl Plugins {
         input: Vec<u8>,
         output_limit: usize,
     ) -> Result<Action, PluginResult> {
-        // Waiting for a slot is bounded by the plugin's timeout too.
-        let permit = tokio::time::timeout(plugin.timeout, Arc::clone(&self.slots).acquire_owned())
+        // One absolute deadline covers slot acquisition, blocking-pool
+        // scheduling, and WebAssembly execution.
+        let deadline = Instant::now() + plugin.timeout;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(PluginResult::Timeout)?;
+        let permit = tokio::time::timeout(remaining, Arc::clone(&self.slots).acquire_owned())
             .await
             .map_err(|_| PluginResult::Timeout)?
             .map_err(|_| PluginResult::Trap)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(PluginResult::Timeout)?;
         let call = Call {
             engine: self.engine.clone(),
             module: plugin.module.clone(),
@@ -169,27 +183,26 @@ impl Plugins {
             },
             fuel: plugin.fuel,
             max_memory_bytes: plugin.max_memory_bytes,
-            ticks: u64::try_from(plugin.timeout.as_millis())
-                .unwrap_or(u64::MAX)
-                .saturating_add(1),
+            deadline,
             output_limit,
             ticker: Arc::clone(&self.ticker),
         };
-        // The permit is held until the call has finished, even when the
-        // request that awaits it is cancelled.
-        tokio::task::spawn_blocking(move || {
+        // The permit is held until the call has finished (or been rejected
+        // past its deadline), even if the request awaiting it is cancelled.
+        let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             call.run(&input)
-        })
-        .await
-        .unwrap_or(Err(PluginResult::Trap))
+        });
+        tokio::time::timeout(remaining, handle)
+            .await
+            .map_err(|_| PluginResult::Timeout)?
+            .unwrap_or(Err(PluginResult::Trap))
     }
 }
 
 impl Drop for Plugins {
     fn drop(&mut self) {
-        self.ticker.closed.store(true, Ordering::Release);
-        self.ticker.wake.notify_one();
+        self.ticker.close();
     }
 }
 
@@ -282,13 +295,21 @@ struct Call {
     export: &'static str,
     fuel: u64,
     max_memory_bytes: usize,
-    ticks: u64,
+    deadline: Instant,
     output_limit: usize,
     ticker: Arc<Ticker>,
 }
 
 impl Call {
     fn run(self, input: &[u8]) -> Result<Action, PluginResult> {
+        let remaining = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(PluginResult::Timeout)?;
+        let ticks = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
         let _active = Active::start(&self.ticker);
         let mut store = Store::new(
             &self.engine,
@@ -305,7 +326,7 @@ impl Call {
         );
         store.limiter(|limits| limits);
         store.set_fuel(self.fuel).map_err(|_| PluginResult::Trap)?;
-        store.set_epoch_deadline(self.ticks);
+        store.set_epoch_deadline(ticks);
         let failed = |store: &Store<Limits>, error: wasmtime::Error| {
             if store.data().memory_exceeded {
                 return PluginResult::Memory;
@@ -407,45 +428,64 @@ impl ResourceLimiter for Limits {
     }
 }
 
-/// The engine's epoch ticker: one task, ticking every [`TICK`] while any
-/// call runs and idle otherwise.
+/// The engine's epoch ticker: one OS thread, ticking every [`TICK`] while any
+/// call runs and parked on a condvar otherwise. Running outside the Tokio
+/// runtime keeps epoch interruption alive for executing `spawn_blocking` hooks
+/// even while the runtime is shutting down.
 struct Ticker {
-    active: AtomicUsize,
-    wake: Notify,
-    closed: AtomicBool,
+    state: Mutex<TickerState>,
+    wake: Condvar,
+}
+
+struct TickerState {
+    active: usize,
+    closed: bool,
 }
 
 impl Ticker {
-    fn spawn(engine: Engine) -> Arc<Self> {
+    fn spawn(engine: Engine) -> std::io::Result<Arc<Self>> {
         let ticker = Arc::new(Self {
-            active: AtomicUsize::new(0),
-            wake: Notify::new(),
-            closed: AtomicBool::new(false),
+            state: Mutex::new(TickerState {
+                active: 0,
+                closed: false,
+            }),
+            wake: Condvar::new(),
         });
         let state = Arc::clone(&ticker);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(TICK);
-            loop {
-                if state.closed.load(Ordering::Acquire) {
-                    return;
-                }
-                if state.active.load(Ordering::Acquire) == 0 {
-                    let notified = state.wake.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if state.active.load(Ordering::Acquire) == 0
-                        && !state.closed.load(Ordering::Acquire)
-                    {
-                        notified.await;
+        std::thread::Builder::new()
+            .name("narada-wasm-epoch".to_owned())
+            .spawn(move || {
+                let mut guard = state.lock();
+                loop {
+                    while guard.active == 0 && !guard.closed {
+                        guard = state
+                            .wake
+                            .wait(guard)
+                            .unwrap_or_else(PoisonError::into_inner);
                     }
-                    interval.reset();
-                    continue;
+                    if guard.active == 0 && guard.closed {
+                        return;
+                    }
+                    let (next, _) = state
+                        .wake
+                        .wait_timeout(guard, TICK)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next;
+                    if guard.active > 0 {
+                        engine.increment_epoch();
+                    }
                 }
-                interval.tick().await;
-                engine.increment_epoch();
-            }
-        });
-        ticker
+            })?;
+        Ok(ticker)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TickerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.wake.notify_one();
     }
 }
 
@@ -454,7 +494,9 @@ struct Active<'a>(&'a Ticker);
 
 impl<'a> Active<'a> {
     fn start(ticker: &'a Ticker) -> Self {
-        if ticker.active.fetch_add(1, Ordering::AcqRel) == 0 {
+        let mut state = ticker.lock();
+        state.active = state.active.saturating_add(1);
+        if state.active == 1 {
             ticker.wake.notify_one();
         }
         Self(ticker)
@@ -463,6 +505,10 @@ impl<'a> Active<'a> {
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        let mut state = self.0.lock();
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 && state.closed {
+            self.0.wake.notify_one();
+        }
     }
 }

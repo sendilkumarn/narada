@@ -552,3 +552,82 @@ async fn calls_log_the_plugin_and_failure_kind_without_bodies() {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
 }
+
+#[tokio::test]
+async fn whole_call_deadline_covers_semaphore_wait_and_execution() {
+    let looping = ModuleFile::new(&module(1, &[], Some("(loop br 0) (i64.const 0)"), None));
+    let mut plugin = config("slow", &looping.path, true, false);
+    plugin.fuel = 10_000_000_000;
+    plugin.timeout = Duration::from_millis(400);
+    let metrics = Metrics::default();
+    let plugins = load_plugins(&[plugin], &metrics);
+
+    // Hold every execution slot for 250ms, then release them while a looping
+    // call is waiting. One shared 400ms deadline leaves ~150ms for execution,
+    // whereas separate wait and execution budgets would run for ~650ms.
+    let permits = u32::try_from(plugins.slots().available_permits()).unwrap();
+    let held = Arc::clone(plugins.slots())
+        .acquire_many_owned(permits)
+        .await
+        .unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(held);
+    });
+
+    let started = Instant::now();
+    let response = request(&plugins, Operation::ChatCompletions, BODY)
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    releaser.await.unwrap();
+
+    assert_eq!(error(response).await.0, 502);
+    assert_eq!(
+        calls(&metrics, "slow", "request", "timeout").as_deref(),
+        Some("1")
+    );
+    assert!(
+        elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(620),
+        "expected shared ~400ms deadline, got {elapsed:?}"
+    );
+}
+
+#[test]
+fn looping_hook_is_still_interrupted_during_runtime_shutdown() {
+    let looping = ModuleFile::new(&module(1, &[], Some("(loop br 0) (i64.const 0)"), None));
+    let mut plugin = config("looping", &looping.path, true, false);
+    plugin.fuel = 10_000_000_000;
+    plugin.timeout = Duration::from_millis(50);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let metrics = Metrics::default();
+    let plugins = load_plugins(&[plugin], &metrics);
+    let total_permits = plugins.slots().available_permits();
+
+    runtime.block_on(async {
+        let running = Arc::clone(&plugins);
+        tokio::spawn(async move {
+            let _ = request(&running, Operation::ChatCompletions, BODY).await;
+        });
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while plugins.slots().available_permits() == total_permits {
+            assert!(Instant::now() < wait_until, "hook never acquired a slot");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    });
+
+    // Drop Plugins and shut down the Tokio runtime while the blocking Wasm
+    // call is still running; the dedicated OS epoch ticker must still fire.
+    drop(plugins);
+    let started = Instant::now();
+    drop(runtime);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "runtime shutdown waited {:?} for looping hook",
+        started.elapsed()
+    );
+}

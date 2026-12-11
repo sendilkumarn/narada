@@ -478,3 +478,89 @@ async fn logs_hold_neither_the_credential_nor_static_header_values() {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
 }
+
+#[tokio::test]
+async fn swappable_catalog_mounts_messages_for_custom_anthropic_provider() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let meter = log_only_meter();
+    let breakers = BreakerSettings {
+        failure_threshold: 5,
+        cooldown: Duration::from_secs(30),
+    };
+    let empty = Snapshot::from_parts(
+        crate::catalog::Catalog::default(),
+        KeyStore::default(),
+        AliasTable::new(Vec::<(String, Vec<DeploymentSpec>)>::new(), breakers),
+        PriceTable::default(),
+        Arc::new(Limiter::new(Vec::new())),
+    );
+    let live = Live::swappable(empty);
+    let inference = Inference::from_live(
+        GatewayKeys::new([GATEWAY_KEY]),
+        vec![upstream(relay(), address, Auth::Bearer, &[])],
+        live.clone(),
+        meter.sink.clone(),
+        InferenceSettings {
+            default_max_tokens: 123,
+            max_attempts: 2,
+            default_output_tokens: DEFAULT_OUTPUT_TOKENS,
+        },
+        Arc::clone(&meter.metrics),
+    );
+    let gateway = routes::router(Readiness::default(), 4096, Some(inference), &meter.metrics);
+
+    // Before any alias exists, /v1/messages is mounted (400 model_not_supported,
+    // not 404 not_found).
+    let response = gateway
+        .clone()
+        .oneshot(
+            authorized_request(Provider::Anthropic, "", false)
+                .body(Body::from(alias_messages().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_error(response, Provider::Anthropic, GatewayError::ModelNotOnRoute).await;
+
+    // Swapping in an alias for the custom Anthropic provider routes through /v1/messages.
+    let updated = Snapshot::from_parts(
+        crate::catalog::Catalog::default(),
+        KeyStore::default(),
+        AliasTable::new(
+            vec![(
+                ALIAS.to_owned(),
+                vec![DeploymentSpec {
+                    provider: relay(),
+                    model: UPSTREAM_MODEL.to_owned(),
+                    priority: 0,
+                    weight: 1,
+                    tags: Vec::new(),
+                }],
+            )],
+            breakers,
+        ),
+        PriceTable::default(),
+        Arc::new(Limiter::new(Vec::new())),
+    );
+    live.swap(Arc::new(updated));
+
+    let request = authorized_request(Provider::Anthropic, "", false)
+        .header("anthropic-version", "2023-06-01")
+        .body(Body::from(alias_messages().to_string()))
+        .unwrap();
+    let (response, (request_line, _headers, upload)) = timeout(DEADLINE, async {
+        tokio::join!(
+            gateway.oneshot(request),
+            respond(&listener, "request-id", 200, ANTHROPIC_JSON)
+        )
+    })
+    .await
+    .unwrap();
+    let response = response.unwrap();
+    assert_eq!(request_line, "POST /v1/messages HTTP/1.1");
+    assert_eq!(upload["model"], UPSTREAM_MODEL);
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, ANTHROPIC_JSON.as_bytes());
+}

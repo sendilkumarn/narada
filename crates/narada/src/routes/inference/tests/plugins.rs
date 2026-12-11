@@ -323,3 +323,271 @@ async fn routed_response_hooks_see_only_the_returned_attempt() {
         );
     }
 }
+
+struct UsageCapture {
+    dir: std::path::PathBuf,
+    writer: Option<crate::metering::sink::UsageWriter>,
+    meter: Arc<Meter>,
+}
+
+impl UsageCapture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("narada-plugin-usage-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let (sink, writer) =
+            crate::metering::sink::UsageSink::with_file(crate::metering::sink::FileSettings {
+                path: dir.join("usage.jsonl"),
+                max_bytes: 1 << 20,
+                max_files: 1,
+                queue_capacity: 64,
+            })
+            .unwrap();
+        Self {
+            dir,
+            writer: Some(writer),
+            meter: Arc::new(Meter {
+                prices: Arc::new(PriceTable::default()),
+                sink,
+                metrics: Arc::default(),
+            }),
+        }
+    }
+
+    async fn events(&mut self) -> Vec<Value> {
+        if let Some(writer) = self.writer.take() {
+            writer
+                .shutdown(tokio::time::Instant::now() + DEADLINE)
+                .await;
+        }
+        std::fs::read_to_string(self.dir.join("usage.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for UsageCapture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const VIRTUAL_KEY: &str = "placeholder-plugin-virtual-key";
+
+fn limited_plugin_app(
+    provider: Provider,
+    address: SocketAddr,
+    plugins: Arc<Plugins>,
+    meter: Arc<Meter>,
+    header_timeout: Duration,
+) -> Router {
+    let key = crate::access::keys::VirtualKey {
+        id: "key-a".to_owned(),
+        organization: "acme".to_owned(),
+        team: "search".to_owned(),
+        digest: crate::access::keys::digest(VIRTUAL_KEY.as_bytes()),
+        expires_at: None,
+        disabled: false,
+        policy: crate::access::policy::Policy::new(
+            (0..3)
+                .map(|_| crate::access::policy::Rules::default())
+                .collect(),
+        ),
+    };
+    let limiter = Arc::new(Limiter::new(vec![(
+        crate::limits::Scope::Key(Arc::from("key-a")),
+        crate::limits::Limits {
+            max_concurrent_requests: Some(1),
+            ..crate::limits::Limits::default()
+        },
+    )]));
+    routes::router(
+        Readiness::default(),
+        4096,
+        Some(
+            Inference::new(
+                GatewayKeys::new([GATEWAY_KEY]),
+                KeyStore::new(vec![key]),
+                upstreams(&[(provider, address)], header_timeout),
+                123,
+                AliasTable::new(Vec::<(String, AliasSpec)>::new(), breakers()),
+                2,
+                meter,
+            )
+            .with_limits(limiter, 100)
+            .with_plugins(Some(plugins)),
+        ),
+        &Arc::default(),
+    )
+}
+
+fn virtual_request(provider: Provider) -> Request {
+    Request::post(path(provider))
+        .header(header::AUTHORIZATION, format!("Bearer {VIRTUAL_KEY}"))
+        .body(Body::from(chat_request(false).to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn response_hook_buffering_times_out_and_releases_limits_with_incomplete_usage() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_file, plugins, _) = plugins(None, Some(ALLOW));
+    let mut usage = UsageCapture::new();
+    let gateway = limited_plugin_app(
+        Provider::OpenAi,
+        upstream.local_addr().unwrap(),
+        plugins,
+        Arc::clone(&usage.meter),
+        Duration::from_millis(120),
+    );
+
+    // Send 200 JSON headers and stall mid-body so response buffering hits the
+    // timeout bound rather than waiting indefinitely.
+    let (response, stalled_stream) = timeout(DEADLINE, async {
+        tokio::join!(
+            gateway.clone().oneshot(virtual_request(Provider::OpenAi)),
+            async {
+                let (mut stream, head) = accept_request(&upstream).await;
+                read_upload(&mut stream, &parse_headers(&head)).await;
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                          Content-Length: 100\r\n\r\n{\"partial\":",
+                    )
+                    .await
+                    .unwrap();
+                stream
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let response = response.unwrap();
+    assert_error(response, Provider::OpenAi, GatewayError::UpstreamTimeout).await;
+    drop(stalled_stream);
+
+    // The single concurrency slot was released, so a follow-up request succeeds.
+    let (followup, _) = timeout(DEADLINE, async {
+        tokio::join!(
+            gateway.oneshot(virtual_request(Provider::OpenAi)),
+            upstream_exchange(&upstream, "application/json", r#"{"id":"ok"}"#)
+        )
+    })
+    .await
+    .unwrap();
+    let followup = followup.unwrap();
+    assert_eq!(followup.status(), StatusCode::OK);
+    let _ = to_bytes(followup.into_body(), 4096).await.unwrap();
+
+    let events = usage.events().await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["status"], 200);
+    assert_eq!(events[0]["outcome"], "incomplete");
+    assert_eq!(events[1]["status"], 200);
+    assert_eq!(events[1]["outcome"], "completed");
+}
+
+#[tokio::test]
+async fn cancelling_response_buffering_or_hooks_records_incomplete_usage_and_releases_limits() {
+    for cancel_during_hook in [false, true] {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let looping_file;
+        let allow_file;
+        let plugins = if cancel_during_hook {
+            looping_file =
+                ModuleFile::new(&module(1, &[], None, Some("(loop br 0) (i64.const 0)")));
+            let mut plugin = config("slow-response", &looping_file.path, false, true);
+            plugin.fuel = 10_000_000_000;
+            plugin.timeout = Duration::from_millis(500);
+            load_plugins(&[plugin], &Metrics::default())
+        } else {
+            let (file, loaded, _) = plugins(None, Some(ALLOW));
+            allow_file = file;
+            let _ = &allow_file;
+            loaded
+        };
+        let mut usage = UsageCapture::new();
+        let gateway = limited_plugin_app(
+            Provider::OpenAi,
+            upstream.local_addr().unwrap(),
+            plugins,
+            Arc::clone(&usage.meter),
+            DEADLINE,
+        );
+
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, head) = accept_request(&upstream).await;
+            read_upload(&mut stream, &parse_headers(&head)).await;
+            if cancel_during_hook {
+                let body = r#"{"id":"upstream"}"#;
+                stream
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                          Content-Length: 100\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let _ = sent_tx.send(());
+            (upstream, stream)
+        });
+
+        let request_task = tokio::spawn(gateway.clone().oneshot(virtual_request(Provider::OpenAi)));
+        sent_rx.await.unwrap();
+        // Give the handler a moment to enter response buffering or hook execution,
+        // then cancel it.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        request_task.abort();
+        let _ = request_task.await;
+
+        let (upstream, stalled_stream) = upstream_task.await.unwrap();
+        drop(stalled_stream);
+
+        // Concurrency limit of 1 must be released immediately after cancellation.
+        let (followup, _) = timeout(DEADLINE, async {
+            tokio::join!(
+                gateway.oneshot(virtual_request(Provider::OpenAi)),
+                upstream_exchange(&upstream, "application/json", r#"{"id":"after-cancel"}"#)
+            )
+        })
+        .await
+        .unwrap();
+        let followup = followup.unwrap();
+        if cancel_during_hook {
+            // The looping response hook itself times out (502) on the follow-up,
+            // proving it was admitted (not 429 concurrency_limited).
+            assert_eq!(followup.status(), StatusCode::BAD_GATEWAY);
+        } else {
+            assert_eq!(followup.status(), StatusCode::OK);
+        }
+        let _ = to_bytes(followup.into_body(), 4096).await.unwrap();
+
+        let events = usage.events().await;
+        assert_eq!(
+            events.len(),
+            2,
+            "cancel_during_hook={cancel_during_hook}: {events:?}"
+        );
+        assert_eq!(events[0]["status"], 200);
+        assert_eq!(events[0]["outcome"], "incomplete");
+        assert_eq!(events[1]["status"], 200);
+        assert_eq!(events[1]["outcome"], "completed");
+    }
+}

@@ -74,6 +74,12 @@ impl Transport {
         })
     }
 
+    /// The configured response-header timeout, also used to bound buffering
+    /// when response hooks inspect a JSON body.
+    pub(crate) fn response_header_timeout(&self) -> Duration {
+        self.response_header_timeout
+    }
+
     /// Sends the request and waits for response headers at most
     /// `response_header_timeout`. The response body is returned unbuffered.
     pub(crate) async fn send(

@@ -745,7 +745,11 @@
     const editorSlot = h('div');
 
     function deploymentRow(deployment, rows) {
-      const provider = select(PROVIDERS, deployment.provider || 'openai');
+      const currentProvider = deployment.provider || 'openai';
+      const providerOptions = PROVIDERS.includes(currentProvider)
+        ? PROVIDERS
+        : PROVIDERS.concat([currentProvider]);
+      const provider = select(providerOptions, currentProvider);
       const model = textInput(deployment.model, { required: true });
       const priority = textInput(deployment.priority === undefined ? 0 : deployment.priority, { inputMode: 'numeric' });
       const weight = textInput(deployment.weight === undefined ? 1 : deployment.weight, { inputMode: 'numeric' });
