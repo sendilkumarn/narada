@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn timestamps_format_as_rfc3339_utc() {
-        for (time, millis, seconds) in [
+        for (time, millis, version) in [
             (
                 UNIX_EPOCH,
                 "1970-01-01T00:00:00.000Z",
@@ -353,13 +353,18 @@ mod tests {
             (
                 at(DECEMBER_10, 123),
                 "2026-12-10T12:00:00.123Z",
-                "2026-12-10T12:00:00Z",
+                "2026-12-10T12:00:00.123Z",
+            ),
+            (
+                at(DECEMBER_10, 500),
+                "2026-12-10T12:00:00.500Z",
+                "2026-12-10T12:00:00.5Z",
             ),
             // 2024-02-29T23:59:59.999Z, a leap day.
             (
                 at(1_709_251_199, 999),
                 "2024-02-29T23:59:59.999Z",
-                "2024-02-29T23:59:59Z",
+                "2024-02-29T23:59:59.999Z",
             ),
             // 2000-02-29 (a 400-year leap day) and the following day.
             (
@@ -390,7 +395,7 @@ mod tests {
             ),
         ] {
             assert_eq!(rfc3339_millis(time), millis);
-            assert_eq!(rfc3339_seconds(time), seconds);
+            assert_eq!(rfc3339_seconds(time), version);
         }
     }
 
@@ -398,9 +403,10 @@ mod tests {
     fn sub_millisecond_precision_is_truncated() {
         let time = at(DECEMBER_10, 0) + Duration::from_nanos(123_999_999);
         assert_eq!(rfc3339_millis(time), "2026-12-10T12:00:00.123Z");
+        assert_eq!(rfc3339_seconds(time), "2026-12-10T12:00:00.123999999Z");
         let time = at(DECEMBER_10, 0) + Duration::from_nanos(999_999_999);
         assert_eq!(rfc3339_millis(time), "2026-12-10T12:00:00.999Z");
-        assert_eq!(rfc3339_seconds(time), "2026-12-10T12:00:00Z");
+        assert_eq!(rfc3339_seconds(time), "2026-12-10T12:00:00.999999999Z");
     }
 
     fn logged_events(log: &LogBuffer) -> Vec<Value> {
