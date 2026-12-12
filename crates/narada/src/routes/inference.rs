@@ -918,7 +918,7 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::{
         io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::{TcpListener, TcpSocket, TcpStream},
+        net::{TcpListener, TcpStream},
         sync::{Notify, oneshot},
         time::timeout,
     };
@@ -1385,9 +1385,10 @@ mod tests {
     }
 
     async fn refused_connection(provider: Provider) -> Response {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        app(provider, socket.local_addr().unwrap(), 1024, DEADLINE)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        app(provider, addr, 1024, DEADLINE)
             .oneshot(request(provider, Body::empty()))
             .await
             .unwrap()
@@ -2423,9 +2424,10 @@ mod tests {
                 assert_eq!(upload["messages"][1]["content"][0]["input"]["city"], "arguments-sentinel");
                 assert_eq!(json_response(response).await["error"]["message"], "upstream-error-sentinel");
 
-                let socket = TcpSocket::new_v4().unwrap();
-                socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-                let gateway = app(Provider::Anthropic, socket.local_addr().unwrap(), 4096, DEADLINE);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                drop(listener);
+                let gateway = app(Provider::Anthropic, addr, 4096, DEADLINE);
                 let failure = gateway.oneshot(request(Provider::OpenAi, chat_request(false).to_string())).await.unwrap();
                 let failure_id = failure.headers()[REQUEST_ID_HEADER].to_str().unwrap().to_owned();
                 assert_error(failure, Provider::OpenAi, GatewayError::UpstreamUnavailable).await;

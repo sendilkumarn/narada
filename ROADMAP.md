@@ -72,7 +72,7 @@ of version 0.1.0.
 - Cluster-wide rate, concurrency, budget, and quota enforcement
 - Horizontal scaling and high availability (node registry, readiness, deployment guide)
 
-## Milestone 12 — Extensibility (implemented, in review)
+## Milestone 12 — Extensibility (implemented)
 
 - Custom OpenAI- and Anthropic-compatible providers from configuration
 - Routing strategies, deployment tags, and tenant and header routing rules
