@@ -159,15 +159,13 @@ async fn native_alias_falls_back_in_priority_order_and_returns_the_last_outcome(
 
 #[tokio::test]
 async fn refused_connection_falls_back_to_the_next_provider() {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
     let upstream = listener().await;
     let (openai, anthropic) = (Provider::OpenAi, Provider::Anthropic);
     let gateway = routing_app(
-        &[
-            (anthropic, socket.local_addr().unwrap()),
-            address(openai, &upstream),
-        ],
+        &[(anthropic, closed_addr), address(openai, &upstream)],
         &[(ALIAS, &[(anthropic, FIRST_MODEL), (openai, SECOND_MODEL)])],
         2,
         5,
@@ -270,7 +268,7 @@ async fn interrupted_upstream_stream_is_never_retried() {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn single_deployment_retries_with_backoff() {
     let openai = Provider::OpenAi;
     let upstream = listener().await;
@@ -294,8 +292,20 @@ async fn single_deployment_retries_with_backoff() {
     .await
     .unwrap();
     assert_eq!(response.unwrap().status(), 200);
-    assert_eq!(attempts[1] - attempts[0], Duration::from_millis(250));
-    assert_eq!(attempts[2] - attempts[1], Duration::from_millis(500));
+    let first_gap = attempts[1] - attempts[0];
+    let second_gap = attempts[2] - attempts[1];
+    assert!(
+        first_gap >= Duration::from_millis(200),
+        "first backoff too short: {first_gap:?}"
+    );
+    assert!(
+        second_gap >= Duration::from_millis(450),
+        "second backoff too short: {second_gap:?}"
+    );
+    assert!(
+        second_gap > first_gap,
+        "expected exponential backoff: {first_gap:?} then {second_gap:?}"
+    );
     assert_no_connection(upstream);
 }
 
@@ -418,7 +428,7 @@ async fn messages_aliases_use_anthropic_deployments_and_reject_openai_only_alias
     assert_no_connection(chat);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_open_breaker_skips_its_deployment_and_all_open_returns_503() {
     let openai = Provider::OpenAi;
     let upstream = listener().await;

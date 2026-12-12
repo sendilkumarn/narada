@@ -117,7 +117,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpSocket, TcpStream},
+        net::{TcpListener, TcpStream},
         sync::Notify,
         time::timeout,
     };
@@ -258,11 +258,12 @@ mod tests {
 
     #[tokio::test]
     async fn connection_refused_maps_to_connect_error() {
-        // A bound socket that never listens refuses connections, and keeps
-        // the port reserved so a parallel test cannot bind it.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap();
+        // Bind and close an ephemeral port so connect() immediately receives
+        // ECONNREFUSED on both Linux and macOS (on macOS, a bound non-listening
+        // TCP socket drops SYNs until connect_timeout expires).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
 
         let transport = Transport::new(&test_settings()).unwrap();
         let err = timeout(
