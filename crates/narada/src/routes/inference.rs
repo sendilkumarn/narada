@@ -24,7 +24,7 @@ use axum::{
     http::{HeaderMap, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use http_body_util::LengthLimitError;
 use hyper::body::{Frame, SizeHint};
@@ -323,8 +323,53 @@ impl Inference {
             };
             app = app.merge(router);
         }
+        let models_route = get(list_models)
+            .route_layer(middleware::from_fn_with_state(
+                GatewayAuth::any_route(
+                    inference.authenticator.clone(),
+                    CredentialHeaders::Bearer,
+                    Arc::clone(&inference.metrics),
+                ),
+                require_gateway_key,
+            ))
+            .route_layer(middleware::from_fn_with_state(
+                inference.live.clone(),
+                with_snapshot,
+            ));
+        app = app.merge(
+            Router::new()
+                .route("/v1/models", models_route)
+                .method_not_allowed_fallback(|| async { GatewayError::MethodNotAllowed }),
+        );
         app
     }
+}
+
+/// Lists configured model aliases visible to the authenticated principal in
+/// the OpenAI `/v1/models` format.
+async fn list_models(
+    Extension(snapshot): Extension<Arc<Snapshot>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let data: Vec<serde_json::Value> = snapshot
+        .aliases()
+        .names()
+        .into_iter()
+        .filter(|name| principal.policy().allows_model(Some(name)))
+        .map(|id| {
+            serde_json::json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "narada",
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!({
+        "object": "list",
+        "data": data,
+    }))
+    .into_response()
 }
 
 /// Carries the current snapshot as a request extension.
@@ -1642,7 +1687,7 @@ mod tests {
                     .unwrap();
                 assert_error(response, policy, GatewayError::MethodNotAllowed).await;
             }
-            let mut absent = vec!["/v1/messages/count_tokens", "/v1/models"];
+            let mut absent = vec!["/v1/messages/count_tokens", "/v1/embeddings"];
             if provider == Provider::OpenAi {
                 absent.push(path(Provider::Anthropic));
             }
@@ -2487,5 +2532,137 @@ mod tests {
         assert_eq!(translated[1]["error"], "upstream_unavailable");
         assert!(!text.contains("sentinel"), "{text}");
         assert!(!text.contains("127.0.0.1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn models_endpoint_lists_aliases_filtered_by_principal_allowlist() {
+        use crate::{
+            access::{
+                keys::{VirtualKey, digest},
+                policy::{ModelPattern, Policy, Rules},
+            },
+            routing::plan::DeploymentSpec,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let restricted_token = "placeholder-restricted-models-key";
+        let key = VirtualKey {
+            id: "restricted".to_owned(),
+            organization: "acme".to_owned(),
+            team: "search".to_owned(),
+            digest: digest(restricted_token.as_bytes()),
+            expires_at: None,
+            disabled: false,
+            policy: Policy::new(vec![Rules {
+                routes: None,
+                models: Some(vec![ModelPattern::parse("fast*").unwrap()]),
+            }]),
+        };
+        let aliases = AliasTable::new(
+            vec![
+                (
+                    "smart".to_owned(),
+                    vec![DeploymentSpec {
+                        provider: Provider::OpenAi,
+                        model: "gpt-5".to_owned(),
+                        priority: 0,
+                        weight: 1,
+                        tags: Vec::new(),
+                    }],
+                ),
+                (
+                    "fast-mini".to_owned(),
+                    vec![DeploymentSpec {
+                        provider: Provider::OpenAi,
+                        model: "gpt-5-mini".to_owned(),
+                        priority: 0,
+                        weight: 1,
+                        tags: Vec::new(),
+                    }],
+                ),
+            ],
+            BreakerSettings {
+                failure_threshold: 5,
+                cooldown: Duration::from_secs(30),
+            },
+        );
+        let gateway = routes::router(
+            Readiness::default(),
+            4096,
+            Some(Inference::new(
+                GatewayKeys::new([GATEWAY_KEY]),
+                KeyStore::new(vec![key]),
+                upstreams(&[(Provider::OpenAi, addr)], DEADLINE),
+                123,
+                aliases,
+                2,
+                log_only_meter(),
+            )),
+            &Arc::default(),
+        );
+
+        // Unauthenticated requests are rejected with 401.
+        let unauth = gateway
+            .clone()
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_error(unauth, Provider::OpenAi, GatewayError::Unauthorized).await;
+
+        // Wrong HTTP method returns 405.
+        let wrong_method = gateway
+            .clone()
+            .oneshot(
+                Request::post("/v1/models")
+                    .header(header::AUTHORIZATION, format!("Bearer {GATEWAY_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Static key sees every configured alias in sorted order.
+        let all = gateway
+            .clone()
+            .oneshot(
+                Request::get("/v1/models")
+                    .header(header::AUTHORIZATION, format!("Bearer {GATEWAY_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.status(), StatusCode::OK);
+        let all_json = json_response(all).await;
+        assert_eq!(all_json["object"], "list");
+        let ids: Vec<&str> = all_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["fast-mini", "smart"]);
+
+        // Virtual key with allowlist sees only matching aliases.
+        let filtered = gateway
+            .oneshot(
+                Request::get("/v1/models")
+                    .header(header::AUTHORIZATION, format!("Bearer {restricted_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let filtered_json = json_response(filtered).await;
+        let ids: Vec<&str> = filtered_json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["fast-mini"]);
     }
 }

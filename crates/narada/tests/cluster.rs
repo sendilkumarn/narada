@@ -573,3 +573,88 @@ fn two_nodes_share_the_catalog_and_see_each_other() {
     }
     assert!(!log.contains(&schema.base), "{log}");
 }
+
+#[test]
+fn node_crash_recovers_cluster_registration_and_rejoin_after_ttl() {
+    let Some(schema) = Schema::create() else {
+        return;
+    };
+    let url = schema.url();
+    let spawn_node = |id: &'static str| {
+        let mut node = Node::spawn(&[
+            ("NARADA_STORAGE_POSTGRES_URL", url.as_str()),
+            ("NARADA_STORAGE_POSTGRES_TLS", "disable"),
+            ("NARADA_CLUSTER_NODE_ID", id),
+            ("NARADA_CLUSTER_HEARTBEAT_SECONDS", "1"),
+            ("NARADA_CLUSTER_NODE_TTL_SECONDS", "3"),
+            ("NARADA_CLUSTER_CATALOG_POLL_SECONDS", "1"),
+        ]);
+        node.wait_for_line(|line| line.contains("Admin listener bound"))
+            .unwrap_or_else(|| panic!("node {id} did not start:\n{}", node.log.join("\n")));
+        node
+    };
+
+    let mut a = spawn_node("node-a");
+    let b = spawn_node("node-b");
+    eventually(|| {
+        b.status()["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.len() == 2)
+    });
+
+    // Simulate an abrupt crash (SIGKILL) of node-a with no graceful deregistration.
+    a.child.kill().expect("kill node-a");
+    let _ = a.child.wait();
+    drop(a);
+
+    // Peer node-b stays ready and continues serving admin writes.
+    assert_eq!(b.request(b.address, "GET", "/ready", None).0, 200);
+    let (status, body) = b.admin(
+        "POST",
+        "/admin/v1/organizations",
+        Some(r#"{"id":"after-crash"}"#),
+    );
+    assert_eq!(status, 201, "{body}");
+
+    // Once node-a's TTL lapses, node-b drops it from live nodes.
+    eventually(|| {
+        let nodes: Vec<String> = b.status()["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n["id"].as_str().map(str::to_owned))
+            .collect();
+        nodes == ["node-b"]
+    });
+
+    // A replacement process with the same node_id can now reclaim registration,
+    // become ready, and immediately see the catalog written during the outage.
+    let replacement = spawn_node("node-a");
+    assert_eq!(
+        replacement
+            .request(replacement.address, "GET", "/ready", None)
+            .0,
+        200
+    );
+    assert_eq!(
+        replacement
+            .admin("GET", "/admin/v1/organizations/after-crash", None)
+            .0,
+        200
+    );
+    eventually(|| {
+        b.status()["nodes"]
+            .as_array()
+            .is_some_and(|nodes| nodes.len() == 2)
+    });
+
+    let (rep_ok, rep_log) = replacement.stop();
+    let (b_ok, b_log) = b.stop();
+    assert!(
+        rep_ok && b_ok,
+        "{}\n{}",
+        rep_log.join("\n"),
+        b_log.join("\n")
+    );
+    assert!(schema.query("SELECT 1 FROM cluster_nodes").is_empty());
+}

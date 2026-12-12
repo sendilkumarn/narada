@@ -131,7 +131,7 @@ pub(crate) enum CredentialHeaders {
 pub(crate) struct GatewayAuth {
     authenticator: Authenticator,
     accepted: CredentialHeaders,
-    operation: Operation,
+    operation: Option<Operation>,
     metrics: Arc<Metrics>,
 }
 
@@ -145,7 +145,22 @@ impl GatewayAuth {
         Self {
             authenticator,
             accepted,
-            operation,
+            operation: Some(operation),
+            metrics,
+        }
+    }
+
+    /// Authenticates any valid gateway key without requiring a specific
+    /// inference route permission (used by `GET /v1/models`).
+    pub(crate) fn any_route(
+        authenticator: Authenticator,
+        accepted: CredentialHeaders,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            authenticator,
+            accepted,
+            operation: None,
             metrics,
         }
     }
@@ -175,7 +190,10 @@ pub(crate) async fn require_gateway_key(
         return GatewayError::Unauthorized.into_response();
     };
 
-    let mut response = if principal.policy().allows_route(auth.operation) {
+    let route_allowed = auth
+        .operation
+        .is_none_or(|operation| principal.policy().allows_route(operation));
+    let mut response = if route_allowed {
         request.headers_mut().remove(header::AUTHORIZATION);
         request.headers_mut().remove(&X_API_KEY);
         request.extensions_mut().insert(principal.clone());
