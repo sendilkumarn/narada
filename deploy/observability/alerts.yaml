@@ -1,0 +1,92 @@
+groups:
+  - name: narada.gateway
+    rules:
+      - alert: NaradaHigh5xxRate
+        expr: |
+          (
+            sum(rate(narada_http_requests_total{listener="inference",status_class="5xx"}[5m]))
+            /
+            clamp_min(sum(rate(narada_http_requests_total{listener="inference"}[5m])), 1e-6)
+          ) > 0.05
+          and sum(rate(narada_http_requests_total{listener="inference"}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Narada inference 5xx error rate above 5%"
+          description: "Inference 5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: NaradaUpstreamCircuitBreakerOpen
+        expr: max by (provider) (narada_circuit_breakers_open) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Narada circuit breaker open for {{ $labels.provider }}"
+          description: "{{ $value }} deployment circuit breaker(s) open for provider {{ $labels.provider }}."
+
+      - alert: NaradaStorageErrors
+        expr: sum by (backend, operation) (increase(narada_storage_errors_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Narada storage errors on {{ $labels.backend }} ({{ $labels.operation }})"
+          description: "Storage operation {{ $labels.operation }} on {{ $labels.backend }} recorded {{ $value }} errors in the last 5 minutes."
+
+      - alert: NaradaClusterLimitClaimErrors
+        expr: sum by (kind) (increase(narada_limit_claims_total{result="error"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Narada cluster limit store errors ({{ $labels.kind }})"
+          description: "Limit claims for {{ $labels.kind }} are failing closed (503 limits_unavailable)."
+
+      - alert: NaradaClusterNodesDegraded
+        expr: min(narada_cluster_nodes) < 2 and max(narada_cluster_nodes) > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Narada cluster has fewer than 2 live nodes"
+          description: "Cluster node count reported by heartbeat is {{ $value }}."
+
+      - alert: NaradaUsageEventsDropped
+        expr: sum by (sink) (increase(narada_usage_events_dropped_total[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Narada dropping usage events on {{ $labels.sink }} sink"
+          description: "{{ $value }} usage events were dropped from the {{ $labels.sink }} queue in 5 minutes."
+
+      - alert: NaradaWebhookEventsDropped
+        expr: sum by (webhook) (increase(narada_webhook_events_dropped_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Narada dropping webhook events for {{ $labels.webhook }}"
+          description: "{{ $value }} webhook events dropped for {{ $labels.webhook }} in 5 minutes."
+
+      - alert: NaradaPluginFailures
+        expr: |
+          sum by (plugin, hook, result) (
+            increase(narada_plugin_calls_total{result!~"allow|deny|replace"}[5m])
+          ) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Narada Wasm plugin {{ $labels.plugin }} failing ({{ $labels.result }})"
+          description: "Plugin {{ $labels.plugin }} ({{ $labels.hook }} hook) reported {{ $value }} {{ $labels.result }} failures in 5 minutes."
+
+      - alert: NaradaAdminAuthFailureSpike
+        expr: sum(increase(narada_auth_failures_total{listener="admin"}[5m])) > 20
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated admin authentication failures"
+          description: "{{ $value }} failed admin authentication attempts in 5 minutes."

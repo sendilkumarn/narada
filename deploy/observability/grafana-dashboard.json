@@ -1,0 +1,176 @@
+{
+  "title": "Narada AI Gateway",
+  "uid": "narada-gateway-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "tags": ["narada", "ai-gateway"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Inference Requests / s by Status Class",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status_class) (rate(narada_http_requests_total{listener=\"inference\"}[1m]))",
+          "legendFormat": "{{status_class}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Inference Request Latency (p50 / p95 / p99)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(narada_http_request_duration_seconds_bucket{listener=\"inference\"}[5m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(narada_http_request_duration_seconds_bucket{listener=\"inference\"}[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(narada_http_request_duration_seconds_bucket{listener=\"inference\"}[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "In-Flight Requests by Listener",
+      "gridPos": { "x": 0, "y": 8, "w": 8, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (listener) (narada_http_requests_in_flight)",
+          "legendFormat": "{{listener}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Upstream Attempts / s by Provider & Result",
+      "gridPos": { "x": 8, "y": 8, "w": 8, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, result) (rate(narada_upstream_attempts_total[1m]))",
+          "legendFormat": "{{provider}} {{result}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Upstream TTFB p95 (s) by Provider",
+      "gridPos": { "x": 16, "y": 8, "w": 8, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (provider, le) (rate(narada_upstream_response_header_seconds_bucket[5m])))",
+          "legendFormat": "{{provider}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Tokens / s by Provider & Kind",
+      "gridPos": { "x": 0, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, kind) (rate(narada_tokens_total[5m]))",
+          "legendFormat": "{{provider}} {{kind}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Metered Cost (USD / hour) by Provider",
+      "gridPos": { "x": 12, "y": 15, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider) (rate(narada_cost_usd_total[5m])) * 3600",
+          "legendFormat": "{{provider}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Limit Rejections & Policy Denials",
+      "gridPos": { "x": 0, "y": 22, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (level, limit) (rate(narada_limit_rejections_total[5m]))",
+          "legendFormat": "limit {{level}}/{{limit}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (reason) (rate(narada_permission_denials_total[5m]))",
+          "legendFormat": "denied {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Cluster, Storage, Circuit Breakers & Sinks",
+      "gridPos": { "x": 12, "y": 22, "w": 12, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(narada_cluster_nodes)",
+          "legendFormat": "cluster nodes"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (provider) (narada_circuit_breakers_open)",
+          "legendFormat": "open breakers {{provider}}"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (operation) (rate(narada_storage_errors_total[5m]))",
+          "legendFormat": "storage err {{operation}}"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (sink) (rate(narada_usage_events_dropped_total[5m]))",
+          "legendFormat": "usage drop {{sink}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Webhooks & Wasm Plugins",
+      "gridPos": { "x": 0, "y": 29, "w": 24, "h": 7 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (webhook, result) (rate(narada_webhook_deliveries_total[5m]))",
+          "legendFormat": "webhook {{webhook}} {{result}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (plugin, hook, result) (rate(narada_plugin_calls_total[5m]))",
+          "legendFormat": "plugin {{plugin}} {{hook}} {{result}}"
+        }
+      ]
+    }
+  ]
+}
