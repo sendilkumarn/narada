@@ -43,7 +43,7 @@ use crate::{
         entity,
         spec::{KeyPatch, KeySpec, LevelPatch, ModelSpec, OrganizationSpec, PricingSpec, TeamSpec},
     },
-    config::{AdminKey, ProviderEnablement},
+    config::{AdminKey, AdminRole, ProviderEnablement},
     observability::metrics::{Metrics, ReloadTrigger},
     providers::{capabilities::Provider, registry::Registry},
     storage::{
@@ -95,7 +95,7 @@ fn conflict(message: &'static str) -> ControlError {
 
 /// The admin keys, indexed by digest. `Debug` is not implemented.
 pub(crate) struct AdminKeys {
-    keys: HashMap<Digest, Arc<str>>,
+    keys: HashMap<Digest, (Arc<str>, AdminRole)>,
 }
 
 impl AdminKeys {
@@ -103,28 +103,40 @@ impl AdminKeys {
         Self {
             keys: keys
                 .iter()
-                .map(|key| (*key.digest(), Arc::from(key.id())))
+                .map(|key| (*key.digest(), (Arc::from(key.id()), key.role())))
                 .collect(),
         }
     }
 
-    /// The id of the admin key whose SHA-256 equals that of `token`. Looked
-    /// up by digest, as virtual keys are, so the comparison never depends
+    /// The id and role of the admin key whose SHA-256 equals that of `token`.
+    /// Looked up by digest, as virtual keys are, so the comparison never depends
     /// on the token's contents byte by byte.
-    pub(crate) fn authenticate(&self, token: &[u8]) -> Option<Arc<str>> {
+    pub(crate) fn authenticate(&self, token: &[u8]) -> Option<(Arc<str>, AdminRole)> {
         self.keys.get(&digest(token)).cloned()
     }
 
     pub(crate) fn contains(&self, digest: &Digest) -> bool {
         self.keys.contains_key(digest)
     }
-    /// Admin keys from `(id, token)` pairs.
+
+    /// Admin keys from `(id, token)` pairs, all with full [`AdminRole::Admin`].
     #[cfg(test)]
     pub(crate) fn from_tokens(keys: &[(&str, &str)]) -> Self {
         Self {
             keys: keys
                 .iter()
-                .map(|(id, token)| (digest(token.as_bytes()), Arc::from(*id)))
+                .map(|(id, token)| (digest(token.as_bytes()), (Arc::from(*id), AdminRole::Admin)))
+                .collect(),
+        }
+    }
+
+    /// Admin keys from `(id, token, role)` triples.
+    #[cfg(test)]
+    pub(crate) fn from_tokens_with_roles(keys: &[(&str, &str, AdminRole)]) -> Self {
+        Self {
+            keys: keys
+                .iter()
+                .map(|(id, token, role)| (digest(token.as_bytes()), (Arc::from(*id), *role)))
                 .collect(),
         }
     }

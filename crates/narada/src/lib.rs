@@ -29,6 +29,45 @@ mod robustness_tests;
 #[cfg(test)]
 mod test_logs;
 
+#[doc(hidden)]
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing {
+    use crate::{
+        metering::usage::{Format, extractor},
+        providers::capabilities::Provider,
+        translate::{anthropic, openai::request, sse::SseParser},
+    };
+
+    /// Fuzzes both JSON and SSE usage extractors across OpenAI and Anthropic formats.
+    pub fn usage_extractor(data: &[u8]) {
+        for format in [Format::OpenAiChat, Format::AnthropicMessages] {
+            for streaming in [false, true] {
+                let mut ex = extractor(format, streaming);
+                let mid = data.len() / 2;
+                ex.push(&data[..mid]);
+                ex.push(&data[mid..]);
+                let _ = ex.finish();
+            }
+        }
+    }
+
+    /// Fuzzes OpenAI-to-Anthropic request decoding/encoding and SSE framing.
+    pub fn translate_and_sse(data: &[u8]) {
+        let caps = Provider::Anthropic.capabilities();
+        let _ = request::alias_model(data);
+        let _ = request::translation_model(data);
+        if let Ok(chat) = request::decode(data, 4096, caps) {
+            let _ = anthropic::request::encode(&chat);
+        }
+        if let Ok(chat) = request::decode_alias(data, 4096, caps) {
+            let _ = anthropic::request::encode(&chat);
+        }
+        let mut parser = SseParser::new(64 * 1024);
+        let mut rest = data;
+        while let Ok(Some(_)) = parser.next_event(&mut rest) {}
+    }
+}
+
 use anyhow::{Context, Result};
 use clap::Parser;
 

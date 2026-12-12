@@ -17,6 +17,8 @@ workspace = true
 [features]
 # WebAssembly request and response hooks (Milestone 12, section 6).
 wasm = ["dep:wasmtime"]
+# Internal fuzzing entrypoints used by the standalone `fuzz/` crate.
+fuzzing = []
 
 [dependencies]
 anyhow.workspace = true

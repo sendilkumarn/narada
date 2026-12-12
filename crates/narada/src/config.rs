@@ -699,9 +699,9 @@ impl ClusterConfig {
 }
 
 const ADMIN_KEYS_ENV: &str = "NARADA_ADMIN_KEYS";
-const ADMIN_KEYS_ENV_EXPECTED: &str = "comma-separated id:sha256 pairs with unique ids of 1 to 64 \
-     characters from a-z, 0-9, '-', or '_' and unique sha256 values of 64 lowercase hexadecimal \
-     characters";
+const ADMIN_KEYS_ENV_EXPECTED: &str = "comma-separated id:sha256 or id:sha256:role entries \
+     with unique ids of 1 to 64 characters from a-z, 0-9, '-', or '_', unique sha256 values of \
+     64 lowercase hexadecimal characters, and optional role 'admin' or 'read_only'";
 
 /// The admin listener and its keys (`[admin]`).
 #[derive(Debug)]
@@ -757,11 +757,33 @@ impl AdminConfig {
     }
 }
 
-/// An admin key: its public id and the SHA-256 digest of the key.
+/// Access level of an admin API key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AdminRole {
+    /// Full read and write access to management endpoints, status, and metrics.
+    #[default]
+    Admin,
+    /// Read-only (`GET`/`HEAD`) access to status, metrics, catalog, usage, and audit.
+    ReadOnly,
+}
+
+impl AdminRole {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "admin" => Some(Self::Admin),
+            "read_only" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
+}
+
+/// An admin key: its public id, role, and the SHA-256 digest of the key.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AdminKey {
     id: String,
     digest: Digest,
+    role: AdminRole,
 }
 
 impl AdminKey {
@@ -772,6 +794,10 @@ impl AdminKey {
     pub(crate) fn digest(&self) -> &Digest {
         &self.digest
     }
+
+    pub(crate) fn role(&self) -> AdminRole {
+        self.role
+    }
 }
 
 impl fmt::Debug for AdminKey {
@@ -780,6 +806,7 @@ impl fmt::Debug for AdminKey {
         formatter
             .debug_struct("AdminKey")
             .field("id", &self.id)
+            .field("role", &self.role)
             .field("sha256", &"<redacted>")
             .finish()
     }
@@ -811,6 +838,8 @@ impl Default for FileAdminConfig {
 struct FileAdminKey {
     id: String,
     sha256: String,
+    #[serde(default)]
+    role: AdminRole,
 }
 
 impl fmt::Debug for FileAdminKey {
@@ -818,6 +847,7 @@ impl fmt::Debug for FileAdminKey {
         formatter
             .debug_struct("FileAdminKey")
             .field("id", &self.id)
+            .field("role", &self.role)
             .field("sha256", &"<redacted>")
             .finish()
     }
@@ -835,7 +865,7 @@ impl FileAdminConfig {
                     path: format!("admin.keys[{index}].{field}"),
                     expected,
                 };
-                seen.insert(&key.id, &key.sha256)
+                seen.insert(&key.id, &key.sha256, key.role)
                     .map_err(|error| match error {
                         AdminKeyError::InvalidId => invalid("id", TENANT_ID_EXPECTED),
                         AdminKeyError::DuplicateId => {
@@ -847,6 +877,7 @@ impl FileAdminConfig {
                         AdminKeyError::DuplicateSha256 => {
                             invalid("sha256", "a sha256 unique among admin keys")
                         }
+                        AdminKeyError::InvalidRole => invalid("role", "'admin' or 'read_only'"),
                     })
             })
             .collect::<Result<_, _>>()?;
@@ -865,6 +896,7 @@ enum AdminKeyError {
     DuplicateId,
     InvalidSha256,
     DuplicateSha256,
+    InvalidRole,
 }
 
 /// Validates admin keys in order, keeping their ids and hashes unique.
@@ -875,7 +907,12 @@ struct AdminKeySet {
 }
 
 impl AdminKeySet {
-    fn insert(&mut self, id: &str, sha256: &str) -> Result<AdminKey, AdminKeyError> {
+    fn insert(
+        &mut self,
+        id: &str,
+        sha256: &str,
+        role: AdminRole,
+    ) -> Result<AdminKey, AdminKeyError> {
         if !valid_tenancy_id(id, 64, false) {
             return Err(AdminKeyError::InvalidId);
         }
@@ -889,19 +926,27 @@ impl AdminKeySet {
         Ok(AdminKey {
             id: id.to_owned(),
             digest,
+            role,
         })
     }
 }
 
-/// Parses `NARADA_ADMIN_KEYS`: comma-separated `id:sha256` pairs.
+/// Parses `NARADA_ADMIN_KEYS`: comma-separated `id:sha256` or `id:sha256:role` entries.
 fn parse_admin_keys(value: &str) -> Result<Vec<AdminKey>, AdminKeyError> {
     let mut seen = AdminKeySet::default();
     value
         .split(',')
         .map(str::trim)
-        .map(|pair| {
-            let (id, sha256) = pair.split_once(':').ok_or(AdminKeyError::InvalidId)?;
-            seen.insert(id, sha256)
+        .map(|entry| {
+            let mut parts = entry.split(':');
+            let id = parts.next().ok_or(AdminKeyError::InvalidId)?;
+            let sha256 = parts.next().ok_or(AdminKeyError::InvalidId)?;
+            let role = match (parts.next(), parts.next()) {
+                (None, _) => AdminRole::Admin,
+                (Some(role), None) => AdminRole::parse(role).ok_or(AdminKeyError::InvalidRole)?,
+                (Some(_), Some(_)) => return Err(AdminKeyError::InvalidRole),
+            };
+            seen.insert(id, sha256, role)
         })
         .collect()
 }
@@ -5817,6 +5862,38 @@ mod tests {
             assert_omits_value(&error, "feedface");
             assert_omits_value(&error, "FEEDFACE");
         }
+    }
+
+    #[test]
+    fn admin_keys_parse_optional_roles_from_toml_and_env() {
+        let toml = format!(
+            "[[admin.keys]]\nid = 'ops'\nsha256 = '{}'\n\
+             [[admin.keys]]\nid = 'viewer'\nsha256 = '{}'\nrole = 'read_only'\n",
+            hash(1),
+            hash(2)
+        );
+        let config = load_file("admin-roles", &toml, no_env).unwrap();
+        assert_eq!(config.admin().keys()[0].role(), AdminRole::Admin);
+        assert_eq!(config.admin().keys()[1].role(), AdminRole::ReadOnly);
+
+        let env_val = format!(
+            "ops:{}:admin,viewer:{}:read_only,plain:{}",
+            hash(1),
+            hash(2),
+            hash(3)
+        );
+        let config =
+            Config::load_with_env(None, env_from(&[("NARADA_ADMIN_KEYS", &env_val)])).unwrap();
+        assert_eq!(config.admin().keys()[0].role(), AdminRole::Admin);
+        assert_eq!(config.admin().keys()[1].role(), AdminRole::ReadOnly);
+        assert_eq!(config.admin().keys()[2].role(), AdminRole::Admin);
+
+        let bad_toml = format!(
+            "[[admin.keys]]\nid = 'viewer'\nsha256 = '{}'\nrole = 'superuser'\n",
+            hash(1)
+        );
+        let err = load_file("admin-bad-role", &bad_toml, no_env).unwrap_err();
+        assert_omits_value(&err, "superuser");
     }
 
     #[test]

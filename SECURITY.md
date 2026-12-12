@@ -138,8 +138,11 @@ of it and restrict who can connect. Admin keys are stored only as SHA-256
 hashes and are separate from gateway keys: gateway keys are never accepted on
 the admin listener, and admin keys never authenticate inference. Use keys from
 `narada keys generate`, and rotate an admin key by editing the configuration
-and restarting. An admin key can change every tenant's keys, limits, and
-aliases, so protect it like a root credential.
+and restarting. By default an admin key (`role = "admin"`) can change every
+tenant's keys, limits, and aliases, so protect it like a root credential. For
+monitoring, billing queries, and read-only operators, assign `role = "read_only"`
+(or `:read_only` in `NARADA_ADMIN_KEYS`), which restricts the key to `GET` and
+`HEAD` requests and returns `403 permission_denied` on mutating methods.
 
 Every management change and import appends an audit row with the actor, action,
 target, and the names of changed fields. The audit log never records values,
