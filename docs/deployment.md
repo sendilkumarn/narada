@@ -31,6 +31,10 @@ This guide covers the cluster mode (Milestone 11). The specification is
 
 [`examples/distributed/`](../examples/distributed/) has a `docker-compose`
 setup with two nodes, PostgreSQL 17, and HAProxy checking `/ready`.
+For Kubernetes, Prometheus alerting, Grafana dashboards, and day-2 incident
+procedures, see [`deploy/kubernetes/`](../deploy/kubernetes/),
+[`deploy/observability/`](../deploy/observability/), and
+[docs/runbooks.md](runbooks.md).
 
 ### First start
 

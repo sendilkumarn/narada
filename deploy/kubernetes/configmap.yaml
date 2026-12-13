@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: narada-config
+data:
+  narada.toml: |
+    [server]
+    host = "0.0.0.0"
+    port = 4000
+    shutdown_timeout_seconds = 30
+    max_request_body_bytes = 1048576
+    header_read_timeout_seconds = 30
+    request_body_timeout_seconds = 60
+    max_connections = 10000
+
+    [logging]
+    level = "info"
+    format = "json"
+
+    [admin]
+    host = "0.0.0.0"
+    port = 9090
+    metrics_public = false
+
+    [storage]
+    usage_retention_days = 90
+    usage_queue_capacity = 10000
+    postgres_tls = "verify-full"
+    postgres_pool_size = 16
+    postgres_connect_timeout_seconds = 5
+
+    [cluster]
+    heartbeat_seconds = 5
+    node_ttl_seconds = 20
+    catalog_poll_seconds = 10
+    lease_fraction = 0.05
+    flush_millis = 1000

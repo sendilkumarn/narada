@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: narada
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: narada
+  ports:
+    - name: http
+      port: 4000
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: narada-admin
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: narada
+  ports:
+    - name: admin
+      port: 9090
+      targetPort: admin
+      protocol: TCP
