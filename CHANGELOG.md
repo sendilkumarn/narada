@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Narada will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Tag-triggered release workflow (`.github/workflows/release.yml`) for Linux/macOS binaries with SHA-256 checksums, multi-arch GHCR container images, and build provenance attestations.
+- Scheduled weekly security audit workflow (`.github/workflows/security.yml`) running `cargo deny` and Trivy container image scans.
+- CI verification of the example WebAssembly plugin (`examples/plugins`) including `wasm32-unknown-unknown` builds.
+- End-to-end process-level workflow integration tests (`crates/narada/tests/workflows.rs`) covering SQLite restarts, key rotation/revocation, signed webhooks, routing rules, custom Anthropic providers, and Wasm plugins.
+
+## [0.1.0] — Unreleased
+
+Initial modular-monolith AI gateway implementing Milestones 1 through 12:
+
+- **Foundation (Milestone 1):** Cargo workspace, typed TOML/environment configuration, structured JSON/text logging, `/health`, `/ready`, `/version`, graceful shutdown, and non-root Docker packaging.
+- **OpenAI & Anthropic Native Integration (Milestones 2–3):** Shared HTTP/TLS transport, connection pooling, streaming passthrough, client cancellation, gateway auth, and provider capability modeling.
+- **Protocol Translation (Milestone 4):** OpenAI Chat Completions to Anthropic Messages translation including streaming SSE events and tool calling.
+- **Routing & Resilience (Milestone 5):** Model aliases, multi-provider deployments, weighted/priority selection, bounded retries, fallbacks, and circuit breakers.
+- **Authentication & Authorization (Milestone 6):** Organizations, teams, SHA-256 virtual API keys, key expiry/disabling, and route/model allowlists.
+- **Metering (Milestone 7):** Token usage extraction (JSON and SSE), versioned model pricing, cost accounting, and rotating JSONL usage files.
+- **Policies & Budgets (Milestone 8):** Per-key/team/organization RPM, TPM, concurrency, budget, and token quota enforcement with pre-flight estimation and post-response reconciliation.
+- **Control Plane (Milestone 9):** Optional SQLite storage, Admin REST API, live snapshot swaps, persisted usage/spend across restarts, audit log, and `narada db import`/`backup` CLI commands.
+- **Operations & Hardening (Milestone 10):** Embedded admin dashboard with strict CSP, Prometheus `/metrics`, OTLP/HTTP trace export, header/body/connection limits, admin auth throttling, SDK compatibility suite, and `narada-bench`.
+- **Distributed Deployment (Milestone 11):** PostgreSQL storage backend, `LISTEN/NOTIFY` catalog propagation, node registry/heartbeats, cluster-wide fenced rate/concurrency/budget/quota enforcement, and `narada db copy`.
+- **Extensibility (Milestone 12):** Declarative custom OpenAI- and Anthropic-compatible providers, routing strategies (`least_latency`, `least_in_flight`, `cost`), deployment tags and tenant/header routing rules, sandboxed WebAssembly request/response hooks (`wasm` feature), and HMAC-signed usage/audit webhooks.
