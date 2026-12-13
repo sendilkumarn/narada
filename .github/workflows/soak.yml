@@ -1,0 +1,88 @@
+name: Nightly soak & cluster stress
+
+on:
+  schedule:
+    # Run daily at 03:00 UTC.
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench-soak:
+    name: Benchmark soak suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Build release binaries
+        run: cargo build --workspace --release --locked
+      - name: Run sustained benchmark suite
+        run: |
+          target/release/narada-bench suite \
+            --narada target/release/narada \
+            --warmup-secs 3 \
+            --duration-secs 20 \
+            --out-dir target/bench-soak
+          jq -e '(.scenarios | length > 0) and all(.scenarios[]; (.errors // 0) == 0)' target/bench-soak/report.json
+      - name: Publish summary
+        run: |
+          {
+            echo "## Narada nightly soak benchmark"
+            echo ""
+            echo "| Scenario | RPS | p50 (ms) | p99 (ms) | Errors |"
+            echo "| --- | ---: | ---: | ---: | ---: |"
+            jq -r '.scenarios[] | "| \(.name) | \(.rps // "-") | \(.latency_ms.p50 // "-") | \(.latency_ms.p99 // "-") | \(.errors // 0) |"' target/bench-soak/report.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cluster-stress:
+    name: PostgreSQL cluster stress (3 iterations)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: narada
+          POSTGRES_PASSWORD: narada-ci
+          POSTGRES_DB: narada_soak
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U narada -d narada_soak"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      NARADA_TEST_POSTGRES_URL: postgres://narada:narada-ci@127.0.0.1:5432/narada_soak
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('Cargo.lock') }}
+      - name: Run multi-node cluster integration suite 3 times
+        run: |
+          for i in 1 2 3; do
+            echo "=== Cluster stress iteration $i ==="
+            cargo test -p narada --test cluster --all-features --locked
+          done

@@ -1,0 +1,9 @@
+Narada has been deployed!
+
+1. Inference HTTP service:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "narada.fullname" . }} {{ .Values.service.httpPort }}:{{ .Values.service.httpPort }}
+
+2. Admin API, dashboard, and Prometheus /metrics:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "narada.fullname" . }} {{ .Values.service.adminPort }}:{{ .Values.service.adminPort }}
+
+Ensure the Kubernetes Secret "{{ .Values.existingSecret }}" exists in namespace "{{ .Release.Namespace }}" with your provider credentials, admin key hashes, and PostgreSQL URL (for multi-replica deployments).

@@ -141,3 +141,71 @@ fn kubernetes_configmap_toml_is_accepted_by_narada() {
         "Kubernetes configmap TOML failed validation: {stderr}"
     );
 }
+
+#[test]
+fn helm_chart_assets_and_default_config_are_valid() {
+    let chart_dir = repo_root().join("deploy/helm/narada");
+    let chart_yaml = fs::read_to_string(chart_dir.join("Chart.yaml")).unwrap();
+    assert!(chart_yaml.contains("apiVersion: v2"));
+    assert!(chart_yaml.contains("name: narada"));
+
+    for template in [
+        "_helpers.tpl",
+        "configmap.yaml",
+        "deployment.yaml",
+        "service.yaml",
+        "pdb.yaml",
+        "hpa.yaml",
+        "ingress.yaml",
+        "servicemonitor.yaml",
+        "NOTES.txt",
+    ] {
+        let text = fs::read_to_string(chart_dir.join("templates").join(template))
+            .unwrap_or_else(|e| panic!("missing Helm template {template}: {e}"));
+        let opens = text.matches("{{").count();
+        let closes = text.matches("}}").count();
+        assert_eq!(
+            opens, closes,
+            "unbalanced template delimiters in {template}: {opens} opens vs {closes} closes"
+        );
+    }
+
+    // Extract the embedded default `config: |` TOML from values.yaml and verify
+    // Narada's real config parser accepts it cleanly.
+    let values = fs::read_to_string(chart_dir.join("values.yaml")).unwrap();
+    let (_, embedded) = values
+        .split_once("config: |\n")
+        .expect("embedded config in values.yaml");
+    let toml: String = embedded
+        .lines()
+        .map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let dir = std::env::temp_dir().join(format!("narada-helm-cfg-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let cfg_path = dir.join("narada.toml");
+    fs::write(&cfg_path, toml).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_narada"))
+        .args(["db", "import", "--config"])
+        .arg(&cfg_path)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env(
+            "NARADA_STORAGE_POSTGRES_URL",
+            "postgres://narada:placeholder@127.0.0.1:5432/narada",
+        )
+        .env(
+            "NARADA_ADMIN_KEYS",
+            "ops:0000000000000000000000000000000000000000000000000000000000000001",
+        )
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("has no organizations, models, or pricing to import"),
+        "Helm values.yaml TOML failed validation: {stderr}"
+    );
+}

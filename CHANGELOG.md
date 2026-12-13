@@ -10,8 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Tag-triggered release workflow (`.github/workflows/release.yml`) for Linux/macOS binaries with SHA-256 checksums, multi-arch GHCR container images, and build provenance attestations.
 - Scheduled weekly security audit workflow (`.github/workflows/security.yml`) running `cargo deny` and Trivy container image scans.
+- Nightly soak benchmark and multi-node PostgreSQL cluster stress workflow (`.github/workflows/soak.yml`).
+- Production Kubernetes Kustomize manifests (`deploy/kubernetes/`), Helm chart (`deploy/helm/narada/`), Prometheus alerting rules (`deploy/observability/alerts.yaml`), Grafana dashboard (`deploy/observability/grafana-dashboard.json`), and operator runbooks (`docs/runbooks.md`).
+- Admin API RBAC roles (`admin` and `read_only`) in `[admin.keys]` and `NARADA_ADMIN_KEYS` (ADR-015).
+- Standalone fuzzing harness (`fuzz/`) covering SSE framing, protocol translation, and usage extraction.
+- OpenAI-compatible `GET /v1/models` discovery endpoint reflecting live catalog swaps and tenant model allowlists.
 - CI verification of the example WebAssembly plugin (`examples/plugins`) including `wasm32-unknown-unknown` builds.
-- End-to-end process-level workflow integration tests (`crates/narada/tests/workflows.rs`) covering SQLite restarts, key rotation/revocation, signed webhooks, routing rules, custom Anthropic providers, and Wasm plugins.
+- End-to-end process-level workflow integration tests (`crates/narada/tests/workflows.rs`) and multi-node `SIGKILL` crash/rejoin cluster tests (`crates/narada/tests/cluster.rs`).
 
 ## [0.1.0] — Unreleased
 

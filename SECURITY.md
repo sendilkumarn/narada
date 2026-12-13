@@ -24,10 +24,23 @@ response content.
 ## Dependency security
 
 The CI policy runs `cargo deny check` to evaluate dependency advisories
-and licenses. Keep the executable's lockfile in version control and review
-dependency and feature changes. Investigate advisories and prefer upgrades
-or removal of affected dependencies. Track any justified exception with its
-scope, rationale, and review plan. [RustSec](https://rustsec.org/)
+and licenses, plus weekly scheduled Trivy container image scans
+(`.github/workflows/security.yml`). A standalone `fuzz/` crate targets SSE
+framing, protocol translation, and usage extraction. Keep the executable's
+lockfile in version control and review dependency and feature changes.
+Investigate advisories and prefer upgrades or removal of affected dependencies.
+Track any justified exception with its scope, rationale, and review plan.
+[RustSec](https://rustsec.org/)
+
+## Admin RBAC
+
+Admin keys configured under `[[admin.keys]]` or `NARADA_ADMIN_KEYS` support an
+explicit `role` (`admin` or `read_only`, default `admin`; see
+[ADR-015](docs/adr/015-admin-rbac.md)). Keys with `role = "read_only"` may call
+`GET` and `HEAD` endpoints only; every mutating request (`POST`, `PUT`, `PATCH`,
+`DELETE`) is rejected with `403 permission_denied` before reaching control-plane
+handlers. Use `read_only` keys for metrics scrapers, dashboards, and audit
+reviewers.
 
 ## Current limitations
 

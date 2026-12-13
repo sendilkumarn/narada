@@ -78,3 +78,10 @@ of version 0.1.0.
 - Routing strategies, deployment tags, and tenant and header routing rules
 - Sandboxed WebAssembly request and response hooks (optional `wasm` feature)
 - Signed usage and audit webhooks
+
+## Production Readiness & Operations (implemented)
+
+- Admin API RBAC (`admin` and `read_only` keys, ADR-015)
+- OpenAI-compatible `GET /v1/models` discovery endpoint with tenant allowlist filtering
+- Kubernetes Kustomize manifests (`deploy/kubernetes/`), Helm chart (`deploy/helm/narada/`), Prometheus alerts, Grafana dashboard, and incident runbooks (`docs/runbooks.md`)
+- Automated release packaging, weekly `cargo-deny` + Trivy security scans, nightly soak & cluster stress workflows, and standalone fuzzing targets (`fuzz/`)
