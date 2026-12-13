@@ -566,3 +566,30 @@ fn catalog_specs_deserialize_validate_and_round_trip() {
     // Some mutations keep the document valid, so the round trip is exercised.
     assert!(valid > 0);
 }
+
+#[test]
+fn usage_extractors_tolerate_arbitrary_chunked_bytes_without_panicking() {
+    let samples = text(&[
+        r#"{"model":"gpt-5","usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        "data: {\"model\":\"gpt-5\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-3\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n",
+    ]);
+    for format in [Format::OpenAiChat, Format::AnthropicMessages] {
+        for streaming in [false, true] {
+            for (mut rng, input) in cases(0x55E0 ^ u64::from(streaming), &samples) {
+                let mut whole = extractor(format, streaming);
+                whole.push(&input);
+                let whole = whole.finish();
+
+                let mut chunked = extractor(format, streaming);
+                let mut offset = 0;
+                while offset < input.len() {
+                    let step = 1 + rng.below(input.len() - offset);
+                    chunked.push(&input[offset..offset + step]);
+                    offset += step;
+                }
+                assert_eq!(chunked.finish(), whole);
+            }
+        }
+    }
+}

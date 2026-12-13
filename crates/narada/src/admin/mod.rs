@@ -30,7 +30,7 @@ use axum::{
     Json, Router,
     body::to_bytes,
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, delete, get},
@@ -44,7 +44,7 @@ use crate::{
     auth::{CredentialHeaders, extract_token},
     catalog::EntityError,
     cluster::Node,
-    config::StorageBackend,
+    config::{AdminRole, StorageBackend},
     control::{AdminKeys, Control, ControlError, snapshot::Live},
     observability::metrics::{Listener, Metrics},
     providers::capabilities::Provider,
@@ -233,15 +233,16 @@ async fn security_headers(mut response: Response) -> Response {
 #[derive(Clone)]
 pub(crate) struct Actor(pub(crate) Arc<str>);
 
-/// Requires an admin key as a bearer token and strips it from the request.
+/// Requires an admin key as a bearer token, enforces its role, and strips the
+/// credential from the request.
 async fn authenticate(
     axum::extract::State(shared): axum::extract::State<Arc<Shared>>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let actor = extract_token(request.headers(), CredentialHeaders::Bearer)
+    let authenticated = extract_token(request.headers(), CredentialHeaders::Bearer)
         .and_then(|token| shared.keys.authenticate(token.as_bytes()));
-    let Some(actor) = actor else {
+    let Some((actor, role)) = authenticated else {
         shared.metrics.auth_failed(Listener::Admin);
         tracing::info!(
             request_id = request
@@ -253,6 +254,18 @@ async fn authenticate(
         return AdminError::Unauthorized.into_response();
     };
     request.headers_mut().remove(header::AUTHORIZATION);
+    if role == AdminRole::ReadOnly && !matches!(*request.method(), Method::GET | Method::HEAD) {
+        tracing::info!(
+            request_id = request
+                .extensions()
+                .get::<Uuid>()
+                .map(tracing::field::display),
+            actor = &*actor,
+            method = %request.method(),
+            "Admin write denied for read-only key"
+        );
+        return AdminError::Forbidden.into_response();
+    }
     request.extensions_mut().insert(Actor(actor));
     next.run(request).await
 }
@@ -294,6 +307,7 @@ async fn normalize_errors(request: Request, next: Next) -> Response {
 #[derive(Debug)]
 pub(crate) enum AdminError {
     Unauthorized,
+    Forbidden,
     NotFound,
     MethodNotAllowed,
     Conflict(&'static str),
@@ -326,6 +340,12 @@ impl AdminError {
                 "unauthorized",
                 "authentication_error",
                 "Missing or invalid admin key",
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "permission_error",
+                "Admin key does not permit this operation",
             ),
             Self::NotFound => (
                 StatusCode::NOT_FOUND,

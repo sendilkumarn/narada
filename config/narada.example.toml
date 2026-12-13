@@ -101,6 +101,7 @@ usage_queue_capacity = 10000
 # [[admin.keys]]
 # id = "ops"
 # sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+# role = "admin"                 # admin | read_only (default admin)
 
 # Opt-in OpenTelemetry trace export over OTLP/HTTP (protobuf). Unset
 # otlp_endpoint disables it. otlp_headers is a secret (name=value pairs,

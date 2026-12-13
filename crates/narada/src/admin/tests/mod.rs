@@ -28,7 +28,7 @@ use super::{Admin, router};
 use crate::{
     access::keys::{digest, to_hex},
     auth::GatewayKeys,
-    config::ProviderEnablement,
+    config::{AdminRole, ProviderEnablement},
     control::{
         AdminKeys, Control,
         rows::{self, Stored},
@@ -52,6 +52,8 @@ use crate::{
 const DEADLINE: Duration = Duration::from_secs(5);
 const ADMIN_ID: &str = "ops";
 const ADMIN_KEY: &str = "placeholder-admin-key-sentinel";
+const READ_ONLY_ID: &str = "viewer";
+const READ_ONLY_KEY: &str = "placeholder-readonly-key-sentinel";
 const GATEWAY_KEY: &str = "placeholder-gateway-key-sentinel";
 const PROVIDER_KEY: &str = "placeholder-provider-key-sentinel";
 
@@ -227,7 +229,10 @@ impl Harness {
             storage.clone(),
             live.clone(),
             stored,
-            AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
+            AdminKeys::from_tokens_with_roles(&[
+                (ADMIN_ID, ADMIN_KEY, AdminRole::Admin),
+                (READ_ONLY_ID, READ_ONLY_KEY, AdminRole::ReadOnly),
+            ]),
             Registry::default(),
             enablement,
             Arc::clone(&metrics),
@@ -258,7 +263,10 @@ impl Harness {
             ));
         }
         let admin = router(Admin {
-            keys: AdminKeys::from_tokens(&[(ADMIN_ID, ADMIN_KEY)]),
+            keys: AdminKeys::from_tokens_with_roles(&[
+                (ADMIN_ID, ADMIN_KEY, AdminRole::Admin),
+                (READ_ONLY_ID, READ_ONLY_KEY, AdminRole::ReadOnly),
+            ]),
             control: Some(Arc::clone(&control)),
             cluster: None,
             live: live.clone(),

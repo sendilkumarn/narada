@@ -1168,3 +1168,91 @@ async fn management_endpoints_answer_503_while_the_database_is_unavailable() {
         assert_eq!(harness.chat(&key, "gpt-test").await.status, StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn read_only_admin_keys_can_read_everything_and_mutate_nothing() {
+    for harness in Harness::all(true).await {
+        harness.tenant(json!({"id": "k1"})).await;
+        let audit_before = harness.get("/admin/v1/audit").await.body["events"]
+            .as_array()
+            .unwrap()
+            .len();
+
+        // Read-only key succeeds on every read endpoint.
+        for path in [
+            "/admin/v1/status",
+            "/metrics",
+            "/admin/v1/organizations",
+            "/admin/v1/organizations/acme",
+            "/admin/v1/organizations/acme/teams",
+            "/admin/v1/organizations/acme/teams/search/keys",
+            "/admin/v1/keys/k1",
+            "/admin/v1/models",
+            "/admin/v1/pricing",
+            "/admin/v1/usage",
+            "/admin/v1/audit",
+        ] {
+            let reply = send(&harness.admin, Method::GET, path, Some(READ_ONLY_KEY), None).await;
+            assert_eq!(reply.status, StatusCode::OK, "GET {path}: {}", reply.text);
+        }
+
+        // Every mutating method is rejected with 403 permission_denied.
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/admin/v1/organizations",
+                Some(json!({"id": "blocked"})),
+            ),
+            (
+                Method::PATCH,
+                "/admin/v1/keys/k1",
+                Some(json!({"disabled": true})),
+            ),
+            (
+                Method::PUT,
+                "/admin/v1/models/blocked",
+                Some(json!({"deployments": [{"provider": "openai", "model": "gpt-test"}]})),
+            ),
+            (
+                Method::POST,
+                "/admin/v1/pricing",
+                Some(json!({
+                    "provider": "openai",
+                    "model": "gpt-*",
+                    "effective_from": "2026-01-01T00:00:00Z",
+                    "input_per_million": "1",
+                    "output_per_million": "1"
+                })),
+            ),
+            (Method::DELETE, "/admin/v1/keys/k1", None),
+        ] {
+            let reply = send(
+                &harness.admin,
+                method.clone(),
+                path,
+                Some(READ_ONLY_KEY),
+                body,
+            )
+            .await;
+            assert_error(&reply, StatusCode::FORBIDDEN, "permission_denied");
+            assert_eq!(reply.body["error"]["type"], "permission_error");
+        }
+
+        // Neither catalog nor audit log changed.
+        assert_eq!(
+            harness.get("/admin/v1/audit").await.body["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            audit_before
+        );
+        assert_eq!(
+            harness.get("/admin/v1/keys/k1").await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            harness.get("/admin/v1/keys/k1").await.body["disabled"],
+            false
+        );
+    }
+}

@@ -1,7 +1,8 @@
 [workspace]
 members = ["crates/narada", "crates/narada-bench"]
-# The sample plugin is a standalone wasm32 project with its own lockfile.
-exclude = ["examples/plugins"]
+# The sample plugin and fuzz harness are standalone projects, excluded from the
+# Narada workspace.
+exclude = ["examples/plugins", "fuzz"]
 resolver = "3"
 
 [workspace.package]
