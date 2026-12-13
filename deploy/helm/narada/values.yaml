@@ -1,0 +1,123 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/narada-sh/narada
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Secret containing NARADA_GATEWAY_API_KEYS, provider API keys,
+# NARADA_ADMIN_KEYS, and (for multi-replica clusters) NARADA_STORAGE_POSTGRES_URL.
+existingSecret: narada-secrets
+
+extraEnv: []
+
+serviceAccount:
+  create: false
+  name: ""
+  automountServiceAccountToken: false
+
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "9090"
+  prometheus.io/path: "/metrics"
+
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+terminationGracePeriodSeconds: 45
+preStopSleepSeconds: 5
+
+service:
+  type: ClusterIP
+  httpPort: 4000
+  adminPort: 9090
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: narada.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 128Mi
+  limits:
+    cpu: "2"
+    memory: 512Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Embedded narada.toml mounted read-only at /etc/narada/narada.toml.
+# Never put credentials or API keys here; inject them via existingSecret.
+config: |
+  [server]
+  host = "0.0.0.0"
+  port = 4000
+  shutdown_timeout_seconds = 30
+  max_request_body_bytes = 1048576
+  header_read_timeout_seconds = 30
+  request_body_timeout_seconds = 60
+  max_connections = 10000
+
+  [logging]
+  level = "info"
+  format = "json"
+
+  [storage]
+  postgres_tls = "verify-full"
+  postgres_pool_size = 16
+  postgres_connect_timeout_seconds = 5
+
+  [cluster]
+  heartbeat_seconds = 5
+  node_ttl_seconds = 20
+  catalog_poll_seconds = 10
+  lease_fraction = 0.05
+  flush_millis = 1000
+
+  [admin]
+  host = "0.0.0.0"
+  port = 9090
+  metrics_public = false

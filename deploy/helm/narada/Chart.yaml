@@ -1,0 +1,16 @@
+apiVersion: v2
+name: narada
+description: Open-source Rust AI gateway (modular monolith, single binary)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/narada-sh/narada
+sources:
+  - https://github.com/narada-sh/narada
+keywords:
+  - ai-gateway
+  - llm
+  - proxy
+  - openai
+  - anthropic
+  - rust
