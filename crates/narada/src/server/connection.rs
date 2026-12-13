@@ -36,8 +36,9 @@ use hyper_util::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, Sleep, sleep, sleep_until},
+    time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
+use tokio_rustls::TlsAcceptor;
 
 use crate::config::ServerConfig;
 
@@ -121,10 +122,28 @@ impl Listener for TcpAcceptor {
 ///
 /// Each request carries a [`ConnectInfo`] with the peer address and a
 /// [`BodyTimeout`].
+#[cfg(test)]
 pub(crate) async fn serve<L>(
+    listener: L,
+    app: Router,
+    settings: ConnectionSettings,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()>
+where
+    L: Listener,
+    L::Addr: Clone + Send + Sync + 'static,
+{
+    serve_with_tls(listener, app, settings, None, stop).await
+}
+
+/// Serves `app` on connections from `listener`, wrapping each accepted stream
+/// with TLS when `tls` is `Some`. TLS handshakes execute per connection under
+/// `settings.header_read_timeout` so slow clients cannot block other accepts.
+pub(crate) async fn serve_with_tls<L>(
     mut listener: L,
     app: Router,
     settings: ConnectionSettings,
+    tls: Option<watch::Receiver<TlsAcceptor>>,
     stop: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
@@ -157,12 +176,15 @@ where
             () = &mut stop => break,
             accepted = listener.accept() => accepted,
         };
-        tokio::spawn(serve_connection(
+        let tls_acceptor = tls.as_ref().map(|rx| rx.borrow().clone());
+        tokio::spawn(serve_accepted(
             Arc::clone(&builder),
             io,
             address,
             app.clone(),
+            settings.header_read_timeout,
             settings.request_body_timeout,
+            tls_acceptor,
             shutdown_requested.clone(),
             permit,
         ));
@@ -173,6 +195,59 @@ where
     // Every connection holds a slot until it closes.
     let _ = connections.acquire_many(max_connections).await;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_accepted<I, A>(
+    builder: Arc<http1::Builder>,
+    io: I,
+    address: A,
+    app: TowerToHyperService<Router>,
+    handshake_timeout: Duration,
+    request_body_timeout: Duration,
+    tls: Option<TlsAcceptor>,
+    shutdown: watch::Receiver<()>,
+    permit: OwnedSemaphorePermit,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    A: Clone + Send + Sync + 'static,
+{
+    match tls {
+        Some(acceptor) => match timeout(handshake_timeout, acceptor.accept(io)).await {
+            Ok(Ok(stream)) => {
+                serve_connection(
+                    builder,
+                    stream,
+                    address,
+                    app,
+                    request_body_timeout,
+                    shutdown,
+                    permit,
+                )
+                .await;
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(error = %error, "Inbound TLS handshake failed");
+                drop(permit);
+            }
+            Err(_) => {
+                tracing::debug!("Inbound TLS handshake timed out");
+                drop(permit);
+            }
+        },
+        None => {
+            serve_connection(
+                builder,
+                io,
+                address,
+                app,
+                request_body_timeout,
+                shutdown,
+                permit,
+            )
+            .await;
+        }
+    }
 }
 
 async fn serve_connection<I, A>(

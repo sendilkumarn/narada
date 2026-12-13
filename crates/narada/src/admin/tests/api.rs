@@ -1178,6 +1178,9 @@ async fn read_only_admin_keys_can_read_everything_and_mutate_nothing() {
             .unwrap()
             .len();
 
+        let admin_status = harness.get("/admin/v1/status").await;
+        assert_eq!(admin_status.body["role"], "admin");
+
         // Read-only key succeeds on every read endpoint.
         for path in [
             "/admin/v1/status",
@@ -1194,6 +1197,9 @@ async fn read_only_admin_keys_can_read_everything_and_mutate_nothing() {
         ] {
             let reply = send(&harness.admin, Method::GET, path, Some(READ_ONLY_KEY), None).await;
             assert_eq!(reply.status, StatusCode::OK, "GET {path}: {}", reply.text);
+            if path == "/admin/v1/status" {
+                assert_eq!(reply.body["role"], "read_only");
+            }
         }
 
         // Every mutating method is rejected with 403 permission_denied.

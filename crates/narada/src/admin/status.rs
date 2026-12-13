@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
@@ -11,14 +11,20 @@ use axum::{
 use serde_json::json;
 
 use super::Shared;
-use crate::{config::StorageBackend, observability::metrics::CONTENT_TYPE};
+use crate::{
+    config::{AdminRole, StorageBackend},
+    observability::metrics::CONTENT_TYPE,
+};
 
 /// The version, uptime, storage backend, enabled providers, custom providers
 /// with their dialect, and catalog counts of the live snapshot (the TOML
 /// catalog without storage). With PostgreSQL also this node's id, the catalog
 /// version, and the live nodes seen by the last heartbeat; reading them never
 /// waits on the database.
-pub(super) async fn status(State(shared): State<Arc<Shared>>) -> Response {
+pub(super) async fn status(
+    State(shared): State<Arc<Shared>>,
+    role: Option<Extension<AdminRole>>,
+) -> Response {
     let snapshot = shared.live.load();
     let catalog = snapshot.catalog();
     let providers: Vec<_> = shared
@@ -40,6 +46,7 @@ pub(super) async fn status(State(shared): State<Arc<Shared>>) -> Response {
     let mut body = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_seconds": shared.metrics.uptime().as_secs(),
+        "role": role.map_or(AdminRole::Admin, |Extension(r)| r).as_str(),
         "storage": shared.storage,
         "backend": shared.backend.map(|backend| match backend {
             StorageBackend::Sqlite => "sqlite",

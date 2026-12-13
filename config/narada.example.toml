@@ -8,6 +8,12 @@ max_request_body_bytes = 1048576
 header_read_timeout_seconds = 30
 request_body_timeout_seconds = 60
 max_connections = 10000
+# Optional native inbound TLS (and optional mTLS). Send SIGHUP on Unix to reload
+# certificates without dropping connections.
+# [server.tls]
+# cert_path = "/etc/narada/tls/server.crt"
+# key_path = "/etc/narada/tls/server.key"
+# client_ca_path = "/etc/narada/tls/client-ca.crt" # optional mTLS
 
 [logging]
 level = "info"
@@ -97,6 +103,11 @@ usage_queue_capacity = 10000
 # host = "127.0.0.1"
 # port = 9090
 # metrics_public = false
+#
+# [admin.tls]
+# cert_path = "/etc/narada/tls/admin.crt"
+# key_path = "/etc/narada/tls/admin.key"
+# client_ca_path = "/etc/narada/tls/admin-client-ca.crt" # optional mTLS
 #
 # [[admin.keys]]
 # id = "ops"

@@ -158,6 +158,7 @@ async fn status_reports_the_toml_catalog_without_storage() {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": uptime,
+            "role": "admin",
             "storage": false,
             "backend": null,
             "providers": ["openai"],
