@@ -6,6 +6,7 @@ pub(crate) mod anthropic;
 pub(crate) mod error;
 pub(crate) mod ir;
 pub(crate) mod openai;
+pub(crate) mod reverse;
 pub(crate) mod sse;
 pub(crate) mod stream;
 

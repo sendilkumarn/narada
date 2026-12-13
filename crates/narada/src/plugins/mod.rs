@@ -261,7 +261,7 @@ mod hooks {
 
     fn invalid_body(operation: Operation) -> Response {
         match operation {
-            Operation::ChatCompletions => {
+            Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
                 TranslationError::new(TranslationErrorCode::InvalidRequest, None).into_response()
             }
             Operation::Messages => GatewayError::InvalidJsonBody.into_response(),
@@ -276,7 +276,9 @@ mod hooks {
             message,
         } = denial;
         let body = match operation {
-            Operation::ChatCompletions => json!({"error": {"code": code, "message": message}}),
+            Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
+                json!({"error": {"code": code, "message": message}})
+            }
             Operation::Messages => {
                 let kind = match status.as_u16() {
                     401 => "authentication_error",

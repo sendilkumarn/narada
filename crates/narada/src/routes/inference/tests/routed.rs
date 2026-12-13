@@ -423,7 +423,12 @@ async fn messages_aliases_use_anthropic_deployments_and_reject_openai_only_alias
     .await
     .unwrap()
     .unwrap();
-    assert_error(response, anthropic, GatewayError::ModelNotOnRoute).await;
+    // Reverse translation validates the Anthropic Messages payload before calling OpenAI.
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        json_response(response).await["error"]["type"],
+        "invalid_request_error"
+    );
     assert_no_connection(messages);
     assert_no_connection(chat);
 }
@@ -460,13 +465,13 @@ async fn an_open_breaker_skips_its_deployment_and_all_open_returns_503() {
 }
 
 #[tokio::test]
-async fn messages_streams_its_upload_when_the_only_alias_is_openai() {
+async fn messages_streams_its_upload_when_no_aliases_exist() {
     let (openai, anthropic) = (Provider::OpenAi, Provider::Anthropic);
     let messages = listener().await;
     let chat = listener().await;
     let gateway = routing_app(
         &[address(anthropic, &messages), address(openai, &chat)],
-        &[("chat-only", &[(openai, "openai-model")])],
+        &[],
         2,
         5,
     );

@@ -86,8 +86,10 @@ pub(crate) struct Deployment {
 impl Deployment {
     fn serves(&self, operation: Operation) -> bool {
         match operation {
-            Operation::ChatCompletions => true,
-            Operation::Messages => self.provider.dialect() == Dialect::Anthropic,
+            Operation::ChatCompletions | Operation::Messages => true,
+            Operation::Embeddings | Operation::Responses => {
+                self.provider.dialect() == Dialect::OpenAi
+            }
         }
     }
 }
@@ -630,26 +632,35 @@ mod tests {
         assert!(openai.contains(ALIAS));
         assert!(!openai.contains("missing"));
         assert!(openai.serves(CHAT));
-        assert!(!openai.serves(Operation::Messages));
+        assert!(openai.serves(Operation::Messages));
+        assert!(openai.serves(Operation::Embeddings));
+        assert!(openai.serves(Operation::Responses));
         let mut rng = Scripted::new([]);
         assert_eq!(
             openai.plan("missing", CHAT, &mut rng, 1).err(),
             Some(PlanError::UnknownAlias)
         );
+        let anthropic_only = table(vec![spec(Provider::Anthropic, "anthropic-model", 0, 1)]);
+        assert!(!anthropic_only.serves(Operation::Embeddings));
+        assert!(!anthropic_only.serves(Operation::Responses));
         assert_eq!(
-            openai.plan(ALIAS, Operation::Messages, &mut rng, 1).err(),
+            anthropic_only
+                .plan(ALIAS, Operation::Embeddings, &mut rng, 1)
+                .err(),
             Some(PlanError::NotEligible)
         );
 
         let mixed = table(vec![
-            spec(Provider::OpenAi, "openai-model", 0, 1),
-            spec(Provider::Anthropic, "anthropic-model", 1, 1),
+            spec(Provider::Anthropic, "anthropic-model", 0, 1),
+            spec(Provider::OpenAi, "openai-model", 1, 1),
         ]);
-        assert!(mixed.serves(Operation::Messages));
-        let mut plan = mixed.plan(ALIAS, Operation::Messages, &mut rng, 1).unwrap();
+        assert!(mixed.serves(Operation::Embeddings));
+        let mut plan = mixed
+            .plan(ALIAS, Operation::Embeddings, &mut rng, 1)
+            .unwrap();
         assert_eq!(
             plan.next_attempt().unwrap().deployment.provider,
-            Provider::Anthropic
+            Provider::OpenAi
         );
     }
 
@@ -1237,46 +1248,47 @@ mod tests {
                 .collect()
         };
         assert_eq!(models(Some(0), CHAT), ["eu-anthropic"]);
-        assert_eq!(models(Some(1), Operation::Messages), ["eu-anthropic"]);
+        assert_eq!(
+            models(Some(1), Operation::Messages),
+            ["eu-anthropic", "eu-openai"]
+        );
+        assert_eq!(models(Some(1), Operation::Embeddings), ["eu-openai"]);
         assert_eq!(models(None, CHAT).len(), 3);
 
         // The rule's deployments may not serve the route.
-        let plan = |rule| {
+        let plan = |rule, op| {
             table
-                .plan_for(
-                    ALIAS,
-                    rule,
-                    Operation::Messages,
-                    &mut Scripted::new([]),
-                    1,
-                    |_, _| None,
-                )
+                .plan_for(ALIAS, rule, op, &mut Scripted::new([]), 1, |_, _| None)
                 .err()
         };
-        assert_eq!(plan(Some(0)), None);
-        let us_only = AliasTable::new(
+        assert_eq!(plan(Some(0), Operation::Messages), None);
+        assert_eq!(
+            plan(Some(0), Operation::Embeddings),
+            Some(PlanError::NotEligible)
+        );
+        let eu_anthropic_only = AliasTable::new(
             vec![(
                 ALIAS.to_owned(),
                 AliasSpec {
-                    deployments: vec![tagged(Provider::OpenAi, "us", 0, &["us"])],
+                    deployments: vec![tagged(Provider::Anthropic, "eu", 0, &["eu"])],
                     strategy: Strategy::Cost,
                     rules: vec![Rule {
                         organizations: Some(vec!["acme".to_owned()]),
                         teams: None,
                         key_ids: None,
                         header: None,
-                        require_tags: vec!["us".to_owned()],
+                        require_tags: vec!["eu".to_owned()],
                     }],
                 },
             )],
             settings(),
         );
         assert_eq!(
-            us_only
+            eu_anthropic_only
                 .plan_for(
                     ALIAS,
                     Some(0),
-                    Operation::Messages,
+                    Operation::Responses,
                     &mut Scripted::new([]),
                     1,
                     |_, _| None

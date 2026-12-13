@@ -181,9 +181,14 @@ async fn observe(
     let span = match template {
         Some(template)
             if listener == Listener::Inference
-                && [Operation::ChatCompletions, Operation::Messages]
-                    .iter()
-                    .any(|operation| operation.path() == template) =>
+                && [
+                    Operation::ChatCompletions,
+                    Operation::Messages,
+                    Operation::Embeddings,
+                    Operation::Responses,
+                ]
+                .iter()
+                .any(|operation| operation.path() == template) =>
         {
             traces::request_span(method, template, request_id, request.headers())
         }

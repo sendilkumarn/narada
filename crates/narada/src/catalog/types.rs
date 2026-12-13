@@ -135,6 +135,8 @@ impl Catalog {
 pub(crate) enum RouteName {
     ChatCompletions,
     Messages,
+    Embeddings,
+    Responses,
 }
 
 impl RouteName {
@@ -142,6 +144,8 @@ impl RouteName {
         match value {
             "chat_completions" => Some(Self::ChatCompletions),
             "messages" => Some(Self::Messages),
+            "embeddings" => Some(Self::Embeddings),
+            "responses" => Some(Self::Responses),
             _ => None,
         }
     }
@@ -150,6 +154,8 @@ impl RouteName {
         match self {
             Self::ChatCompletions => "chat_completions",
             Self::Messages => "messages",
+            Self::Embeddings => "embeddings",
+            Self::Responses => "responses",
         }
     }
 }

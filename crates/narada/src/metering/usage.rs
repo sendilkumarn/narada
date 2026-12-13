@@ -14,6 +14,7 @@ const MAX_MODEL_BYTES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     OpenAiChat,
+    OpenAiResponses,
     AnthropicMessages,
 }
 
@@ -23,6 +24,9 @@ pub(crate) enum Format {
 pub(crate) fn extractor(format: Format, streaming: bool) -> Box<dyn Extract> {
     match (format, streaming) {
         (Format::OpenAiChat, true) => Box::new(SseExtractor::<OpenAiStream>::default()),
+        (Format::OpenAiResponses, true) => {
+            Box::new(SseExtractor::<OpenAiResponsesStream>::default())
+        }
         (Format::AnthropicMessages, true) => Box::new(SseExtractor::<AnthropicStream>::default()),
         (format, false) => Box::new(JsonExtractor::new(format, MAX_JSON_BYTES)),
     }
@@ -50,6 +54,22 @@ fn openai_usage(value: &Value) -> Result<Usage, InvalidUsage> {
     Ok(Usage {
         input_tokens: prompt.saturating_sub(cached),
         output_tokens: counter(object, "completion_tokens")?.unwrap_or(0),
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+    })
+}
+
+fn openai_responses_usage(value: &Value) -> Result<Usage, InvalidUsage> {
+    let object = value.as_object().ok_or(InvalidUsage)?;
+    let input = counter(object, "input_tokens")?.unwrap_or(0);
+    let cached = match object.get("input_tokens_details") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Object(details)) => counter(details, "cached_tokens")?.unwrap_or(0),
+        Some(_) => return Err(InvalidUsage),
+    };
+    Ok(Usage {
+        input_tokens: input.saturating_sub(cached),
+        output_tokens: counter(object, "output_tokens")?.unwrap_or(0),
         cache_read_tokens: cached,
         cache_write_tokens: 0,
     })
@@ -133,6 +153,7 @@ impl Extract for JsonExtractor {
         let usage = response.usage.as_ref().and_then(|usage| {
             match self.format {
                 Format::OpenAiChat => openai_usage(usage),
+                Format::OpenAiResponses => openai_responses_usage(usage),
                 Format::AnthropicMessages => anthropic_usage(usage),
             }
             .ok()
@@ -245,6 +266,25 @@ impl StreamFormat for AnthropicStream {
                 }
             },
             _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// OpenAI Responses SSE events: model and usage from `response.completed`
+/// (or any event embedding a `response` object with `usage`).
+#[derive(Default)]
+struct OpenAiResponsesStream;
+
+impl StreamFormat for OpenAiResponsesStream {
+    fn event(&mut self, data: &Value, extracted: &mut Extracted) -> Result<(), InvalidUsage> {
+        let target = data.get("response").unwrap_or(data);
+        if extracted.model.is_none() {
+            extracted.model = reported_model(target.get("model"));
+        }
+        match target.get("usage") {
+            None | Some(Value::Null) => {}
+            Some(usage) => extracted.usage = Some(openai_responses_usage(usage)?),
         }
         Ok(())
     }
@@ -654,5 +694,48 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn extracts_openai_responses_json_and_sse_usage() {
+        let json_body = br#"{
+            "id": "resp_1",
+            "model": "gpt-5-mini",
+            "usage": {
+                "input_tokens": 30,
+                "output_tokens": 14,
+                "input_tokens_details": {"cached_tokens": 6}
+            }
+        }"#;
+        let extracted = run(extractor(Format::OpenAiResponses, false), &[json_body]);
+        assert_eq!(extracted.model.as_deref(), Some("gpt-5-mini"));
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 24,
+                output_tokens: 14,
+                cache_read_tokens: 6,
+                cache_write_tokens: 0,
+            })
+        );
+
+        let sse = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":19,\"output_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":3}}}}\n\n",
+        );
+        let extracted = run(
+            extractor(Format::OpenAiResponses, true),
+            &[&sse.as_bytes()[..40], &sse.as_bytes()[40..]],
+        );
+        assert_eq!(extracted.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 16,
+                output_tokens: 8,
+                cache_read_tokens: 3,
+                cache_write_tokens: 0,
+            })
+        );
     }
 }

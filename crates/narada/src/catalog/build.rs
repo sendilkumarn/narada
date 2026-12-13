@@ -87,6 +87,8 @@ fn rules(routes: Option<&[RouteName]>, models: Option<&[String]>) -> Option<Rule
             .map(|route| match route {
                 RouteName::ChatCompletions => Operation::ChatCompletions,
                 RouteName::Messages => Operation::Messages,
+                RouteName::Embeddings => Operation::Embeddings,
+                RouteName::Responses => Operation::Responses,
             })
             .collect()
     });

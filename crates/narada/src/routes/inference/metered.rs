@@ -123,11 +123,10 @@ impl Attempt {
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.as_bytes().get(..EVENT_STREAM.len()))
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
-        // Native OpenAI chat is the only OpenAI format; Anthropic bodies are
-        // observed before translation.
-        let format = match self.provider.dialect() {
-            Dialect::OpenAi => Format::OpenAiChat,
-            Dialect::Anthropic => Format::AnthropicMessages,
+        let format = match (self.provider.dialect(), self.operation) {
+            (Dialect::OpenAi, Operation::Responses) => Format::OpenAiResponses,
+            (Dialect::OpenAi, _) => Format::OpenAiChat,
+            (Dialect::Anthropic, _) => Format::AnthropicMessages,
         };
         let strip = self.strip_usage && streaming;
         let report = Arc::new(Report {
@@ -313,6 +312,8 @@ impl Draft {
             route: match attempt.operation {
                 Operation::ChatCompletions => "chat_completions",
                 Operation::Messages => "messages",
+                Operation::Embeddings => "embeddings",
+                Operation::Responses => "responses",
             },
             provider: attempt.provider.name(),
             mode: attempt.mode,

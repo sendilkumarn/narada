@@ -4183,21 +4183,21 @@ mod tests {
     fn routes_allowlists_are_validated_at_every_level() {
         for (level_path, prefix, suffix) in tenancy_levels() {
             for (routes, path, expected) in [
-                ("[]", "routes", "1 to 2 routes"),
+                ("[]", "routes", "1 to 4 routes"),
                 (
-                    "['messages', 'chat_completions', 'messages']",
+                    "['messages', 'chat_completions', 'embeddings', 'responses', 'messages']",
                     "routes",
-                    "1 to 2 routes",
+                    "1 to 4 routes",
                 ),
                 (
                     "['messages', 'route-sentinel']",
                     "routes[1]",
-                    "chat_completions or messages",
+                    "chat_completions, messages, embeddings, or responses",
                 ),
                 (
                     "['messages', 'Messages']",
                     "routes[1]",
-                    "chat_completions or messages",
+                    "chat_completions, messages, embeddings, or responses",
                 ),
                 ("['messages', 'messages']", "routes[1]", "a unique route"),
             ] {

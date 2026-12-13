@@ -10,7 +10,7 @@
 (function () {
   const KEY_STORAGE = 'narada.adminKey';
   const API = '/admin/v1';
-  const ROUTES = ['chat_completions', 'messages'];
+  const ROUTES = ['chat_completions', 'messages', 'embeddings', 'responses'];
   const PROVIDERS = ['openai', 'anthropic'];
   const PERIODS = ['daily', 'monthly', 'total'];
   const GROUPS = ['organization', 'team', 'key', 'provider', 'model', 'day'];

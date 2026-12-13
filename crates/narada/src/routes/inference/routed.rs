@@ -93,6 +93,10 @@ impl BufferedInference {
             }
 
             let mut strip_usage = false;
+            enum Translated {
+                Forward,
+                Reverse,
+            }
             let (request, translated) = match adapter {
                 Adapter::Anthropic(anthropic) if self.operation == Operation::ChatCompletions => {
                     let chat = match &mut chat {
@@ -112,7 +116,27 @@ impl BufferedInference {
                             translate::anthropic::request::encode(chat).into(),
                             headers.get(REQUEST_ID_HEADER),
                         ),
-                        Some(&*chat),
+                        Some((Translated::Forward, &*chat)),
+                    )
+                }
+                Adapter::OpenAi(openai) if self.operation == Operation::Messages => {
+                    let chat = match &mut chat {
+                        Some(chat) => chat,
+                        None => match translate::reverse::decode_anthropic_request(
+                            &body,
+                            self.inference.default_max_tokens,
+                        ) {
+                            Ok(decoded) => chat.insert(decoded),
+                            Err(error) => return unsent(sent, error.into_response()),
+                        },
+                    };
+                    chat.model = deployment.model.to_string();
+                    (
+                        openai.translated_request(
+                            translate::reverse::encode_openai_request(chat).into(),
+                            headers.get(REQUEST_ID_HEADER),
+                        ),
+                        Some((Translated::Reverse, &*chat)),
                     )
                 }
                 _ => {
@@ -123,13 +147,15 @@ impl BufferedInference {
                     let Some(mut rewritten) = rewritten else {
                         return unsent(sent, GatewayError::UpstreamError.into_response());
                     };
-                    if let Some(requested) = request_stream_usage_for(provider, &rewritten) {
+                    if let Some(requested) =
+                        request_stream_usage_for(self.operation, provider, &rewritten)
+                    {
                         rewritten = requested;
                         strip_usage = true;
                     }
                     let mut request = Request::new(Body::from(rewritten));
                     *request.headers_mut() = headers.clone();
-                    (adapter.request(request), None)
+                    (adapter.request_for(self.operation, request), None)
                 }
             };
 
@@ -198,10 +224,17 @@ impl BufferedInference {
             };
             return match result {
                 Ok(observed) => match translated {
-                    Some(chat) => {
+                    Some((direction, chat)) => {
                         let watch = translation_streams(&observed, chat);
                         let (upstream, report) = observed.into_parts();
-                        let response = translate::response_with_model(upstream, chat, alias).await;
+                        let response = match direction {
+                            Translated::Forward => {
+                                translate::response_with_model(upstream, chat, alias).await
+                            }
+                            Translated::Reverse => {
+                                translate::reverse::response_with_model(upstream, chat, alias).await
+                            }
+                        };
                         mark_upstream(if watch {
                             report.watch(response)
                         } else {

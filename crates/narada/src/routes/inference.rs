@@ -234,9 +234,16 @@ impl Inference {
         // request, so the buffering decisions are made once.
         let snapshot = inference.live.load();
         let swappable = inference.live.is_swappable();
-        for operation in [Operation::ChatCompletions, Operation::Messages] {
+        for operation in [
+            Operation::ChatCompletions,
+            Operation::Messages,
+            Operation::Embeddings,
+            Operation::Responses,
+        ] {
             let (credentials, dialect) = match operation {
-                Operation::ChatCompletions => (CredentialHeaders::Bearer, ErrorDialect::Narada),
+                Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
+                    (CredentialHeaders::Bearer, ErrorDialect::Narada)
+                }
                 Operation::Messages => (CredentialHeaders::BearerOrApiKey, ErrorDialect::Anthropic),
             };
             // Custom providers serve only aliases.
@@ -245,10 +252,11 @@ impl Inference {
                 provider.is_built_in() && provider.capabilities().supports_operation(operation)
             });
             let any_capable = inference.providers.iter().any(|(adapter, _)| {
-                adapter
-                    .provider()
-                    .capabilities()
-                    .supports_operation(operation)
+                operation == Operation::Messages
+                    || adapter
+                        .provider()
+                        .capabilities()
+                        .supports_operation(operation)
             });
             let buffered_state = BufferedInference {
                 inference: Arc::clone(&inference),
@@ -258,6 +266,18 @@ impl Inference {
             let route = match (operation, native) {
                 // Streaming chat bodies may need stream usage requested.
                 (Operation::ChatCompletions, _) => post(buffered).with_state(buffered_state),
+                // Embeddings & Responses are mounted whenever OpenAI or an
+                // OpenAI-dialect custom provider / alias is available.
+                (Operation::Embeddings | Operation::Responses, native) => {
+                    if native.is_some()
+                        || snapshot.aliases().serves(operation)
+                        || (swappable && any_capable)
+                    {
+                        post(buffered).with_state(buffered_state)
+                    } else {
+                        continue;
+                    }
+                }
                 // Changes can add model allowlists, token and cost limits,
                 // and aliases while serving, so each request decides.
                 (Operation::Messages, Some(native)) if swappable => {
@@ -270,8 +290,8 @@ impl Inference {
                         },
                     })
                 }
-                // A custom Anthropic-compatible provider can serve Messages
-                // aliases added later through the management API.
+                // A custom provider or OpenAI reverse-translation alias can
+                // serve Messages aliases added later through the management API.
                 (Operation::Messages, None) if swappable && any_capable => {
                     post(buffered).with_state(buffered_state)
                 }
@@ -453,7 +473,7 @@ async fn buffered(
                 return GatewayError::RequestBodyTooLarge.into_response();
             }
             return match state.operation {
-                Operation::ChatCompletions => {
+                Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
                     TranslationError::new(TranslationErrorCode::InvalidRequest, None)
                         .into_response()
                 }
@@ -612,8 +632,8 @@ async fn buffered(
         "native",
     );
     attempt.hook = admitted.hook();
-    // Only OpenAI omits stream usage unless asked.
-    let body = match request_stream_usage_for(native, &body) {
+    // Only OpenAI chat completions omit stream usage unless asked.
+    let body = match request_stream_usage_for(state.operation, native, &body) {
         Some(rewritten) => {
             attempt.strip_usage = true;
             Bytes::from(rewritten)
@@ -661,16 +681,22 @@ fn requester<'a>(principal: &'a Principal, headers: &'a HeaderMap) -> Requester<
 /// The provider that serves `operation` natively.
 fn native_provider(operation: Operation) -> Provider {
     match operation {
-        Operation::ChatCompletions => Provider::OpenAi,
+        Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
+            Provider::OpenAi
+        }
         Operation::Messages => Provider::Anthropic,
     }
 }
 
 /// The rewritten body when Narada must request stream usage from `provider`.
-fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
-    match provider.dialect() {
-        Dialect::OpenAi => request_stream_usage(body),
-        Dialect::Anthropic => None,
+fn request_stream_usage_for(
+    operation: Operation,
+    provider: Provider,
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    match (operation, provider.dialect()) {
+        (Operation::ChatCompletions, Dialect::OpenAi) => request_stream_usage(body),
+        _ => None,
     }
 }
 
@@ -682,11 +708,13 @@ fn translation_streams(observed: &Observed, chat: &translate::ir::ChatRequest) -
 
 fn model_not_on_route(operation: Operation) -> Response {
     match operation {
-        Operation::ChatCompletions => TranslationError::new(
-            TranslationErrorCode::ModelNotSupported,
-            Some("model".to_owned()),
-        )
-        .into_response(),
+        Operation::ChatCompletions | Operation::Embeddings | Operation::Responses => {
+            TranslationError::new(
+                TranslationErrorCode::ModelNotSupported,
+                Some("model".to_owned()),
+            )
+            .into_response()
+        }
         Operation::Messages => GatewayError::ModelNotOnRoute.into_response(),
     }
 }
@@ -747,9 +775,14 @@ async fn forward_native(
     exceeded: &UploadLimit,
     hooks: &ResponseHooks,
 ) -> Result<Response, GatewayError> {
-    let sent = send_upstream(transport, adapter.request(request), attempt, exceeded)
-        .await
-        .map_err(ExchangeError::gateway_error)?;
+    let sent = send_upstream(
+        transport,
+        adapter.request_for(attempt.operation, request),
+        attempt,
+        exceeded,
+    )
+    .await
+    .map_err(ExchangeError::gateway_error)?;
     // A hook's response replaces the upstream's after the attempt was sent.
     Ok(match sent.respond(hooks).await {
         Ok(observed) => native_response(adapter, observed.response),

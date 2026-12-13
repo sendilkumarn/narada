@@ -34,17 +34,18 @@ pub(super) fn request(body: &[u8], operation: Operation, default_output_tokens: 
             .and_then(Value::as_u64)
             .filter(|tokens| *tokens > 0)
     };
-    let requested = match operation {
-        Operation::ChatCompletions => {
-            field("max_completion_tokens").or_else(|| field("max_tokens"))
+    let output = match operation {
+        Operation::ChatCompletions => field("max_completion_tokens")
+            .or_else(|| field("max_tokens"))
+            .unwrap_or(u64::from(default_output_tokens)),
+        Operation::Messages => field("max_tokens").unwrap_or(u64::from(default_output_tokens)),
+        Operation::Responses => {
+            field("max_output_tokens").unwrap_or(u64::from(default_output_tokens))
         }
-        Operation::Messages => field("max_tokens"),
+        Operation::Embeddings => 0,
     };
     Request {
-        tokens: Tokens {
-            input,
-            output: requested.unwrap_or(u64::from(default_output_tokens)),
-        },
+        tokens: Tokens { input, output },
         model: object
             .and_then(|object| object.get("model"))
             .and_then(Value::as_str)
