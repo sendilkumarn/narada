@@ -1519,3 +1519,104 @@ fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
     let (status, log) = server.stop();
     assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
 }
+
+#[test]
+fn provider_presets_route_to_local_ollama_and_cloud_qwen_and_gemini() {
+    let dir = TempDir::new("provider-presets");
+    let ollama_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let qwen_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gemini_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_key = "placeholder-preset-gateway-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        r#"
+[providers.custom.ollama]
+preset = "ollama"
+
+[providers.custom.qwen]
+preset = "qwen"
+
+[providers.custom.gemini]
+preset = "gemini"
+
+[[models]]
+name = "local-first"
+strategy = "priority"
+
+[[models.deployments]]
+provider = "ollama"
+model = "qwen2.5:14b"
+priority = 0
+
+[[models.deployments]]
+provider = "qwen"
+model = "qwen-plus"
+priority = 1
+
+[[models.deployments]]
+provider = "gemini"
+model = "gemini-2.5-flash"
+priority = 2
+"#,
+    );
+
+    let server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            (
+                "NARADA_PROVIDER_OLLAMA_BASE_URL",
+                &format!("http://{}/v1", ollama_upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_PROVIDER_QWEN_BASE_URL",
+                &format!("http://{}/v1", qwen_upstream.local_addr().unwrap()),
+            ),
+            ("NARADA_PROVIDER_QWEN_API_KEY", "placeholder-qwen-key"),
+            (
+                "NARADA_PROVIDER_GEMINI_BASE_URL",
+                &format!("http://{}/v1", gemini_upstream.local_addr().unwrap()),
+            ),
+            ("NARADA_PROVIDER_GEMINI_API_KEY", "placeholder-gemini-key"),
+        ],
+        Some(&config_path),
+    );
+
+    // 1) Local Ollama answers with no Authorization header.
+    let ollama_mock = answer_once(
+        ollama_upstream,
+        200,
+        r#"{"id":"chatcmpl-ollama","object":"chat.completion","model":"qwen2.5:14b","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}"#,
+    );
+    let resp1 = server.send(&chat_request(gateway_key, "local-first", &[]));
+    assert_eq!(resp1.status, 200, "{}", resp1.body);
+    let seen_ollama = ollama_mock.join().unwrap();
+    assert!(seen_ollama.header("authorization").is_none());
+    let ollama_body: Value = serde_json::from_slice(&seen_ollama.body).unwrap();
+    assert_eq!(ollama_body["model"], "qwen2.5:14b");
+
+    // 2) Failover when Ollama is gone -> Qwen fails 503 -> Gemini succeeds with Bearer key.
+    let qwen_mock = answer_once(qwen_upstream, 503, r#"{"error":{"message":"busy"}}"#);
+    let gemini_mock = answer_once(
+        gemini_upstream,
+        200,
+        r#"{"id":"chatcmpl-gemini","object":"chat.completion","model":"gemini-2.5-flash","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":9,"total_tokens":17}}"#,
+    );
+    let resp2 = server.send(&chat_request(gateway_key, "local-first", &[]));
+    assert_eq!(resp2.status, 200, "{}", resp2.body);
+    let seen_qwen = qwen_mock.join().unwrap();
+    assert_eq!(
+        seen_qwen.header("authorization"),
+        Some("Bearer placeholder-qwen-key")
+    );
+    let seen_gemini = gemini_mock.join().unwrap();
+    assert_eq!(
+        seen_gemini.header("authorization"),
+        Some("Bearer placeholder-gemini-key")
+    );
+    let gemini_body: Value = serde_json::from_slice(&seen_gemini.body).unwrap();
+    assert_eq!(gemini_body["model"], "gemini-2.5-flash");
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+}

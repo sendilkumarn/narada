@@ -86,13 +86,114 @@ const fn default_pool_max_idle() -> usize {
     32
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProviderPreset {
+    /// Google Gemini OpenAI-compatible endpoint.
+    Gemini,
+    /// Alibaba Qwen (DashScope International OpenAI-compatible endpoint).
+    Qwen,
+    /// Alibaba Qwen (DashScope China OpenAI-compatible endpoint).
+    QwenCn,
+    /// Local Ollama server (`http://127.0.0.1:11434/v1`, no auth).
+    Ollama,
+    /// Local vLLM server (`http://127.0.0.1:8000/v1`, no auth).
+    Vllm,
+    /// Local LM Studio server (`http://127.0.0.1:1234/v1`, no auth).
+    Lmstudio,
+    /// Local llama.cpp server (`http://127.0.0.1:8080/v1`, no auth).
+    Llamacpp,
+    /// Groq OpenAI-compatible endpoint.
+    Groq,
+    /// OpenRouter OpenAI-compatible endpoint.
+    Openrouter,
+    /// DeepSeek OpenAI-compatible endpoint.
+    Deepseek,
+    /// Together AI OpenAI-compatible endpoint.
+    Together,
+    /// Fireworks AI OpenAI-compatible endpoint.
+    Fireworks,
+}
+
+impl ProviderPreset {
+    const fn defaults(self) -> (DialectSetting, &'static str, AuthSetting) {
+        match self {
+            Self::Gemini => (
+                DialectSetting::OpenAi,
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                AuthSetting::Bearer,
+            ),
+            Self::Qwen => (
+                DialectSetting::OpenAi,
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::QwenCn => (
+                DialectSetting::OpenAi,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::Ollama => (
+                DialectSetting::OpenAi,
+                "http://127.0.0.1:11434/v1",
+                AuthSetting::None,
+            ),
+            Self::Vllm => (
+                DialectSetting::OpenAi,
+                "http://127.0.0.1:8000/v1",
+                AuthSetting::None,
+            ),
+            Self::Lmstudio => (
+                DialectSetting::OpenAi,
+                "http://127.0.0.1:1234/v1",
+                AuthSetting::None,
+            ),
+            Self::Llamacpp => (
+                DialectSetting::OpenAi,
+                "http://127.0.0.1:8080/v1",
+                AuthSetting::None,
+            ),
+            Self::Groq => (
+                DialectSetting::OpenAi,
+                "https://api.groq.com/openai/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::Openrouter => (
+                DialectSetting::OpenAi,
+                "https://openrouter.ai/api/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::Deepseek => (
+                DialectSetting::OpenAi,
+                "https://api.deepseek.com/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::Together => (
+                DialectSetting::OpenAi,
+                "https://api.together.xyz/v1",
+                AuthSetting::Bearer,
+            ),
+            Self::Fireworks => (
+                DialectSetting::OpenAi,
+                "https://api.fireworks.ai/inference/v1",
+                AuthSetting::Bearer,
+            ),
+        }
+    }
+}
+
 /// One `[providers.custom.<name>]` table.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustomProviderConfig {
-    dialect: DialectSetting,
-    base_url: String,
-    auth: AuthSetting,
+    #[serde(default)]
+    preset: Option<ProviderPreset>,
+    #[serde(default)]
+    dialect: Option<DialectSetting>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    auth: Option<AuthSetting>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default = "default_connect_timeout")]
@@ -103,6 +204,15 @@ pub(crate) struct CustomProviderConfig {
     pool_idle_timeout_seconds: u64,
     #[serde(default = "default_pool_max_idle")]
     pool_max_idle_per_host: usize,
+    /// Resolved dialect (explicit or from `preset`), set during validation.
+    #[serde(skip)]
+    resolved_dialect: Option<DialectSetting>,
+    /// Resolved base URL without trailing `/`, set during validation/env load.
+    #[serde(skip)]
+    resolved_base_url: String,
+    /// Resolved auth mode (explicit or from `preset`), set during validation.
+    #[serde(skip)]
+    resolved_auth: Option<AuthSetting>,
     /// From the environment only.
     #[serde(skip)]
     api_key: Option<Secret>,
@@ -116,8 +226,9 @@ impl fmt::Debug for CustomProviderConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CustomProviderConfig")
-            .field("dialect", &self.dialect)
-            .field("auth", &self.auth)
+            .field("preset", &self.preset)
+            .field("dialect", &self.resolved_dialect.or(self.dialect))
+            .field("auth", &self.resolved_auth.or(self.auth))
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("api_key", &self.api_key)
             .finish_non_exhaustive()
@@ -126,14 +237,22 @@ impl fmt::Debug for CustomProviderConfig {
 
 impl CustomProviderConfig {
     pub(crate) fn dialect(&self) -> Dialect {
-        match self.dialect {
+        match self
+            .resolved_dialect
+            .or(self.dialect)
+            .unwrap_or(DialectSetting::OpenAi)
+        {
             DialectSetting::OpenAi => Dialect::OpenAi,
             DialectSetting::Anthropic => Dialect::Anthropic,
         }
     }
 
     pub(crate) fn auth(&self) -> Auth {
-        match self.auth {
+        match self
+            .resolved_auth
+            .or(self.auth)
+            .unwrap_or(AuthSetting::None)
+        {
             AuthSetting::Bearer => Auth::Bearer,
             AuthSetting::ApiKey => Auth::ApiKey,
             AuthSetting::None => Auth::None,
@@ -142,7 +261,7 @@ impl CustomProviderConfig {
 
     /// Validated, without a trailing `/`.
     pub(crate) fn base_url(&self) -> &str {
-        &self.base_url
+        &self.resolved_base_url
     }
 
     pub(crate) fn api_key(&self) -> Option<&Secret> {
@@ -173,7 +292,7 @@ impl CustomProviderConfig {
     /// Enabled with a credential, or with `auth = "none"`, and gateway
     /// access as for the built-in providers.
     pub(crate) fn enablement(&self, name: &str, gateway_access: bool) -> ProviderEnablement {
-        let credential = self.api_key.is_some() || matches!(self.auth, AuthSetting::None);
+        let credential = self.api_key.is_some() || self.auth() == Auth::None;
         let env = registry::credential_env(name);
         let missing_settings = match (gateway_access, credential) {
             (true, true) => return ProviderEnablement::Enabled,
@@ -190,12 +309,29 @@ impl CustomProviderConfig {
             path: format!("providers.custom.{name}.{field}"),
             expected,
         };
-        if !valid_custom_base_url(&self.base_url) {
+        let defaults = self.preset.map(ProviderPreset::defaults);
+        let dialect = self
+            .dialect
+            .or_else(|| defaults.map(|(d, _, _)| d))
+            .ok_or_else(|| invalid("dialect", "'openai' or 'anthropic' (or set preset)"))?;
+        let auth = self
+            .auth
+            .or_else(|| defaults.map(|(_, _, a)| a))
+            .ok_or_else(|| invalid("auth", "'bearer', 'x-api-key', or 'none' (or set preset)"))?;
+        let mut base_url = self
+            .base_url
+            .clone()
+            .or_else(|| defaults.map(|(_, url, _)| url.to_owned()))
+            .ok_or_else(|| invalid("base_url", BASE_URL_EXPECTED))?;
+        if !valid_custom_base_url(&base_url) {
             return Err(invalid("base_url", BASE_URL_EXPECTED));
         }
-        if self.base_url.ends_with('/') {
-            self.base_url.pop();
+        if base_url.ends_with('/') {
+            base_url.pop();
         }
+        self.resolved_dialect = Some(dialect);
+        self.resolved_auth = Some(auth);
+        self.resolved_base_url = base_url;
         for (valid, field, expected) in [
             (
                 CONNECT_TIMEOUT_RANGE.contains(&self.connect_timeout_seconds),
@@ -318,6 +454,23 @@ pub(super) fn load_credentials(
     lookup: impl Fn(&str) -> Result<String, VarError>,
 ) -> Result<(), ConfigError> {
     for (name, provider) in custom {
+        let base_url_env = registry::base_url_env(name);
+        apply_override(
+            &mut provider.resolved_base_url,
+            &lookup,
+            base_url_env,
+            BASE_URL_EXPECTED,
+            |value| {
+                let mut url = value.trim().to_owned();
+                if !valid_custom_base_url(&url) {
+                    return Err(());
+                }
+                if url.ends_with('/') {
+                    url.pop();
+                }
+                Ok(url)
+            },
+        )?;
         let env = registry::credential_env(name);
         apply_override(
             &mut provider.api_key,
@@ -326,7 +479,7 @@ pub(super) fn load_credentials(
             CREDENTIAL_EXPECTED,
             |value| parse_secret(value, 1, 1024).map(Some),
         )?;
-        if matches!(provider.auth, AuthSetting::None) && provider.api_key.is_some() {
+        if provider.auth() == Auth::None && provider.api_key.is_some() {
             return Err(ConfigError::InvalidEnv {
                 name: env,
                 expected: CREDENTIAL_WITH_NO_AUTH,
@@ -661,16 +814,170 @@ mod tests {
     fn tables_reject_unknown_fields_and_missing_required_fields() {
         for input in [
             table("p", "unknown = 1"),
-            "[providers.custom.p]\nbase_url = 'https://a.test'\nauth = 'none'\n".to_owned(),
-            "[providers.custom.p]\ndialect = 'openai'\nauth = 'none'\n".to_owned(),
-            "[providers.custom.p]\ndialect = 'openai'\nbase_url = 'https://a.test'\n".to_owned(),
             "[providers.custom.p]\ndialect = 'gemini'\nbase_url = 'https://a.test'\nauth = 'none'\n"
                 .to_owned(),
             "[providers.custom.p]\ndialect = 'openai'\nbase_url = 'https://a.test'\nauth = 'basic'\n"
                 .to_owned(),
+            format!("[providers.custom.p]\npreset = '{SENTINEL}'\n"),
         ] {
-            assert!(matches!(parse(&input), Err(ConfigError::Toml { .. })), "{input}");
+            let err = parse(&input).unwrap_err();
+            assert!(matches!(err, ConfigError::Toml { .. }), "{input}: {err:?}");
+            assert!(!err.to_string().contains(SENTINEL));
         }
+        assert_entry(
+            &parse("[providers.custom.p]\nbase_url = 'https://a.test'\nauth = 'none'\n")
+                .unwrap_err(),
+            "providers.custom.p.dialect",
+            "'openai' or 'anthropic' (or set preset)",
+        );
+        assert_entry(
+            &parse("[providers.custom.p]\ndialect = 'openai'\nauth = 'none'\n").unwrap_err(),
+            "providers.custom.p.base_url",
+            BASE_URL_EXPECTED,
+        );
+        assert_entry(
+            &parse("[providers.custom.p]\ndialect = 'openai'\nbase_url = 'https://a.test'\n")
+                .unwrap_err(),
+            "providers.custom.p.auth",
+            "'bearer', 'x-api-key', or 'none' (or set preset)",
+        );
+    }
+
+    #[test]
+    fn presets_supply_cloud_and_local_defaults_and_allow_overrides() {
+        let expected = [
+            (
+                "gemini",
+                Dialect::OpenAi,
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                Auth::Bearer,
+            ),
+            (
+                "qwen",
+                Dialect::OpenAi,
+                "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+                Auth::Bearer,
+            ),
+            (
+                "qwen_cn",
+                Dialect::OpenAi,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                Auth::Bearer,
+            ),
+            (
+                "ollama",
+                Dialect::OpenAi,
+                "http://127.0.0.1:11434/v1",
+                Auth::None,
+            ),
+            (
+                "vllm",
+                Dialect::OpenAi,
+                "http://127.0.0.1:8000/v1",
+                Auth::None,
+            ),
+            (
+                "lmstudio",
+                Dialect::OpenAi,
+                "http://127.0.0.1:1234/v1",
+                Auth::None,
+            ),
+            (
+                "llamacpp",
+                Dialect::OpenAi,
+                "http://127.0.0.1:8080/v1",
+                Auth::None,
+            ),
+            (
+                "groq",
+                Dialect::OpenAi,
+                "https://api.groq.com/openai/v1",
+                Auth::Bearer,
+            ),
+            (
+                "openrouter",
+                Dialect::OpenAi,
+                "https://openrouter.ai/api/v1",
+                Auth::Bearer,
+            ),
+            (
+                "deepseek",
+                Dialect::OpenAi,
+                "https://api.deepseek.com/v1",
+                Auth::Bearer,
+            ),
+            (
+                "together",
+                Dialect::OpenAi,
+                "https://api.together.xyz/v1",
+                Auth::Bearer,
+            ),
+            (
+                "fireworks",
+                Dialect::OpenAi,
+                "https://api.fireworks.ai/inference/v1",
+                Auth::Bearer,
+            ),
+        ];
+
+        for (preset, dialect, base_url, auth) in expected {
+            let input = format!("[providers.custom.{preset}]\npreset = '{preset}'\n");
+            let config = parse(&input).unwrap_or_else(|e| panic!("{preset}: {e}"));
+            let (_, settings) = config
+                .custom_providers()
+                .find(|(provider, _)| provider.name() == preset)
+                .unwrap();
+            assert_eq!(settings.dialect(), dialect, "{preset}");
+            assert_eq!(settings.base_url(), base_url, "{preset}");
+            assert_eq!(settings.auth(), auth, "{preset}");
+        }
+
+        // Explicit TOML fields override preset defaults.
+        let overridden = parse(
+            "[providers.custom.local_vllm]\n\
+             preset = 'vllm'\n\
+             base_url = 'http://127.0.0.1:8088/v1/'\n\
+             auth = 'bearer'\n",
+        )
+        .unwrap();
+        let (_, settings) = overridden.custom_providers().next().unwrap();
+        assert_eq!(settings.dialect(), Dialect::OpenAi);
+        assert_eq!(settings.base_url(), "http://127.0.0.1:8088/v1");
+        assert_eq!(settings.auth(), Auth::Bearer);
+    }
+
+    #[test]
+    fn env_base_url_overrides_preset_and_is_validated() {
+        let input = "[providers.custom.ollama]\npreset = 'ollama'\n";
+        let config = load(
+            "base-url-override",
+            input,
+            &[
+                ("NARADA_GATEWAY_API_KEYS", GATEWAY_KEY),
+                (
+                    "NARADA_PROVIDER_OLLAMA_BASE_URL",
+                    "http://127.0.0.1:19999/v1/",
+                ),
+            ],
+        )
+        .unwrap();
+        let (provider, settings) = config.custom_providers().next().unwrap();
+        assert_eq!(settings.base_url(), "http://127.0.0.1:19999/v1");
+        assert_eq!(config.enablement(provider), ProviderEnablement::Enabled);
+
+        let err = load(
+            "base-url-invalid",
+            input,
+            &[("NARADA_PROVIDER_OLLAMA_BASE_URL", "http://10.0.0.1/v1")],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidEnv {
+                name: "NARADA_PROVIDER_OLLAMA_BASE_URL",
+                expected: BASE_URL_EXPECTED,
+            }
+        ));
     }
 
     #[test]
