@@ -67,6 +67,7 @@ pub(crate) struct Config {
     pub(crate) providers: ProvidersConfig,
     pub(crate) translation: TranslationConfig,
     pub(crate) routing: RoutingConfig,
+    pub(crate) cache: CacheConfig,
     pub(crate) metering: MeteringConfig,
     pub(crate) limits: LimitsConfig,
     storage: StorageConfig,
@@ -88,6 +89,7 @@ struct FileConfig {
     providers: ProvidersConfig,
     translation: TranslationConfig,
     routing: RoutingConfig,
+    cache: CacheConfig,
     metering: MeteringConfig,
     limits: LimitsConfig,
     storage: StorageConfig,
@@ -99,6 +101,99 @@ struct FileConfig {
     pricing: Vec<PricingSpec>,
     webhooks: Vec<FileWebhook>,
     plugins: Vec<plugins::PluginSpec>,
+}
+
+const CACHE_MAX_ENTRIES_RANGE: std::ops::RangeInclusive<usize> = 1..=100_000;
+const CACHE_MAX_ENTRY_BYTES_RANGE: std::ops::RangeInclusive<usize> = 1_024..=4_194_304;
+const CACHE_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 1..=86_400;
+
+/// Opt-in bounded in-memory deterministic response cache (`[cache]`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CacheConfig {
+    enabled: bool,
+    max_entries: usize,
+    max_entry_bytes: usize,
+    ttl_seconds: u64,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_entries: 1024,
+            max_entry_bytes: 65_536,
+            ttl_seconds: 300,
+        }
+    }
+}
+
+impl CacheConfig {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn settings(&self) -> crate::cache::CacheSettings {
+        crate::cache::CacheSettings {
+            max_entries: self.max_entries,
+            max_entry_bytes: self.max_entry_bytes,
+            ttl: Duration::from_secs(self.ttl_seconds),
+        }
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: &impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<(), ConfigError> {
+        apply_override(
+            &mut self.enabled,
+            lookup,
+            "NARADA_CACHE_ENABLED",
+            "true or false",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.max_entries,
+            lookup,
+            "NARADA_CACHE_MAX_ENTRIES",
+            "an integer from 1 to 100000",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.max_entry_bytes,
+            lookup,
+            "NARADA_CACHE_MAX_ENTRY_BYTES",
+            "an integer from 1024 to 4194304",
+            str::parse,
+        )?;
+        apply_override(
+            &mut self.ttl_seconds,
+            lookup,
+            "NARADA_CACHE_TTL_SECONDS",
+            "an integer from 1 to 86400",
+            str::parse,
+        )?;
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !CACHE_MAX_ENTRIES_RANGE.contains(&self.max_entries) {
+            return Err(ConfigError::InvalidSetting(
+                "cache.max_entries must be between 1 and 100000",
+            ));
+        }
+        if !CACHE_MAX_ENTRY_BYTES_RANGE.contains(&self.max_entry_bytes) {
+            return Err(ConfigError::InvalidSetting(
+                "cache.max_entry_bytes must be between 1024 and 4194304",
+            ));
+        }
+        if !CACHE_TTL_SECONDS_RANGE.contains(&self.ttl_seconds) {
+            return Err(ConfigError::InvalidSetting(
+                "cache.ttl_seconds must be between 1 and 86400",
+            ));
+        }
+        Ok(())
+    }
 }
 
 const USAGE_RETENTION_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=36_500;
@@ -2088,6 +2183,7 @@ impl Config {
         custom::load_credentials(&mut config.providers.custom, &lookup)?;
         config.translation.apply_env_overrides(&lookup)?;
         config.routing.apply_env_overrides(&lookup)?;
+        config.cache.apply_env_overrides(&lookup)?;
         config.metering.apply_env_overrides(&lookup)?;
         config.limits.apply_env_overrides(&lookup)?;
         config.storage.apply_env_overrides(&lookup)?;
@@ -2136,6 +2232,7 @@ impl Config {
         config.providers.anthropic.validate()?;
         config.translation.validate()?;
         config.routing.validate()?;
+        config.cache.validate()?;
         config.metering.validate()?;
         config.limits.validate()?;
         config.storage.validate()?;
@@ -2186,6 +2283,7 @@ impl Config {
             providers: file.providers,
             translation: file.translation,
             routing: file.routing,
+            cache: file.cache,
             metering: file.metering,
             limits: file.limits,
             storage: file.storage,

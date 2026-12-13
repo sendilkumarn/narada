@@ -3,6 +3,7 @@
 mod access;
 mod admin;
 mod auth;
+mod cache;
 mod catalog;
 mod cli;
 mod cluster;
