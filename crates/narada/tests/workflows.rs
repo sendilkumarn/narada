@@ -377,7 +377,6 @@ fn assert_no_connection(listener: &TcpListener) {
     );
 }
 
-#[cfg(feature = "wasm")]
 fn metric_value(exposition: &str, series: &str) -> Option<String> {
     exposition.lines().find_map(|line| {
         let rest = line.strip_prefix(series)?;
@@ -1518,4 +1517,542 @@ fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
 
     let (status, log) = server.stop();
     assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+}
+
+#[test]
+fn provider_presets_route_to_local_ollama_and_cloud_qwen_and_gemini() {
+    let dir = TempDir::new("provider-presets");
+    let ollama_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let qwen_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gemini_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_key = "placeholder-preset-gateway-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        r#"
+[providers.custom.ollama]
+preset = "ollama"
+
+[providers.custom.qwen]
+preset = "qwen"
+
+[providers.custom.gemini]
+preset = "gemini"
+
+[[models]]
+name = "local-first"
+strategy = "priority"
+
+[[models.deployments]]
+provider = "ollama"
+model = "qwen2.5:14b"
+priority = 0
+
+[[models.deployments]]
+provider = "qwen"
+model = "qwen-plus"
+priority = 1
+
+[[models.deployments]]
+provider = "gemini"
+model = "gemini-2.5-flash"
+priority = 2
+"#,
+    );
+
+    let server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            (
+                "NARADA_PROVIDER_OLLAMA_BASE_URL",
+                &format!("http://{}/v1", ollama_upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_PROVIDER_QWEN_BASE_URL",
+                &format!("http://{}/v1", qwen_upstream.local_addr().unwrap()),
+            ),
+            ("NARADA_PROVIDER_QWEN_API_KEY", "placeholder-qwen-key"),
+            (
+                "NARADA_PROVIDER_GEMINI_BASE_URL",
+                &format!("http://{}/v1", gemini_upstream.local_addr().unwrap()),
+            ),
+            ("NARADA_PROVIDER_GEMINI_API_KEY", "placeholder-gemini-key"),
+        ],
+        Some(&config_path),
+    );
+
+    // 1) Local Ollama answers with no Authorization header.
+    let ollama_mock = answer_once(
+        ollama_upstream,
+        200,
+        r#"{"id":"chatcmpl-ollama","object":"chat.completion","model":"qwen2.5:14b","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}"#,
+    );
+    let resp1 = server.send(&chat_request(gateway_key, "local-first", &[]));
+    assert_eq!(resp1.status, 200, "{}", resp1.body);
+    let seen_ollama = ollama_mock.join().unwrap();
+    assert!(seen_ollama.header("authorization").is_none());
+    let ollama_body: Value = serde_json::from_slice(&seen_ollama.body).unwrap();
+    assert_eq!(ollama_body["model"], "qwen2.5:14b");
+
+    // 2) Failover when Ollama is gone -> Qwen fails 503 -> Gemini succeeds with Bearer key.
+    let qwen_mock = answer_once(qwen_upstream, 503, r#"{"error":{"message":"busy"}}"#);
+    let gemini_mock = answer_once(
+        gemini_upstream,
+        200,
+        r#"{"id":"chatcmpl-gemini","object":"chat.completion","model":"gemini-2.5-flash","choices":[],"usage":{"prompt_tokens":8,"completion_tokens":9,"total_tokens":17}}"#,
+    );
+    let resp2 = server.send(&chat_request(gateway_key, "local-first", &[]));
+    assert_eq!(resp2.status, 200, "{}", resp2.body);
+    let seen_qwen = qwen_mock.join().unwrap();
+    assert_eq!(
+        seen_qwen.header("authorization"),
+        Some("Bearer placeholder-qwen-key")
+    );
+    let seen_gemini = gemini_mock.join().unwrap();
+    assert_eq!(
+        seen_gemini.header("authorization"),
+        Some("Bearer placeholder-gemini-key")
+    );
+    let gemini_body: Value = serde_json::from_slice(&seen_gemini.body).unwrap();
+    assert_eq!(gemini_body["model"], "gemini-2.5-flash");
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn encode_aws_event_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+    let mut header_bytes = Vec::new();
+    for (name, value) in headers {
+        header_bytes.push(u8::try_from(name.len()).unwrap());
+        header_bytes.extend_from_slice(name.as_bytes());
+        header_bytes.push(7);
+        header_bytes.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+        header_bytes.extend_from_slice(value.as_bytes());
+    }
+    let total_len = u32::try_from(16 + header_bytes.len() + payload.len()).unwrap();
+    let headers_len = u32::try_from(header_bytes.len()).unwrap();
+    let mut frame = Vec::with_capacity(total_len as usize);
+    frame.extend_from_slice(&total_len.to_be_bytes());
+    frame.extend_from_slice(&headers_len.to_be_bytes());
+    frame.extend_from_slice(&crc32_ieee(&frame[..8]).to_be_bytes());
+    frame.extend_from_slice(&header_bytes);
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(&crc32_ieee(&frame).to_be_bytes());
+    frame
+}
+
+fn answer_raw_once(
+    listener: &TcpListener,
+    status: u16,
+    content_type: &str,
+    extra_headers: &str,
+    body: Vec<u8>,
+) -> ReceivedRequest {
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    let mut reader = BufReader::new(stream);
+    let received = read_http_request(&mut reader);
+    let head = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\n{extra_headers}Connection: close\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    reader.get_mut().write_all(head.as_bytes()).unwrap();
+    reader.get_mut().write_all(&body).unwrap();
+    received
+}
+
+#[test]
+fn native_gemini_and_bedrock_providers_serve_json_and_streaming_chat() {
+    let dir = TempDir::new("gemini-bedrock-native");
+    let usage_log = dir.0.join("usage.jsonl");
+    let gemini_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bedrock_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_key = "placeholder-native-gateway-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        format!(
+            r#"
+[metering]
+usage_log_path = "{}"
+
+[providers.custom.gemini_native]
+preset = "gemini_native"
+
+[providers.custom.bedrock]
+preset = "bedrock"
+region = "us-east-1"
+
+[[models]]
+name = "gemini-fast"
+
+[[models.deployments]]
+provider = "gemini_native"
+model = "gemini-2.5-flash"
+
+[[models]]
+name = "bedrock-claude"
+
+[[models.deployments]]
+provider = "bedrock"
+model = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+"#,
+            usage_log.display()
+        ),
+    );
+
+    let server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            (
+                "NARADA_PROVIDER_GEMINI_NATIVE_BASE_URL",
+                &format!("http://{}/v1beta", gemini_upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_PROVIDER_GEMINI_NATIVE_API_KEY",
+                "placeholder-goog-key",
+            ),
+            (
+                "NARADA_PROVIDER_BEDROCK_BASE_URL",
+                &format!("http://{}", bedrock_upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_PROVIDER_BEDROCK_ACCESS_KEY_ID",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            (
+                "NARADA_PROVIDER_BEDROCK_SECRET_ACCESS_KEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+        ],
+        Some(&config_path),
+    );
+
+    // 1) Native Gemini JSON + SSE streaming
+    let gemini_handle = thread::spawn(move || {
+        let req1 = answer_raw_once(
+            &gemini_upstream,
+            200,
+            "application/json",
+            "x-goog-request-id: goog-req-1\r\n",
+            br#"{"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"Hello from Gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5}}"#.to_vec(),
+        );
+        let sse = concat!(
+            "data: {\"responseId\":\"g2\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Streamed \"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2}}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":4}}\n\n",
+        );
+        let req2 = answer_raw_once(
+            &gemini_upstream,
+            200,
+            "text/event-stream",
+            "",
+            sse.as_bytes().to_vec(),
+        );
+        (req1, req2)
+    });
+
+    let g_resp = server.send(&chat_request(gateway_key, "gemini-fast", &[]));
+    assert_eq!(g_resp.status, 200, "{}", g_resp.body);
+    assert_eq!(g_resp.header("x-upstream-request-id"), Some("goog-req-1"));
+    let g_json = g_resp.json();
+    assert_eq!(
+        g_json["choices"][0]["message"]["content"],
+        "Hello from Gemini"
+    );
+    assert_eq!(g_json["usage"]["prompt_tokens"], 12);
+    assert_eq!(g_json["usage"]["completion_tokens"], 5);
+
+    let g_stream_body = json!({
+        "model": "gemini-fast",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let g_stream_resp = server.send(&post_json(
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {gateway_key}"))],
+        &g_stream_body,
+    ));
+    assert_eq!(g_stream_resp.status, 200, "{}", g_stream_resp.body);
+    assert!(g_stream_resp.body.contains("Streamed "));
+    assert!(g_stream_resp.body.contains("Gemini"));
+    assert!(g_stream_resp.body.contains("data: [DONE]"));
+
+    let (g_req1, g_req2) = gemini_handle.join().unwrap();
+    assert!(
+        g_req1
+            .request_line
+            .starts_with("POST /v1beta/models/gemini-2.5-flash:generateContent "),
+        "{}",
+        g_req1.request_line
+    );
+    assert_eq!(
+        g_req1.header("x-goog-api-key"),
+        Some("placeholder-goog-key")
+    );
+    assert!(
+        g_req2
+            .request_line
+            .starts_with("POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse "),
+        "{}",
+        g_req2.request_line
+    );
+
+    // 2) Native Bedrock Converse JSON + EventStream binary streaming with SigV4
+    let bedrock_handle = thread::spawn(move || {
+        let req1 = answer_raw_once(
+            &bedrock_upstream,
+            200,
+            "application/json",
+            "x-amzn-requestid: amzn-req-1\r\n",
+            br#"{"output":{"message":{"role":"assistant","content":[{"text":"Hello from Bedrock"}]}},"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":6}}"#.to_vec(),
+        );
+        let mut wire = encode_aws_event_frame(
+            &[(":message-type", "event"), (":event-type", "messageStart")],
+            br#"{"role":"assistant"}"#,
+        );
+        wire.extend(encode_aws_event_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "contentBlockDelta"),
+            ],
+            br#"{"contentBlockIndex":0,"delta":{"text":"Streamed Bedrock"}}"#,
+        ));
+        wire.extend(encode_aws_event_frame(
+            &[(":message-type", "event"), (":event-type", "messageStop")],
+            br#"{"stopReason":"end_turn"}"#,
+        ));
+        wire.extend(encode_aws_event_frame(
+            &[(":message-type", "event"), (":event-type", "metadata")],
+            br#"{"usage":{"inputTokens":9,"outputTokens":3}}"#,
+        ));
+        let req2 = answer_raw_once(
+            &bedrock_upstream,
+            200,
+            "application/vnd.amazon.eventstream",
+            "x-amzn-requestid: amzn-req-2\r\n",
+            wire,
+        );
+        (req1, req2)
+    });
+
+    let b_resp = server.send(&chat_request(gateway_key, "bedrock-claude", &[]));
+    assert_eq!(b_resp.status, 200, "{}", b_resp.body);
+    assert_eq!(b_resp.header("x-upstream-request-id"), Some("amzn-req-1"));
+    let b_json = b_resp.json();
+    assert_eq!(
+        b_json["choices"][0]["message"]["content"],
+        "Hello from Bedrock"
+    );
+    assert_eq!(b_json["usage"]["prompt_tokens"], 15);
+    assert_eq!(b_json["usage"]["completion_tokens"], 6);
+
+    let b_stream_body = json!({
+        "model": "bedrock-claude",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let b_stream_resp = server.send(&post_json(
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {gateway_key}"))],
+        &b_stream_body,
+    ));
+    assert_eq!(b_stream_resp.status, 200, "{}", b_stream_resp.body);
+    assert!(b_stream_resp.body.contains("Streamed Bedrock"));
+    assert!(b_stream_resp.body.contains("data: [DONE]"));
+
+    let (b_req1, b_req2) = bedrock_handle.join().unwrap();
+    assert!(
+        b_req1
+            .request_line
+            .starts_with("POST /model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse "),
+        "{}",
+        b_req1.request_line
+    );
+    assert!(
+        b_req1
+            .header("authorization")
+            .is_some_and(|v| v.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/"))
+    );
+    assert!(b_req1.header("x-amz-date").is_some());
+    assert!(b_req1.header("x-amz-content-sha256").is_some());
+    assert!(
+        b_req2.request_line.starts_with(
+            "POST /model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse-stream "
+        ),
+        "{}",
+        b_req2.request_line
+    );
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+
+    // All four metered requests (JSON + streaming for both providers) landed in usage.jsonl.
+    let lines: Vec<Value> = fs::read_to_string(&usage_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["provider"] == "gemini_native" && e["usage"]["input_tokens"] == 12),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["provider"] == "gemini_native" && e["usage"]["input_tokens"] == 7),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["provider"] == "bedrock" && e["usage"]["input_tokens"] == 15),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["provider"] == "bedrock" && e["usage"]["input_tokens"] == 9),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn deterministic_cache_and_usage_tag_attribution_workflow() {
+    let dir = TempDir::new("cache-and-tags");
+    let usage_log = dir.0.join("usage.jsonl");
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = free_port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let gateway_key = "placeholder-cache-gateway-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        format!(
+            r#"
+[metering]
+usage_log_path = "{}"
+
+[cache]
+enabled = true
+max_entries = 16
+max_entry_bytes = 65536
+ttl_seconds = 60
+"#,
+            usage_log.display()
+        ),
+    );
+
+    let mut server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+            (
+                "NARADA_OPENAI_BASE_URL",
+                &format!("http://{}/v1", upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_ADMIN_KEYS",
+                &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
+            ),
+            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+        ],
+        Some(&config_path),
+    );
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+
+    // Only ONE upstream call should happen across two identical temperature=0 requests.
+    let mock = answer_once(
+        upstream,
+        200,
+        r#"{"id":"chatcmpl-cached","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"deterministic"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
+    );
+
+    let body = json!({
+        "model": "gpt-5",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "2+2?"}]
+    })
+    .to_string();
+    let auth = format!("Bearer {gateway_key}");
+
+    let req1 = post_json(
+        "/v1/chat/completions",
+        &[
+            ("Authorization", auth.as_str()),
+            ("x-narada-tag", "checkout/svc:user-42"),
+        ],
+        &body,
+    );
+    let resp1 = server.send(&req1);
+    assert_eq!(resp1.status, 200, "{}", resp1.body);
+    assert_eq!(resp1.header("x-narada-cache"), Some("MISS"));
+    assert_eq!(
+        resp1.json()["choices"][0]["message"]["content"],
+        "deterministic"
+    );
+    let _ = mock.join().unwrap();
+
+    // Second identical request is answered from cache without contacting upstream.
+    let resp2 = server.send(&req1);
+    assert_eq!(resp2.status, 200, "{}", resp2.body);
+    assert_eq!(resp2.header("x-narada-cache"), Some("HIT"));
+    assert_eq!(
+        resp2.json()["choices"][0]["message"]["content"],
+        "deterministic"
+    );
+
+    // Prometheus metrics record 1 miss and 1 hit.
+    let metrics = admin_request(admin, "GET", "/metrics", None);
+    assert_eq!(metrics.status, 200);
+    assert_eq!(
+        metric_value(
+            &metrics.body,
+            r#"narada_cache_lookups_total{result="miss"}"#
+        )
+        .as_deref(),
+        Some("1"),
+        "{}",
+        metrics.body
+    );
+    assert_eq!(
+        metric_value(&metrics.body, r#"narada_cache_lookups_total{result="hit"}"#).as_deref(),
+        Some("1"),
+        "{}",
+        metrics.body
+    );
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+
+    // Usage log contains the single upstream attempt with the sanitized custom tag.
+    let lines: Vec<Value> = fs::read_to_string(&usage_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(lines[0]["tag"], "checkout/svc:user-42");
+    assert_eq!(lines[0]["usage"]["input_tokens"], 10);
 }

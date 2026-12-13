@@ -42,7 +42,11 @@
     'Storage is not configured, so management views are unavailable. ' +
     'Set storage.sqlite_path to manage tenants, aliases, and pricing here.';
 
-  const state = { key: null, storage: true, render: 0, audit: null };
+  const state = { key: null, role: 'admin', storage: true, render: 0, audit: null };
+
+  function isReadOnly() {
+    return state.role === 'read_only';
+  }
 
   /* ---- DOM helpers ---- */
 
@@ -114,7 +118,15 @@
   }
 
   function button(label, onclick, kind) {
-    return h('button', { type: 'button', class: kind || '', text: label, onclick });
+    const readOnlyBlocked = isReadOnly() && kind === 'danger';
+    return h('button', {
+      type: 'button',
+      class: kind || '',
+      text: label,
+      disabled: readOnlyBlocked,
+      title: readOnlyBlocked ? 'Read-only admin key' : null,
+      onclick: readOnlyBlocked ? null : onclick
+    });
   }
 
   function display(value) {
@@ -275,6 +287,7 @@
 
   function showLogin() {
     $('nav').hidden = true;
+    $('role-badge').hidden = true;
     $('sign-out').hidden = true;
     $('view').hidden = true;
     $('view').replaceChildren();
@@ -284,11 +297,16 @@
 
   function signOut(message) {
     state.key = null;
+    state.role = 'admin';
     state.render += 1;
     state.audit = null;
     writeKey(null);
     say(message || '', message ? 'error' : '');
     showLogin();
+  }
+
+  function applyRole() {
+    $('role-badge').hidden = !state.key || !isReadOnly();
   }
 
   function applyStorage() {
@@ -307,6 +325,15 @@
     $('nav').hidden = false;
     $('sign-out').hidden = false;
     $('view').hidden = false;
+    try {
+      const status = await api('GET', '/status');
+      state.role = status.role === 'read_only' ? 'read_only' : 'admin';
+      state.storage = status.storage !== false;
+      applyRole();
+      applyStorage();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return;
+    }
     await render();
   }
 
@@ -356,13 +383,16 @@
 
   async function overview() {
     const status = await api('GET', '/status');
+    state.role = status.role === 'read_only' ? 'read_only' : 'admin';
     state.storage = status.storage !== false;
+    applyRole();
     applyStorage();
     const catalog = status.catalog || {};
     const content = fragment([
       h('h2', { text: 'Overview' }),
       cards([
         ['Version', status.version],
+        ['Role', isReadOnly() ? 'Read-only' : 'Admin'],
         ['Uptime', uptime(status.uptime_seconds)],
         ['Storage', status.storage ? 'Configured' : 'Not configured'],
         ['Providers', Array.isArray(status.providers) && status.providers.length ? status.providers.join(', ') : 'None enabled']
@@ -552,15 +582,28 @@
 
   /* A form panel that submits body() through send(). */
   function formPanel(title, controls, label, send) {
-    const submit = h('button', { type: 'submit', class: 'primary', text: label });
+    const readOnly = isReadOnly();
+    const submit = h('button', {
+      type: 'submit',
+      class: 'primary',
+      text: label,
+      disabled: readOnly,
+      title: readOnly ? 'Read-only admin key' : null
+    });
     return h('form', {
       class: 'panel',
       onsubmit: (event) => {
         event.preventDefault();
+        if (isReadOnly()) return;
         say('');
         act(submit, () => send(controls.read()));
       }
-    }, [h('h3', { text: title }), controls.node, h('div', { class: 'actions' }, submit)]);
+    }, [
+      h('h3', { text: title }),
+      readOnly ? h('p', { class: 'hint', text: 'Read-only admin key: write actions are disabled.' }) : null,
+      controls.node,
+      h('div', { class: 'actions' }, submit)
+    ]);
   }
 
   function confirmDelete(what) {

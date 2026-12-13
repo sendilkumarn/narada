@@ -93,6 +93,11 @@ impl BufferedInference {
             }
 
             let mut strip_usage = false;
+            enum TranslatedKind {
+                Anthropic,
+                Gemini,
+                Bedrock,
+            }
             let (request, translated) = match adapter {
                 Adapter::Anthropic(anthropic) if self.operation == Operation::ChatCompletions => {
                     let chat = match &mut chat {
@@ -112,13 +117,62 @@ impl BufferedInference {
                             translate::anthropic::request::encode(chat).into(),
                             headers.get(REQUEST_ID_HEADER),
                         ),
-                        Some(&*chat),
+                        Some((TranslatedKind::Anthropic, &*chat)),
                     )
+                }
+                Adapter::Gemini(gemini) if self.operation == Operation::ChatCompletions => {
+                    let chat = match &mut chat {
+                        Some(chat) => chat,
+                        None => match decode_alias(
+                            &body,
+                            self.inference.default_max_tokens,
+                            provider.capabilities(),
+                        ) {
+                            Ok(decoded) => chat.insert(decoded),
+                            Err(error) => return unsent(sent, error.into_response()),
+                        },
+                    };
+                    chat.model = deployment.model.to_string();
+                    let req = match gemini.translated_request(
+                        &deployment.model,
+                        chat.stream,
+                        translate::gemini::encode_request(chat).into(),
+                        headers.get(REQUEST_ID_HEADER),
+                    ) {
+                        Ok(req) => req,
+                        Err(_) => return unsent(sent, GatewayError::UpstreamError.into_response()),
+                    };
+                    (req, Some((TranslatedKind::Gemini, &*chat)))
+                }
+                Adapter::Bedrock(bedrock) if self.operation == Operation::ChatCompletions => {
+                    let chat = match &mut chat {
+                        Some(chat) => chat,
+                        None => match decode_alias(
+                            &body,
+                            self.inference.default_max_tokens,
+                            provider.capabilities(),
+                        ) {
+                            Ok(decoded) => chat.insert(decoded),
+                            Err(error) => return unsent(sent, error.into_response()),
+                        },
+                    };
+                    chat.model = deployment.model.to_string();
+                    let req = match bedrock.translated_request(
+                        &deployment.model,
+                        chat.stream,
+                        translate::bedrock::encode_request(chat).into(),
+                        headers.get(REQUEST_ID_HEADER),
+                    ) {
+                        Ok(req) => req,
+                        Err(_) => return unsent(sent, GatewayError::UpstreamError.into_response()),
+                    };
+                    (req, Some((TranslatedKind::Bedrock, &*chat)))
                 }
                 _ => {
                     let rewritten = match adapter {
                         Adapter::OpenAi(_) => openai::with_model(&body, &deployment.model),
                         Adapter::Anthropic(_) => anthropic::with_model(&body, &deployment.model),
+                        Adapter::Gemini(_) | Adapter::Bedrock(_) => None,
                     };
                     let Some(mut rewritten) = rewritten else {
                         return unsent(sent, GatewayError::UpstreamError.into_response());
@@ -137,6 +191,7 @@ impl BufferedInference {
                 meter: caller.meter.clone(),
                 request_id: caller.request_id,
                 principal: caller.principal.clone(),
+                tag: caller.tag.clone(),
                 operation: self.operation,
                 provider,
                 mode: if translated.is_some() {
@@ -198,10 +253,20 @@ impl BufferedInference {
             };
             return match result {
                 Ok(observed) => match translated {
-                    Some(chat) => {
+                    Some((kind, chat)) => {
                         let watch = translation_streams(&observed, chat);
                         let (upstream, report) = observed.into_parts();
-                        let response = translate::response_with_model(upstream, chat, alias).await;
+                        let response = match kind {
+                            TranslatedKind::Anthropic => {
+                                translate::response_with_model(upstream, chat, alias).await
+                            }
+                            TranslatedKind::Gemini => {
+                                translate::gemini_response_with_model(upstream, chat, alias).await
+                            }
+                            TranslatedKind::Bedrock => {
+                                translate::bedrock_response_with_model(upstream, chat, alias).await
+                            }
+                        };
                         mark_upstream(if watch {
                             report.watch(response)
                         } else {

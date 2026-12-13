@@ -32,6 +32,7 @@ use crate::{
 };
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
+const AWS_EVENT_STREAM: &[u8] = b"application/vnd.amazon.eventstream";
 
 /// The prices of one request's snapshot and the destination of its usage
 /// events. Cheap to clone.
@@ -60,6 +61,8 @@ pub(super) struct Attempt {
     pub(super) meter: Meter,
     pub(super) request_id: Uuid,
     pub(super) principal: Principal,
+    /// Optional sanitized custom attribution tag (`x-narada-tag` / `x-narada-user`).
+    pub(super) tag: Option<Arc<str>>,
     pub(super) operation: Operation,
     pub(super) provider: Provider,
     pub(super) mode: &'static str,
@@ -94,6 +97,7 @@ impl Attempt {
             meter,
             request_id,
             principal,
+            tag: None,
             operation,
             provider,
             mode,
@@ -118,16 +122,24 @@ impl Attempt {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        let streaming = upstream
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.as_bytes().get(..EVENT_STREAM.len()))
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
-        // Native OpenAI chat is the only OpenAI format; Anthropic bodies are
-        // observed before translation.
+        let content_type = upstream.headers().get(header::CONTENT_TYPE);
+        let streaming = content_type.is_some_and(|value| {
+            let bytes = value.as_bytes();
+            let is_sse = bytes
+                .get(..EVENT_STREAM.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
+            let is_aws_es = bytes
+                .get(..AWS_EVENT_STREAM.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(AWS_EVENT_STREAM));
+            is_sse || is_aws_es
+        });
+        // Native OpenAI chat is the only OpenAI format; translated providers
+        // are observed before translation.
         let format = match self.provider.dialect() {
             Dialect::OpenAi => Format::OpenAiChat,
             Dialect::Anthropic => Format::AnthropicMessages,
+            Dialect::Gemini => Format::GeminiGenerateContent,
+            Dialect::Bedrock => Format::BedrockConverse,
         };
         let strip = self.strip_usage && streaming;
         let report = Arc::new(Report {
@@ -310,6 +322,7 @@ impl Draft {
             key_id: Arc::from(principal.key_id()),
             organization: principal.organization().map(Arc::from),
             team: principal.team().map(Arc::from),
+            tag: attempt.tag,
             route: match attempt.operation {
                 Operation::ChatCompletions => "chat_completions",
                 Operation::Messages => "messages",

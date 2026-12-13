@@ -21,7 +21,7 @@ use axum::{
     Extension, Router,
     body::{Body, Bytes, HttpBody, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -36,6 +36,7 @@ use crate::{
     auth::{
         Authenticator, CredentialHeaders, GatewayAuth, GatewayKeys, log_denied, require_gateway_key,
     },
+    cache::{CACHE_STATUS_HEADER, ResponseCache, extract_usage_tag},
     control::snapshot::{Live, Snapshot},
     error::{ErrorDialect, GatewayError, apply_dialect},
     limits::Estimate,
@@ -83,6 +84,8 @@ pub(crate) struct Inference {
     metrics: Arc<Metrics>,
     /// WebAssembly hooks; always `None` without the `wasm` feature.
     plugins: Option<Arc<Plugins>>,
+    /// Opt-in bounded deterministic response cache.
+    cache: Option<Arc<ResponseCache>>,
 }
 
 /// Inference settings that do not change while serving.
@@ -115,6 +118,7 @@ impl Inference {
             default_output_tokens: settings.default_output_tokens,
             metrics,
             plugins: None,
+            cache: None,
         }
     }
 
@@ -122,6 +126,12 @@ impl Inference {
     /// every request buffered.
     pub(crate) fn with_plugins(mut self, plugins: Option<Arc<Plugins>>) -> Self {
         self.plugins = plugins;
+        self
+    }
+
+    /// Enables the bounded deterministic response cache.
+    pub(crate) fn with_cache(mut self, cache: Option<Arc<ResponseCache>>) -> Self {
+        self.cache = cache;
         self
     }
 
@@ -530,6 +540,40 @@ async fn buffered(
         Err(error) => return error.into_response(),
     };
     let meter = inference.meter(&snapshot);
+    let tag: Option<Arc<str>> = extract_usage_tag(&parts.headers).map(Arc::from);
+
+    let cache_key = if state.operation == Operation::ChatCompletions
+        && let Some(cache) = &inference.cache
+    {
+        match cache.cache_key(&principal, &parts.headers, &body) {
+            Some(key) => {
+                if let Some(cached) = cache.get(&key) {
+                    inference.metrics.cache_lookup(true);
+                    admitted.not_sent();
+                    return (
+                        StatusCode::OK,
+                        [
+                            (
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            ),
+                            (
+                                header::HeaderName::from_static(CACHE_STATUS_HEADER),
+                                HeaderValue::from_static("HIT"),
+                            ),
+                        ],
+                        cached,
+                    )
+                        .into_response();
+                }
+                inference.metrics.cache_lookup(false);
+                Some(key)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     if let Some(alias) = alias {
         if exceeded.0.load(Ordering::Acquire) {
@@ -539,6 +583,7 @@ async fn buffered(
         let caller = Caller {
             request_id,
             principal,
+            tag,
             admitted,
             snapshot,
             meter,
@@ -547,6 +592,7 @@ async fn buffered(
         let response = state
             .route_alias(alias, rule, parts.headers, body, &caller, &exceeded)
             .await;
+        let response = maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
         return caller.admitted.hold(response);
     }
 
@@ -578,6 +624,7 @@ async fn buffered(
             Provider::Anthropic,
             "translated",
         );
+        attempt.tag = tag;
         attempt.hook = admitted.hook();
         let sent = match send_upstream(transport, request, attempt, &exceeded).await {
             Ok(sent) => sent.respond(&hooks).await,
@@ -588,11 +635,14 @@ async fn buffered(
                 let watch = translation_streams(&observed, &chat);
                 let (upstream, report) = observed.into_parts();
                 let response = translate::response(upstream, &chat, model).await;
-                admitted.hold(mark_upstream(if watch {
+                let response = mark_upstream(if watch {
                     report.watch(response)
                 } else {
                     response
-                }))
+                });
+                let response =
+                    maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
+                admitted.hold(response)
             }
             Err(response) => admitted.hold(response),
         };
@@ -611,6 +661,7 @@ async fn buffered(
         native,
         "native",
     );
+    attempt.tag = tag;
     attempt.hook = admitted.hook();
     // Only OpenAI omits stream usage unless asked.
     let body = match request_stream_usage_for(native, &body) {
@@ -629,8 +680,41 @@ async fn buffered(
     )
     .await
     {
-        Ok(response) => admitted.hold(response),
+        Ok(response) => {
+            let response = maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
+            admitted.hold(response)
+        }
         Err(error) => error.into_response(),
+    }
+}
+
+async fn maybe_store_cache(
+    cache: Option<&ResponseCache>,
+    key: Option<[u8; 32]>,
+    response: Response,
+) -> Response {
+    let (Some(cache), Some(key)) = (cache, key) else {
+        return response;
+    };
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if response.status() != StatusCode::OK || !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    match to_bytes(body, 4 * 1024 * 1024).await {
+        Ok(bytes) => {
+            cache.insert(key, bytes.clone());
+            parts.headers.insert(
+                header::HeaderName::from_static(CACHE_STATUS_HEADER),
+                HeaderValue::from_static("MISS"),
+            );
+            Response::from_parts(parts, Body::from(bytes))
+        }
+        Err(_) => GatewayError::UpstreamError.into_response(),
     }
 }
 
@@ -638,6 +722,7 @@ async fn buffered(
 struct Caller {
     request_id: Uuid,
     principal: Principal,
+    tag: Option<Arc<str>>,
     admitted: Admitted,
     /// The snapshot read at the request's start.
     snapshot: Arc<Snapshot>,
@@ -670,7 +755,7 @@ fn native_provider(operation: Operation) -> Provider {
 fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
     match provider.dialect() {
         Dialect::OpenAi => request_stream_usage(body),
-        Dialect::Anthropic => None,
+        Dialect::Anthropic | Dialect::Gemini | Dialect::Bedrock => None,
     }
 }
 
@@ -727,6 +812,7 @@ async fn forward(
         native.upstream.0.provider(),
         "native",
     );
+    attempt.tag = extract_usage_tag(request.headers()).map(Arc::from);
     attempt.hook = admitted.hook();
     // Plugins make every request buffered, so none apply here.
     forward_native(
@@ -1055,6 +1141,7 @@ mod tests {
                     Dialect::Anthropic => Adapter::Anthropic(
                         Anthropic::new(&format!("http://{address}"), ANTHROPIC_KEY).unwrap(),
                     ),
+                    Dialect::Gemini | Dialect::Bedrock => unreachable!(),
                 };
                 let transport = Transport::new(&TransportSettings {
                     connect_timeout: DEADLINE,
@@ -1081,6 +1168,7 @@ mod tests {
         match provider.dialect() {
             Dialect::OpenAi => Operation::ChatCompletions.path(),
             Dialect::Anthropic => Operation::Messages.path(),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
     }
 
@@ -1243,6 +1331,7 @@ mod tests {
             Dialect::Anthropic => {
                 json!({"type": "error", "error": {"type": kind, "message": message}})
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let body: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(body, expected);
@@ -1300,6 +1389,7 @@ mod tests {
                     ),
                 ][..],
             ),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1397,6 +1487,7 @@ mod tests {
                 assert!(headers.get_all("x-api-key").iter().eq([ANTHROPIC_KEY]));
                 assert!(!headers.contains_key(header::AUTHORIZATION));
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
         assert_eq!(headers[REQUEST_ID_HEADER], request_id);
         for dropped in [
