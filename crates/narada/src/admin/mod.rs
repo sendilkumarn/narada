@@ -267,6 +267,7 @@ async fn authenticate(
         return AdminError::Forbidden.into_response();
     }
     request.extensions_mut().insert(Actor(actor));
+    request.extensions_mut().insert(role);
     next.run(request).await
 }
 
