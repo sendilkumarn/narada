@@ -13,6 +13,9 @@ use hyper::body::Frame;
 
 use super::{
     anthropic::response::EventDecoder,
+    bedrock::BedrockStreamDecoder,
+    eventstream::{EventStreamDecoder, MAX_FRAME_BYTES},
+    gemini::GeminiStreamDecoder,
     ir::StreamEvent,
     openai::response::{ChunkEncoder, ResponseContext},
     sse::{MAX_EVENT_BYTES, SseParser},
@@ -99,6 +102,214 @@ impl HttpBody for TranslatedBody {
                 None => {
                     self.upstream = None;
                     return Poll::Ready(Some(Err(TruncatedStream.into())));
+                }
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.upstream.is_none() && self.pending_error.is_none()
+    }
+}
+
+/// Adapt an upstream Gemini SSE body (`streamGenerateContent?alt=sse`) into a
+/// Chat Completions SSE body.
+pub(crate) fn translate_gemini_stream<B>(upstream: B, ctx: ResponseContext) -> Body
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    Body::new(GeminiTranslatedBody {
+        upstream: Some(Body::new(upstream)),
+        parser: SseParser::new(MAX_EVENT_BYTES),
+        decoder: GeminiStreamDecoder::default(),
+        encoder: ChunkEncoder::new(ctx),
+        pending_error: None,
+    })
+}
+
+struct GeminiTranslatedBody {
+    upstream: Option<Body>,
+    parser: SseParser,
+    decoder: GeminiStreamDecoder,
+    encoder: ChunkEncoder,
+    pending_error: Option<BoxError>,
+}
+
+impl GeminiTranslatedBody {
+    fn encode_frame(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) -> Result<bool, BoxError> {
+        while let Some(event) = self.parser.next_event(&mut bytes)? {
+            if event.data == "[DONE]" {
+                for ev in self.decoder.finish() {
+                    output.extend(self.encoder.encode(&ev));
+                }
+                return Ok(true);
+            }
+            for ev in self.decoder.decode_chunk(&event.data)? {
+                let done = matches!(ev, StreamEvent::End | StreamEvent::Error(_));
+                output.extend(self.encoder.encode(&ev));
+                if done {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl HttpBody for GeminiTranslatedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some(error) = self.pending_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        while let Some(upstream) = &mut self.upstream {
+            match ready!(Pin::new(upstream).poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    let Ok(bytes) = frame.into_data() else {
+                        continue;
+                    };
+                    let mut output = Vec::new();
+                    match self.encode_frame(&bytes, &mut output) {
+                        Ok(false) => {}
+                        Ok(true) => self.upstream = None,
+                        Err(error) => {
+                            self.upstream = None;
+                            if output.is_empty() {
+                                return Poll::Ready(Some(Err(error)));
+                            }
+                            self.pending_error = Some(error);
+                        }
+                    }
+                    if !output.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(output)))));
+                    }
+                }
+                Some(Err(error)) => {
+                    self.upstream = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                None => {
+                    self.upstream = None;
+                    let mut output = Vec::new();
+                    for ev in self.decoder.finish() {
+                        output.extend(self.encoder.encode(&ev));
+                    }
+                    if !output.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(output)))));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+        Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.upstream.is_none() && self.pending_error.is_none()
+    }
+}
+
+/// Adapt an upstream Amazon Bedrock `ConverseStream` EventStream binary body
+/// into a Chat Completions SSE body.
+pub(crate) fn translate_bedrock_stream<B>(upstream: B, ctx: ResponseContext, id: String) -> Body
+where
+    B: HttpBody<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    Body::new(BedrockTranslatedBody {
+        upstream: Some(Body::new(upstream)),
+        framing: EventStreamDecoder::new(MAX_FRAME_BYTES),
+        decoder: BedrockStreamDecoder::new(id),
+        encoder: ChunkEncoder::new(ctx),
+        pending_error: None,
+    })
+}
+
+struct BedrockTranslatedBody {
+    upstream: Option<Body>,
+    framing: EventStreamDecoder,
+    decoder: BedrockStreamDecoder,
+    encoder: ChunkEncoder,
+    pending_error: Option<BoxError>,
+}
+
+impl BedrockTranslatedBody {
+    fn encode_frame(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) -> Result<bool, BoxError> {
+        loop {
+            let Some(msg) = self.framing.next_message(&mut bytes)? else {
+                if bytes.is_empty() {
+                    return Ok(false);
+                }
+                continue;
+            };
+            for ev in self.decoder.decode_event(&msg)? {
+                let done = matches!(ev, StreamEvent::End | StreamEvent::Error(_));
+                output.extend(self.encoder.encode(&ev));
+                if done {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
+impl HttpBody for BedrockTranslatedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some(error) = self.pending_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
+        while let Some(upstream) = &mut self.upstream {
+            match ready!(Pin::new(upstream).poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    let Ok(bytes) = frame.into_data() else {
+                        continue;
+                    };
+                    let mut output = Vec::new();
+                    match self.encode_frame(&bytes, &mut output) {
+                        Ok(false) => {}
+                        Ok(true) => self.upstream = None,
+                        Err(error) => {
+                            self.upstream = None;
+                            if output.is_empty() {
+                                return Poll::Ready(Some(Err(error)));
+                            }
+                            self.pending_error = Some(error);
+                        }
+                    }
+                    if !output.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(output)))));
+                    }
+                }
+                Some(Err(error)) => {
+                    self.upstream = None;
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+                None => {
+                    self.upstream = None;
+                    if !self.framing.is_empty() {
+                        return Poll::Ready(Some(Err(TruncatedStream.into())));
+                    }
+                    let mut output = Vec::new();
+                    for ev in self.decoder.finish() {
+                        output.extend(self.encoder.encode(&ev));
+                    }
+                    if !output.is_empty() {
+                        return Poll::Ready(Some(Ok(Frame::data(Bytes::from(output)))));
+                    }
+                    return Poll::Ready(None);
                 }
             }
         }

@@ -703,6 +703,117 @@ const ADMIN_KEYS_ENV_EXPECTED: &str = "comma-separated id:sha256 or id:sha256:ro
      with unique ids of 1 to 64 characters from a-z, 0-9, '-', or '_', unique sha256 values of \
      64 lowercase hexadecimal characters, and optional role 'admin' or 'read_only'";
 
+/// Optional inbound TLS (and optional mTLS) settings for a listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TlsConfig {
+    cert_path: Option<PathBuf>,
+    key_path: Option<PathBuf>,
+    client_ca_path: Option<PathBuf>,
+}
+
+impl TlsConfig {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.cert_path.is_some() && self.key_path.is_some()
+    }
+
+    pub(crate) fn cert_path(&self) -> Option<&Path> {
+        self.cert_path.as_deref()
+    }
+
+    pub(crate) fn key_path(&self) -> Option<&Path> {
+        self.key_path.as_deref()
+    }
+
+    pub(crate) fn client_ca_path(&self) -> Option<&Path> {
+        self.client_ca_path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(cert: PathBuf, key: PathBuf, client_ca: Option<PathBuf>) -> Self {
+        Self {
+            cert_path: Some(cert),
+            key_path: Some(key),
+            client_ca_path: client_ca,
+        }
+    }
+
+    fn apply_env_overrides(
+        &mut self,
+        lookup: &impl Fn(&str) -> Result<String, VarError>,
+        cert_env: &'static str,
+        key_env: &'static str,
+        ca_env: &'static str,
+    ) -> Result<(), ConfigError> {
+        let parse_path = |value: &str| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0) {
+                Err(())
+            } else {
+                Ok(Some(PathBuf::from(trimmed)))
+            }
+        };
+        apply_override(
+            &mut self.cert_path,
+            lookup,
+            cert_env,
+            "a non-empty file path",
+            parse_path,
+        )?;
+        apply_override(
+            &mut self.key_path,
+            lookup,
+            key_env,
+            "a non-empty file path",
+            parse_path,
+        )?;
+        apply_override(
+            &mut self.client_ca_path,
+            lookup,
+            ca_env,
+            "a non-empty file path",
+            parse_path,
+        )?;
+        Ok(())
+    }
+
+    fn validate(&self, prefix: &str) -> Result<(), ConfigError> {
+        let valid_path = |p: &Path| {
+            let s = p.to_str();
+            s.is_some_and(|s| !s.trim().is_empty() && !s.bytes().any(|b| b == 0))
+        };
+        for (field, path) in [
+            ("cert_path", &self.cert_path),
+            ("key_path", &self.key_path),
+            ("client_ca_path", &self.client_ca_path),
+        ] {
+            if let Some(p) = path
+                && !valid_path(p)
+            {
+                return Err(ConfigError::InvalidEntry {
+                    path: format!("{prefix}.tls.{field}"),
+                    expected: "a non-empty file path",
+                });
+            }
+        }
+        match (&self.cert_path, &self.key_path, &self.client_ca_path) {
+            (Some(_), None, _) => Err(ConfigError::InvalidEntry {
+                path: format!("{prefix}.tls.key_path"),
+                expected: "set alongside cert_path",
+            }),
+            (None, Some(_), _) => Err(ConfigError::InvalidEntry {
+                path: format!("{prefix}.tls.cert_path"),
+                expected: "set alongside key_path",
+            }),
+            (None, None, Some(_)) => Err(ConfigError::InvalidEntry {
+                path: format!("{prefix}.tls.client_ca_path"),
+                expected: "only alongside cert_path and key_path",
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// The admin listener and its keys (`[admin]`).
 #[derive(Debug)]
 pub(crate) struct AdminConfig {
@@ -713,6 +824,7 @@ pub(crate) struct AdminConfig {
     keys_from_env: bool,
     /// Whether `/metrics` is served without an admin key.
     metrics_public: bool,
+    tls: TlsConfig,
 }
 
 impl Default for AdminConfig {
@@ -723,6 +835,7 @@ impl Default for AdminConfig {
             keys: Vec::new(),
             keys_from_env: false,
             metrics_public: false,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -742,6 +855,10 @@ impl AdminConfig {
         self.metrics_public
     }
 
+    pub(crate) fn tls(&self) -> &TlsConfig {
+        &self.tls
+    }
+
     fn validate(&self, server: &ServerConfig) -> Result<(), ConfigError> {
         if self.port == 0 {
             return Err(ConfigError::InvalidSetting("admin.port must be nonzero"));
@@ -753,6 +870,7 @@ impl AdminConfig {
                 "admin.port must differ from server.port when admin.host and server.host overlap",
             ));
         }
+        self.tls.validate("admin")?;
         Ok(())
     }
 }
@@ -769,6 +887,13 @@ pub(crate) enum AdminRole {
 }
 
 impl AdminRole {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value {
             "admin" => Some(Self::Admin),
@@ -819,6 +944,7 @@ struct FileAdminConfig {
     port: u16,
     keys: Vec<FileAdminKey>,
     metrics_public: bool,
+    tls: TlsConfig,
 }
 
 impl Default for FileAdminConfig {
@@ -829,6 +955,7 @@ impl Default for FileAdminConfig {
             port: defaults.port,
             keys: Vec::new(),
             metrics_public: defaults.metrics_public,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -887,6 +1014,7 @@ impl FileAdminConfig {
             keys,
             keys_from_env: false,
             metrics_public: self.metrics_public,
+            tls: self.tls,
         })
     }
 }
@@ -1458,7 +1586,7 @@ impl ProviderConfig {
     fn validate(&mut self) -> Result<(), ConfigError> {
         let settings = self.provider.settings();
         if let Some(base_url) = &mut self.base_url {
-            if !valid_provider_base_url(base_url) {
+            if !valid_https_or_loopback_base_url(base_url) {
                 return Err(ConfigError::InvalidSetting(
                     settings.base_url.invalid_setting,
                 ));
@@ -1513,13 +1641,35 @@ impl ProviderConfig {
 
 fn valid_provider_base_url(value: &str) -> bool {
     value.parse::<Uri>().is_ok_and(|uri| {
-        matches!(uri.scheme_str(), Some("http" | "https"))
+        uri.scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
             && uri.authority().is_some_and(|authority| {
                 !authority.as_str().contains('@') && !matches!(authority.host(), "" | "[]")
             })
             && uri.query().is_none()
             && !value.contains('#')
     })
+}
+
+/// Requires `https://`, or `http://` only for loopback hosts (`localhost`,
+/// `127.0.0.0/8`, `::1`) so provider API keys are never sent over plaintext
+/// HTTP to remote hosts.
+fn valid_https_or_loopback_base_url(value: &str) -> bool {
+    if !valid_provider_base_url(value) {
+        return false;
+    }
+    let Ok(uri) = value.parse::<Uri>() else {
+        return false;
+    };
+    match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => true,
+        Some(s) if s.eq_ignore_ascii_case("http") => uri.host().is_some_and(|host| {
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        }),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1541,6 +1691,7 @@ pub(crate) struct ServerConfig {
     header_read_timeout_seconds: u64,
     request_body_timeout_seconds: u64,
     max_connections: usize,
+    tls: TlsConfig,
 }
 
 impl Default for ServerConfig {
@@ -1553,6 +1704,7 @@ impl Default for ServerConfig {
             header_read_timeout_seconds: 30,
             request_body_timeout_seconds: 60,
             max_connections: 10_000,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -1580,6 +1732,10 @@ impl ServerConfig {
     /// The connections each listener serves at once.
     pub(crate) fn max_connections(&self) -> usize {
         self.max_connections
+    }
+
+    pub(crate) fn tls(&self) -> &TlsConfig {
+        &self.tls
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -1611,6 +1767,7 @@ impl ServerConfig {
                 "server.max_connections must be between 1 and 1000000",
             ));
         }
+        self.tls.validate("server")?;
         Ok(())
     }
 }
@@ -1899,6 +2056,12 @@ impl Config {
             "an integer from 1 to 1000000",
             str::parse,
         )?;
+        config.server.tls.apply_env_overrides(
+            &lookup,
+            "NARADA_SERVER_TLS_CERT_PATH",
+            "NARADA_SERVER_TLS_KEY_PATH",
+            "NARADA_SERVER_TLS_CLIENT_CA_PATH",
+        )?;
         apply_override(
             &mut config.logging.level,
             &lookup,
@@ -1959,6 +2122,12 @@ impl Config {
             "NARADA_ADMIN_METRICS_PUBLIC",
             "true or false",
             str::parse,
+        )?;
+        config.admin.tls.apply_env_overrides(
+            &lookup,
+            "NARADA_ADMIN_TLS_CERT_PATH",
+            "NARADA_ADMIN_TLS_KEY_PATH",
+            "NARADA_ADMIN_TLS_CLIENT_CA_PATH",
         )?;
         config.telemetry.apply_env_overrides(&lookup)?;
 
@@ -3315,6 +3484,8 @@ mod tests {
             "https://upstream.example/url-sentinel#",
             "https://upstream.example/v1#url-sentinel",
             "http://bad host/url-sentinel",
+            "http://api.openai.com/v1",
+            "http://10.0.0.1/v1",
         ] {
             let input = format!("[providers.openai]\nbase_url = '{value}'");
             let errors = [
@@ -6470,5 +6641,59 @@ mod tests {
         };
         let config = load_file("webhook-audit-storage", input, with_storage).unwrap();
         assert!(config.webhooks[0].wants(webhooks::EventKind::Audit));
+    }
+
+    #[test]
+    fn inbound_tls_config_validates_toml_and_env_overrides() {
+        // Default: TLS disabled.
+        let cfg = Config::default();
+        assert!(!cfg.server.tls().is_enabled());
+        assert!(!cfg.admin.tls().is_enabled());
+
+        // Partial TLS config rejected.
+        for (input, path) in [
+            (
+                "[server.tls]\ncert_path = '/tmp/c.pem'\n",
+                "server.tls.key_path",
+            ),
+            (
+                "[server.tls]\nkey_path = '/tmp/k.pem'\n",
+                "server.tls.cert_path",
+            ),
+            (
+                "[server.tls]\nclient_ca_path = '/tmp/ca.pem'\n",
+                "server.tls.client_ca_path",
+            ),
+            (
+                "[admin.tls]\ncert_path = '/tmp/c.pem'\n",
+                "admin.tls.key_path",
+            ),
+        ] {
+            let err = load_file("tls", input, no_env).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::InvalidEntry { path: p, .. } if p == path),
+                "{input}: {err:?}"
+            );
+        }
+
+        // Valid TOML + env overrides.
+        let cfg = Config::load_with_env(
+            None,
+            env_from(&[
+                ("NARADA_SERVER_TLS_CERT_PATH", "/etc/narada/server.crt"),
+                ("NARADA_SERVER_TLS_KEY_PATH", "/etc/narada/server.key"),
+                ("NARADA_SERVER_TLS_CLIENT_CA_PATH", "/etc/narada/ca.crt"),
+                ("NARADA_ADMIN_TLS_CERT_PATH", "/etc/narada/admin.crt"),
+                ("NARADA_ADMIN_TLS_KEY_PATH", "/etc/narada/admin.key"),
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.server.tls().is_enabled());
+        assert_eq!(
+            cfg.server.tls().client_ca_path(),
+            Some(Path::new("/etc/narada/ca.crt"))
+        );
+        assert!(cfg.admin.tls().is_enabled());
+        assert!(cfg.admin.tls().client_ca_path().is_none());
     }
 }

@@ -86,7 +86,11 @@ pub(crate) struct Deployment {
 impl Deployment {
     fn serves(&self, operation: Operation) -> bool {
         match operation {
-            Operation::ChatCompletions | Operation::Messages => true,
+            Operation::ChatCompletions => true,
+            Operation::Messages => matches!(
+                self.provider.dialect(),
+                Dialect::Anthropic | Dialect::OpenAi
+            ),
             Operation::Embeddings | Operation::Responses => {
                 self.provider.dialect() == Dialect::OpenAi
             }

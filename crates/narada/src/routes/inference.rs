@@ -252,11 +252,10 @@ impl Inference {
                 provider.is_built_in() && provider.capabilities().supports_operation(operation)
             });
             let any_capable = inference.providers.iter().any(|(adapter, _)| {
-                operation == Operation::Messages
-                    || adapter
-                        .provider()
-                        .capabilities()
-                        .supports_operation(operation)
+                let provider = adapter.provider();
+                (operation == Operation::Messages
+                    && matches!(provider.dialect(), Dialect::Anthropic | Dialect::OpenAi))
+                    || provider.capabilities().supports_operation(operation)
             });
             let buffered_state = BufferedInference {
                 inference: Arc::clone(&inference),
@@ -1088,6 +1087,7 @@ mod tests {
                     Dialect::Anthropic => Adapter::Anthropic(
                         Anthropic::new(&format!("http://{address}"), ANTHROPIC_KEY).unwrap(),
                     ),
+                    Dialect::Gemini | Dialect::Bedrock => unreachable!(),
                 };
                 let transport = Transport::new(&TransportSettings {
                     connect_timeout: DEADLINE,
@@ -1114,6 +1114,7 @@ mod tests {
         match provider.dialect() {
             Dialect::OpenAi => Operation::ChatCompletions.path(),
             Dialect::Anthropic => Operation::Messages.path(),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
     }
 
@@ -1276,6 +1277,7 @@ mod tests {
             Dialect::Anthropic => {
                 json!({"type": "error", "error": {"type": kind, "message": message}})
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let body: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(body, expected);
@@ -1333,6 +1335,7 @@ mod tests {
                     ),
                 ][..],
             ),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1430,6 +1433,7 @@ mod tests {
                 assert!(headers.get_all("x-api-key").iter().eq([ANTHROPIC_KEY]));
                 assert!(!headers.contains_key(header::AUTHORIZATION));
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
         assert_eq!(headers[REQUEST_ID_HEADER], request_id);
         for dropped in [

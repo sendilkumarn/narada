@@ -32,6 +32,7 @@ use crate::{
 };
 
 const EVENT_STREAM: &[u8] = b"text/event-stream";
+const AWS_EVENT_STREAM: &[u8] = b"application/vnd.amazon.eventstream";
 
 /// The prices of one request's snapshot and the destination of its usage
 /// events. Cheap to clone.
@@ -118,15 +119,25 @@ impl Attempt {
         B: HttpBody<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        let streaming = upstream
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.as_bytes().get(..EVENT_STREAM.len()))
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
+        let content_type = upstream.headers().get(header::CONTENT_TYPE);
+        let streaming = content_type.is_some_and(|value| {
+            let bytes = value.as_bytes();
+            let is_sse = bytes
+                .get(..EVENT_STREAM.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(EVENT_STREAM));
+            let is_aws_es = bytes
+                .get(..AWS_EVENT_STREAM.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(AWS_EVENT_STREAM));
+            is_sse || is_aws_es
+        });
+        // Native OpenAI chat/responses and translated providers are observed
+        // before client translation.
         let format = match (self.provider.dialect(), self.operation) {
             (Dialect::OpenAi, Operation::Responses) => Format::OpenAiResponses,
             (Dialect::OpenAi, _) => Format::OpenAiChat,
             (Dialect::Anthropic, _) => Format::AnthropicMessages,
+            (Dialect::Gemini, _) => Format::GeminiGenerateContent,
+            (Dialect::Bedrock, _) => Format::BedrockConverse,
         };
         let strip = self.strip_usage && streaming;
         let report = Arc::new(Report {

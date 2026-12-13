@@ -1,8 +1,11 @@
 pub(crate) mod anthropic;
+pub(crate) mod bedrock;
 pub(crate) mod capabilities;
+pub(crate) mod gemini;
 mod headers;
 pub(crate) mod openai;
 pub(crate) mod registry;
+pub(crate) mod sigv4;
 
 use axum::{
     body::Body,
@@ -17,6 +20,8 @@ use self::capabilities::{Dialect, Operation, Provider};
 pub(crate) enum Adapter {
     OpenAi(openai::OpenAi),
     Anthropic(anthropic::Anthropic),
+    Gemini(gemini::Gemini),
+    Bedrock(bedrock::Bedrock),
 }
 
 impl Adapter {
@@ -29,6 +34,8 @@ impl Adapter {
         Ok(match endpoint.provider.dialect() {
             Dialect::OpenAi => Self::OpenAi(openai::OpenAi::with_endpoint(endpoint)?),
             Dialect::Anthropic => Self::Anthropic(anthropic::Anthropic::with_endpoint(endpoint)?),
+            Dialect::Gemini => Self::Gemini(gemini::Gemini::with_endpoint(endpoint)?),
+            Dialect::Bedrock => Self::Bedrock(bedrock::Bedrock::with_endpoint(endpoint)?),
         })
     }
 
@@ -36,6 +43,8 @@ impl Adapter {
         match self {
             Self::OpenAi(adapter) => adapter.provider(),
             Self::Anthropic(adapter) => adapter.provider(),
+            Self::Gemini(adapter) => adapter.provider(),
+            Self::Bedrock(adapter) => adapter.provider(),
         }
     }
 
@@ -44,6 +53,7 @@ impl Adapter {
         match self {
             Self::OpenAi(adapter) => adapter.request(client),
             Self::Anthropic(adapter) => adapter.request(client),
+            Self::Gemini(_) | Self::Bedrock(_) => client,
         }
     }
 
@@ -51,6 +61,7 @@ impl Adapter {
         match self {
             Self::OpenAi(adapter) => adapter.request_for(operation, client),
             Self::Anthropic(adapter) => adapter.request(client),
+            Self::Gemini(_) | Self::Bedrock(_) => client,
         }
     }
 
@@ -58,6 +69,8 @@ impl Adapter {
         match self {
             Self::OpenAi(_) => openai::response_headers(upstream),
             Self::Anthropic(_) => anthropic::response_headers(upstream),
+            Self::Gemini(_) => gemini::response_headers(upstream),
+            Self::Bedrock(_) => bedrock::response_headers(upstream),
         }
     }
 }
@@ -69,6 +82,10 @@ pub(crate) enum Auth {
     Bearer,
     /// `x-api-key: <key>`.
     ApiKey,
+    /// `x-goog-api-key: <key>`.
+    GoogApiKey,
+    /// AWS Signature Version 4 (`authorization: AWS4-HMAC-SHA256 ...`).
+    AwsSigV4,
     /// No credential header.
     None,
 }
@@ -79,8 +96,10 @@ pub(crate) struct Endpoint<'a> {
     pub(crate) provider: Provider,
     pub(crate) base_url: &'a str,
     pub(crate) auth: Auth,
-    /// Required unless `auth` is [`Auth::None`].
+    /// Required for `Bearer`, `ApiKey`, and `GoogApiKey`.
     pub(crate) api_key: Option<&'a str>,
+    /// Required for `AwsSigV4`.
+    pub(crate) aws_credentials: Option<sigv4::AwsCredentials<'a>>,
     pub(crate) headers: &'a [(HeaderName, HeaderValue)],
 }
 
@@ -110,7 +129,7 @@ impl Upstream {
         let authority = uri.authority().ok_or(EndpointError::Url)?;
         let host = HeaderValue::from_str(authority.as_str()).map_err(|_| EndpointError::Url)?;
         let credential = match (endpoint.auth, endpoint.api_key) {
-            (Auth::None, _) => None,
+            (Auth::None | Auth::AwsSigV4, _) => None,
             (_, None) => return Err(EndpointError::Credential),
             (Auth::Bearer, Some(key)) => Some((
                 header::AUTHORIZATION,
@@ -118,6 +137,10 @@ impl Upstream {
             )),
             (Auth::ApiKey, Some(key)) => Some((
                 HeaderName::from_static("x-api-key"),
+                HeaderValue::from_str(key),
+            )),
+            (Auth::GoogApiKey, Some(key)) => Some((
+                HeaderName::from_static("x-goog-api-key"),
                 HeaderValue::from_str(key),
             )),
         };
@@ -224,6 +247,7 @@ mod tests {
             base_url: "http://[::1]:1234/base",
             auth,
             api_key,
+            aws_credentials: None,
             headers: &headers,
         };
         let key = Some("placeholder-provider-key");

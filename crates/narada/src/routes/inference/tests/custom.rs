@@ -53,13 +53,14 @@ fn upstream(
 ) -> (Adapter, Transport) {
     let base_url = match provider.dialect() {
         Dialect::OpenAi => format!("http://{address}/v1"),
-        Dialect::Anthropic => format!("http://{address}"),
+        Dialect::Anthropic | Dialect::Gemini | Dialect::Bedrock => format!("http://{address}"),
     };
     let adapter = Adapter::new(&Endpoint {
         provider,
         base_url: &base_url,
         auth,
-        api_key: (auth != Auth::None).then_some(CUSTOM_KEY),
+        api_key: (auth != Auth::None && auth != Auth::AwsSigV4).then_some(CUSTOM_KEY),
+        aws_credentials: None,
         headers,
     })
     .unwrap();
@@ -474,6 +475,7 @@ async fn logs_hold_neither_the_credential_nor_static_header_values() {
                             Dialect::Anthropic => {
                                 respond(&listener, "request-id", 200, ANTHROPIC_JSON).await
                             }
+                            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
                         }
                     }
                 );

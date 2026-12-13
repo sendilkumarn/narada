@@ -81,6 +81,46 @@ pub(crate) fn credential_env(name: &str) -> &'static str {
     ))
 }
 
+/// The environment variable of a custom provider's base URL override.
+pub(crate) fn base_url_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_BASE_URL",
+        name.to_ascii_uppercase()
+    ))
+}
+
+/// The environment variable of a custom provider's AWS region override.
+pub(crate) fn region_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_REGION",
+        name.to_ascii_uppercase()
+    ))
+}
+
+/// The environment variable of a custom provider's AWS access key ID (`aws-sigv4`).
+pub(crate) fn aws_access_key_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_ACCESS_KEY_ID",
+        name.to_ascii_uppercase()
+    ))
+}
+
+/// The environment variable of a custom provider's AWS secret access key (`aws-sigv4`).
+pub(crate) fn aws_secret_key_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_SECRET_ACCESS_KEY",
+        name.to_ascii_uppercase()
+    ))
+}
+
+/// The environment variable of a custom provider's optional AWS session token (`aws-sigv4`).
+pub(crate) fn aws_session_token_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_SESSION_TOKEN",
+        name.to_ascii_uppercase()
+    ))
+}
+
 /// Returns a `'static` copy of `value`, shared by equal values.
 ///
 /// Custom provider names and the setting names derived from them are

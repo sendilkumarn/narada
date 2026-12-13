@@ -4,7 +4,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{Extract, Extracted, Usage};
-use crate::translate::sse::{MAX_EVENT_BYTES, SseParser};
+use crate::translate::{
+    eventstream::{EventStreamDecoder, MAX_FRAME_BYTES},
+    sse::{MAX_EVENT_BYTES, SseParser},
+};
 
 /// JSON response bodies are observed up to this many bytes.
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
@@ -16,11 +19,14 @@ pub(crate) enum Format {
     OpenAiChat,
     OpenAiResponses,
     AnthropicMessages,
+    GeminiGenerateContent,
+    BedrockConverse,
 }
 
 /// An extractor for one response body.
 ///
-/// `streaming` is whether the response content type is `text/event-stream`.
+/// `streaming` is whether the response is a streaming content type
+/// (`text/event-stream` or `application/vnd.amazon.eventstream`).
 pub(crate) fn extractor(format: Format, streaming: bool) -> Box<dyn Extract> {
     match (format, streaming) {
         (Format::OpenAiChat, true) => Box::new(SseExtractor::<OpenAiStream>::default()),
@@ -28,6 +34,8 @@ pub(crate) fn extractor(format: Format, streaming: bool) -> Box<dyn Extract> {
             Box::new(SseExtractor::<OpenAiResponsesStream>::default())
         }
         (Format::AnthropicMessages, true) => Box::new(SseExtractor::<AnthropicStream>::default()),
+        (Format::GeminiGenerateContent, true) => Box::new(SseExtractor::<GeminiStream>::default()),
+        (Format::BedrockConverse, true) => Box::new(BedrockStreamExtractor::default()),
         (format, false) => Box::new(JsonExtractor::new(format, MAX_JSON_BYTES)),
     }
 }
@@ -97,6 +105,29 @@ fn anthropic_usage(value: &Value) -> Result<Usage, InvalidUsage> {
     Ok(usage)
 }
 
+fn gemini_usage(value: &Value) -> Result<Usage, InvalidUsage> {
+    let object = value.as_object().ok_or(InvalidUsage)?;
+    let prompt = counter(object, "promptTokenCount")?.unwrap_or(0);
+    let cached = counter(object, "cachedContentTokenCount")?.unwrap_or(0);
+    let output = counter(object, "candidatesTokenCount")?.unwrap_or(0);
+    Ok(Usage {
+        input_tokens: prompt.saturating_sub(cached),
+        output_tokens: output,
+        cache_read_tokens: cached,
+        cache_write_tokens: 0,
+    })
+}
+
+fn bedrock_usage(value: &Value) -> Result<Usage, InvalidUsage> {
+    let object = value.as_object().ok_or(InvalidUsage)?;
+    Ok(Usage {
+        input_tokens: counter(object, "inputTokens")?.unwrap_or(0),
+        output_tokens: counter(object, "outputTokens")?.unwrap_or(0),
+        cache_read_tokens: counter(object, "cacheReadInputTokens")?.unwrap_or(0),
+        cache_write_tokens: counter(object, "cacheWriteInputTokens")?.unwrap_or(0),
+    })
+}
+
 /// The provider-reported model, if it is 1–256 visible ASCII.
 fn reported_model(value: Option<&Value>) -> Option<String> {
     let model = value?.as_str()?;
@@ -144,24 +175,48 @@ impl Extract for JsonExtractor {
         #[derive(Deserialize)]
         struct Response {
             model: Option<Value>,
+            #[serde(rename = "modelVersion")]
+            model_version: Option<Value>,
             usage: Option<Value>,
+            #[serde(rename = "usageMetadata")]
+            usage_metadata: Option<Value>,
         }
 
         let Ok(response) = serde_json::from_slice::<Response>(&self.body) else {
             return Extracted::default();
         };
-        let usage = response.usage.as_ref().and_then(|usage| {
-            match self.format {
-                Format::OpenAiChat => openai_usage(usage),
-                Format::OpenAiResponses => openai_responses_usage(usage),
-                Format::AnthropicMessages => anthropic_usage(usage),
-            }
-            .ok()
-        });
-        Extracted {
-            usage,
-            model: reported_model(response.model.as_ref()),
-        }
+        let (usage, model) = match self.format {
+            Format::OpenAiChat => (
+                response.usage.as_ref().and_then(|u| openai_usage(u).ok()),
+                reported_model(response.model.as_ref()),
+            ),
+            Format::OpenAiResponses => (
+                response
+                    .usage
+                    .as_ref()
+                    .and_then(|u| openai_responses_usage(u).ok()),
+                reported_model(response.model.as_ref()),
+            ),
+            Format::AnthropicMessages => (
+                response
+                    .usage
+                    .as_ref()
+                    .and_then(|u| anthropic_usage(u).ok()),
+                reported_model(response.model.as_ref()),
+            ),
+            Format::GeminiGenerateContent => (
+                response
+                    .usage_metadata
+                    .as_ref()
+                    .and_then(|u| gemini_usage(u).ok()),
+                reported_model(response.model_version.as_ref()),
+            ),
+            Format::BedrockConverse => (
+                response.usage.as_ref().and_then(|u| bedrock_usage(u).ok()),
+                None,
+            ),
+        };
+        Extracted { usage, model }
     }
 }
 
@@ -287,6 +342,79 @@ impl StreamFormat for OpenAiResponsesStream {
             Some(usage) => extracted.usage = Some(openai_responses_usage(usage)?),
         }
         Ok(())
+    }
+}
+
+/// Gemini `streamGenerateContent?alt=sse` chunks: latest `usageMetadata` and
+/// optional `modelVersion`.
+#[derive(Default)]
+struct GeminiStream;
+
+impl StreamFormat for GeminiStream {
+    fn event(&mut self, data: &Value, extracted: &mut Extracted) -> Result<(), InvalidUsage> {
+        if extracted.model.is_none() {
+            extracted.model = reported_model(data.get("modelVersion"));
+        }
+        match data.get("usageMetadata") {
+            None | Some(Value::Null) => {}
+            Some(usage) => extracted.usage = Some(gemini_usage(usage)?),
+        }
+        Ok(())
+    }
+}
+
+/// Amazon Bedrock `ConverseStream` binary EventStream extractor: reads the
+/// `metadata` event's `usage` object.
+struct BedrockStreamExtractor {
+    decoder: EventStreamDecoder,
+    extracted: Extracted,
+    stopped: bool,
+}
+
+impl Default for BedrockStreamExtractor {
+    fn default() -> Self {
+        Self {
+            decoder: EventStreamDecoder::new(MAX_FRAME_BYTES),
+            extracted: Extracted::default(),
+            stopped: false,
+        }
+    }
+}
+
+impl Extract for BedrockStreamExtractor {
+    fn push(&mut self, mut bytes: &[u8]) {
+        while !self.stopped {
+            let msg = match self.decoder.next_message(&mut bytes) {
+                Ok(Some(msg)) => msg,
+                Ok(None) if bytes.is_empty() => return,
+                Ok(None) => continue,
+                Err(_) => {
+                    self.extracted.usage = None;
+                    self.stopped = true;
+                    return;
+                }
+            };
+            if msg.event_type.as_deref() == Some("metadata") {
+                let Ok(value) = serde_json::from_slice::<Value>(&msg.payload) else {
+                    self.extracted.usage = None;
+                    self.stopped = true;
+                    return;
+                };
+                if let Some(usage) = value.get("usage") {
+                    match bedrock_usage(usage) {
+                        Ok(parsed) => self.extracted.usage = Some(parsed),
+                        Err(_) => {
+                            self.extracted.usage = None;
+                            self.stopped = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self: Box<Self>) -> Extracted {
+        self.extracted
     }
 }
 
@@ -735,6 +863,93 @@ mod tests {
                 output_tokens: 8,
                 cache_read_tokens: 3,
                 cache_write_tokens: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_gemini_json_and_sse_usage() {
+        let json_body = br#"{
+            "modelVersion": "gemini-2.5-flash",
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "cachedContentTokenCount": 12,
+                "candidatesTokenCount": 18
+            }
+        }"#;
+        let extracted = run(
+            extractor(Format::GeminiGenerateContent, false),
+            &[json_body],
+        );
+        assert_eq!(extracted.model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 38,
+                output_tokens: 18,
+                cache_read_tokens: 12,
+                cache_write_tokens: 0,
+            })
+        );
+
+        let sse = concat!(
+            "data: {\"modelVersion\":\"gemini-2.5-flash\",\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":2}}\n\n",
+            "data: {\"usageMetadata\":{\"promptTokenCount\":20,\"cachedContentTokenCount\":5,\"candidatesTokenCount\":9}}\n\n",
+        );
+        let extracted = run(
+            extractor(Format::GeminiGenerateContent, true),
+            &[&sse.as_bytes()[..30], &sse.as_bytes()[30..]],
+        );
+        assert_eq!(extracted.model.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 15,
+                output_tokens: 9,
+                cache_read_tokens: 5,
+                cache_write_tokens: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_bedrock_json_and_eventstream_usage() {
+        let json_body = br#"{
+            "usage": {
+                "inputTokens": 40,
+                "outputTokens": 15,
+                "cacheReadInputTokens": 10,
+                "cacheWriteInputTokens": 4
+            }
+        }"#;
+        let extracted = run(extractor(Format::BedrockConverse, false), &[json_body]);
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 40,
+                output_tokens: 15,
+                cache_read_tokens: 10,
+                cache_write_tokens: 4,
+            })
+        );
+
+        let mut wire = crate::translate::eventstream::encode_frame(
+            &[(":message-type", "event"), (":event-type", "messageStart")],
+            br#"{"role":"assistant"}"#,
+        );
+        wire.extend(crate::translate::eventstream::encode_frame(
+            &[(":message-type", "event"), (":event-type", "metadata")],
+            br#"{"usage":{"inputTokens":21,"outputTokens":7,"cacheReadInputTokens":3,"cacheWriteInputTokens":1}}"#,
+        ));
+        let chunks: Vec<&[u8]> = wire.chunks(5).collect();
+        let extracted = run(extractor(Format::BedrockConverse, true), &chunks);
+        assert_eq!(
+            extracted.usage,
+            Some(Usage {
+                input_tokens: 21,
+                output_tokens: 7,
+                cache_read_tokens: 3,
+                cache_write_tokens: 1,
             })
         );
     }

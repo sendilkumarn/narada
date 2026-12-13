@@ -58,6 +58,7 @@ impl OpenAi {
             base_url,
             auth: Auth::Bearer,
             api_key: Some(api_key),
+            aws_credentials: None,
             headers: &[],
         })
         .map_err(|error| match error {

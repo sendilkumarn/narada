@@ -212,6 +212,7 @@ fn keyed(provider: Provider, key: &str, body: impl Into<Body>) -> Request {
     let builder = match provider.dialect() {
         Dialect::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
         Dialect::Anthropic => builder.header("x-api-key", key),
+        Dialect::Gemini | Dialect::Bedrock => unreachable!(),
     };
     builder.body(body.into()).unwrap()
 }
@@ -492,6 +493,7 @@ async fn uploads_stream_unbuffered_when_no_level_restricts_models() {
         let (credential_header, key) = match provider.dialect() {
             Dialect::OpenAi => ("authorization", format!("Bearer {CHAT_ONLY_KEY}")),
             Dialect::Anthropic => ("x-api-key", ROUTE_KEY.to_owned()),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let routes_only = tenancy()
