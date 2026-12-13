@@ -157,13 +157,17 @@ pub(super) fn allowlists(
 }
 
 fn validate_routes(path: &str, routes: &[String]) -> Result<Vec<RouteName>, Invalid> {
-    if !(1..=2).contains(&routes.len()) {
-        return Err(invalid(path.to_owned(), "1 to 2 routes"));
+    if !(1..=4).contains(&routes.len()) {
+        return Err(invalid(path.to_owned(), "1 to 4 routes"));
     }
     let mut parsed = Vec::with_capacity(routes.len());
     for (index, route) in routes.iter().enumerate() {
-        let route = RouteName::parse(route)
-            .ok_or_else(|| invalid(format!("{path}[{index}]"), "chat_completions or messages"))?;
+        let route = RouteName::parse(route).ok_or_else(|| {
+            invalid(
+                format!("{path}[{index}]"),
+                "chat_completions, messages, embeddings, or responses",
+            )
+        })?;
         if parsed.contains(&route) {
             return Err(invalid(format!("{path}[{index}]"), "a unique route"));
         }

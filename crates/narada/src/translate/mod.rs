@@ -9,6 +9,7 @@ pub(crate) mod eventstream;
 pub(crate) mod gemini;
 pub(crate) mod ir;
 pub(crate) mod openai;
+pub(crate) mod reverse;
 pub(crate) mod sse;
 pub(crate) mod stream;
 

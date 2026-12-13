@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header},
 };
 
-use self::capabilities::{Dialect, Provider};
+use self::capabilities::{Dialect, Operation, Provider};
 
 /// The protocol module of one configured provider. A custom provider uses
 /// the module of its dialect.
@@ -48,9 +48,18 @@ impl Adapter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn request(&self, client: Request<Body>) -> Request<Body> {
         match self {
             Self::OpenAi(adapter) => adapter.request(client),
+            Self::Anthropic(adapter) => adapter.request(client),
+            Self::Gemini(_) | Self::Bedrock(_) => client,
+        }
+    }
+
+    pub(crate) fn request_for(&self, operation: Operation, client: Request<Body>) -> Request<Body> {
+        match self {
+            Self::OpenAi(adapter) => adapter.request_for(operation, client),
             Self::Anthropic(adapter) => adapter.request(client),
             Self::Gemini(_) | Self::Bedrock(_) => client,
         }

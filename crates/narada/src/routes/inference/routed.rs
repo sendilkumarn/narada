@@ -97,6 +97,7 @@ impl BufferedInference {
                 Anthropic,
                 Gemini,
                 Bedrock,
+                ReverseOpenAi,
             }
             let (request, translated) = match adapter {
                 Adapter::Anthropic(anthropic) if self.operation == Operation::ChatCompletions => {
@@ -118,6 +119,26 @@ impl BufferedInference {
                             headers.get(REQUEST_ID_HEADER),
                         ),
                         Some((TranslatedKind::Anthropic, &*chat)),
+                    )
+                }
+                Adapter::OpenAi(openai) if self.operation == Operation::Messages => {
+                    let chat = match &mut chat {
+                        Some(chat) => chat,
+                        None => match translate::reverse::decode_anthropic_request(
+                            &body,
+                            self.inference.default_max_tokens,
+                        ) {
+                            Ok(decoded) => chat.insert(decoded),
+                            Err(error) => return unsent(sent, error.into_response()),
+                        },
+                    };
+                    chat.model = deployment.model.to_string();
+                    (
+                        openai.translated_request(
+                            translate::reverse::encode_openai_request(chat).into(),
+                            headers.get(REQUEST_ID_HEADER),
+                        ),
+                        Some((TranslatedKind::ReverseOpenAi, &*chat)),
                     )
                 }
                 Adapter::Gemini(gemini) if self.operation == Operation::ChatCompletions => {
@@ -177,13 +198,15 @@ impl BufferedInference {
                     let Some(mut rewritten) = rewritten else {
                         return unsent(sent, GatewayError::UpstreamError.into_response());
                     };
-                    if let Some(requested) = request_stream_usage_for(provider, &rewritten) {
+                    if let Some(requested) =
+                        request_stream_usage_for(self.operation, provider, &rewritten)
+                    {
                         rewritten = requested;
                         strip_usage = true;
                     }
                     let mut request = Request::new(Body::from(rewritten));
                     *request.headers_mut() = headers.clone();
-                    (adapter.request(request), None)
+                    (adapter.request_for(self.operation, request), None)
                 }
             };
 
@@ -265,6 +288,9 @@ impl BufferedInference {
                             }
                             TranslatedKind::Bedrock => {
                                 translate::bedrock_response_with_model(upstream, chat, alias).await
+                            }
+                            TranslatedKind::ReverseOpenAi => {
+                                translate::reverse::response_with_model(upstream, chat, alias).await
                             }
                         };
                         mark_upstream(if watch {

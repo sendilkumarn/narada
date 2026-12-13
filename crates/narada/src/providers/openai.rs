@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use axum::{
-    body::Body,
-    http::{HeaderMap, HeaderName, Method, Request},
+    body::{Body, Bytes},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, header},
 };
 
 use crate::REQUEST_ID_HEADER;
 
 use super::{
     Auth, Endpoint, EndpointError, Upstream,
-    capabilities::Provider,
+    capabilities::{Operation, Provider},
     headers::{connection_headers, forward_headers, forward_response_headers},
 };
 
@@ -41,8 +41,14 @@ pub(crate) enum OpenAiInitError {
     Authorization,
 }
 
+struct OpenAiInner {
+    upstream: Upstream,
+    embeddings_uri: Uri,
+    responses_uri: Uri,
+}
+
 #[derive(Clone)]
-pub(crate) struct OpenAi(Arc<Upstream>);
+pub(crate) struct OpenAi(Arc<OpenAiInner>);
 
 impl OpenAi {
     /// The built-in OpenAI provider.
@@ -64,30 +70,76 @@ impl OpenAi {
     /// Any provider of the OpenAI dialect; `base_url` includes the API
     /// version path.
     pub(crate) fn with_endpoint(endpoint: &Endpoint<'_>) -> Result<Self, EndpointError> {
-        let uri = format!("{}/chat/completions", endpoint.base_url);
-        Ok(Self(Arc::new(Upstream::new(endpoint, &uri)?)))
+        let chat_uri = format!("{}/chat/completions", endpoint.base_url);
+        let embeddings_uri: Uri = format!("{}/embeddings", endpoint.base_url)
+            .parse()
+            .map_err(|_| EndpointError::Url)?;
+        let responses_uri: Uri = format!("{}/responses", endpoint.base_url)
+            .parse()
+            .map_err(|_| EndpointError::Url)?;
+        Ok(Self(Arc::new(OpenAiInner {
+            upstream: Upstream::new(endpoint, &chat_uri)?,
+            embeddings_uri,
+            responses_uri,
+        })))
     }
 
     pub(crate) fn provider(&self) -> Provider {
-        self.0.provider
+        self.0.upstream.provider
     }
 
+    #[cfg(test)]
     pub(crate) fn request(&self, client: Request<Body>) -> Request<Body> {
+        self.request_for(Operation::ChatCompletions, client)
+    }
+
+    pub(crate) fn request_for(&self, operation: Operation, client: Request<Body>) -> Request<Body> {
         let (parts, body) = client.into_parts();
         let hop_by_hop = connection_headers(&parts.headers);
         let mut headers = forward_headers(&parts.headers, &hop_by_hop, |name| {
             REQUEST_HEADERS.contains(&name)
         });
-        self.0.insert_static(&mut headers);
-        self.0.insert_host_and_credential(&mut headers);
+        self.0.upstream.insert_static(&mut headers);
+        self.0.upstream.insert_host_and_credential(&mut headers);
         // The request observer has already replaced any client-supplied ID.
         if let Some(id) = parts.headers.get(REQUEST_ID_HEADER) {
             headers.insert(REQUEST_ID_HEADER, id.clone());
         }
 
+        let uri = match operation {
+            Operation::Embeddings => self.0.embeddings_uri.clone(),
+            Operation::Responses => self.0.responses_uri.clone(),
+            Operation::ChatCompletions | Operation::Messages => self.0.upstream.uri.clone(),
+        };
         let mut request = Request::new(body);
         *request.method_mut() = Method::POST;
-        *request.uri_mut() = self.0.uri.clone();
+        *request.uri_mut() = uri;
+        *request.headers_mut() = headers;
+        request
+    }
+
+    /// Upstream Chat Completions request for a body produced by reverse
+    /// protocol translation (`/v1/messages` -> `/v1/chat/completions`).
+    pub(crate) fn translated_request(
+        &self,
+        body: Bytes,
+        request_id: Option<&HeaderValue>,
+    ) -> Request<Body> {
+        let mut headers = HeaderMap::new();
+        self.0.upstream.insert_host_and_credential(&mut headers);
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        self.0.upstream.insert_static(&mut headers);
+        if let Some(id) = request_id {
+            headers.insert(REQUEST_ID_HEADER, id.clone());
+        }
+
+        let mut request = Request::new(Body::from(body));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = self.0.upstream.uri.clone();
         *request.headers_mut() = headers;
         request
     }

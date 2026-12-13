@@ -2056,3 +2056,215 @@ ttl_seconds = 60
     assert_eq!(lines[0]["tag"], "checkout/svc:user-42");
     assert_eq!(lines[0]["usage"]["input_tokens"], 10);
 }
+
+#[test]
+fn embeddings_responses_and_reverse_translated_messages_workflow() {
+    let dir = TempDir::new("api-expansion");
+    let usage_log = dir.0.join("usage.jsonl");
+    let openai_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_key = "placeholder-api-expansion-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        format!(
+            r#"
+[metering]
+usage_log_path = "{}"
+
+[[models]]
+name = "embed-fast"
+
+[[models.deployments]]
+provider = "openai"
+model = "text-embedding-3-small"
+
+[[models]]
+name = "resp-fast"
+
+[[models.deployments]]
+provider = "openai"
+model = "gpt-5-mini"
+
+[[models]]
+name = "claude-on-openai"
+
+[[models.deployments]]
+provider = "openai"
+model = "gpt-5"
+"#,
+            usage_log.display()
+        ),
+    );
+
+    let server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+            (
+                "NARADA_OPENAI_BASE_URL",
+                &format!("http://{}/v1", openai_upstream.local_addr().unwrap()),
+            ),
+        ],
+        Some(&config_path),
+    );
+
+    let mock = thread::spawn(move || {
+        let accept_and_reply = |content_type: &str, body: &[u8]| {
+            let (stream, _) = openai_upstream.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(stream);
+            let received = read_http_request(&mut reader);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            reader.get_mut().write_all(head.as_bytes()).unwrap();
+            reader.get_mut().write_all(body).unwrap();
+            received
+        };
+
+        let emb = accept_and_reply(
+            "application/json",
+            br#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"usage":{"prompt_tokens":11,"total_tokens":11}}"#,
+        );
+        let resp = accept_and_reply(
+            "application/json",
+            br#"{"id":"resp_1","object":"response","model":"gpt-5-mini","output":[],"usage":{"input_tokens":14,"output_tokens":6,"total_tokens":20}}"#,
+        );
+        let rev_json = accept_and_reply(
+            "application/json",
+            br#"{"id":"chatcmpl-rev1","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"Translated reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":7,"total_tokens":25}}"#,
+        );
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-rev2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Streamed \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-rev2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Anthropic\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"chatcmpl-rev2\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let rev_sse = accept_and_reply("text/event-stream", sse.as_bytes());
+        (emb, resp, rev_json, rev_sse)
+    });
+
+    let auth = format!("Bearer {gateway_key}");
+
+    // 1) POST /v1/embeddings routed via alias
+    let emb_resp = server.send(&post_json(
+        "/v1/embeddings",
+        &[("Authorization", auth.as_str())],
+        &json!({"model": "embed-fast", "input": "hello world"}).to_string(),
+    ));
+    assert_eq!(emb_resp.status, 200, "{}", emb_resp.body);
+    assert_eq!(emb_resp.json()["data"][0]["embedding"], json!([0.1, 0.2]));
+
+    // 2) POST /v1/responses routed via alias
+    let responses_resp = server.send(&post_json(
+        "/v1/responses",
+        &[("Authorization", auth.as_str())],
+        &json!({"model": "resp-fast", "input": "hello"}).to_string(),
+    ));
+    assert_eq!(responses_resp.status, 200, "{}", responses_resp.body);
+    assert_eq!(responses_resp.json()["id"], "resp_1");
+
+    // 3) POST /v1/messages reverse-translated to OpenAI (JSON)
+    let rev_json_resp = server.send(&post_json(
+        "/v1/messages",
+        &[
+            ("x-api-key", gateway_key),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        &json!({
+            "model": "claude-on-openai",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    ));
+    assert_eq!(rev_json_resp.status, 200, "{}", rev_json_resp.body);
+    let rev_parsed = rev_json_resp.json();
+    assert_eq!(rev_parsed["type"], "message");
+    assert_eq!(rev_parsed["model"], "claude-on-openai");
+    assert_eq!(rev_parsed["content"][0]["text"], "Translated reply");
+    assert_eq!(rev_parsed["stop_reason"], "end_turn");
+
+    // 4) POST /v1/messages reverse-translated to OpenAI (SSE streaming)
+    let rev_sse_resp = server.send(&post_json(
+        "/v1/messages",
+        &[
+            ("x-api-key", gateway_key),
+            ("anthropic-version", "2023-06-01"),
+        ],
+        &json!({
+            "model": "claude-on-openai",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    ));
+    assert_eq!(rev_sse_resp.status, 200, "{}", rev_sse_resp.body);
+    assert!(rev_sse_resp.body.contains("event: message_start"));
+    assert!(rev_sse_resp.body.contains("Streamed "));
+    assert!(rev_sse_resp.body.contains("Anthropic"));
+    assert!(rev_sse_resp.body.contains("event: message_stop"));
+
+    let (seen_emb, seen_resp, seen_rev_json, seen_rev_sse) = mock.join().unwrap();
+    assert!(seen_emb.request_line.starts_with("POST /v1/embeddings "));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen_emb.body).unwrap()["model"],
+        "text-embedding-3-small"
+    );
+    assert!(seen_resp.request_line.starts_with("POST /v1/responses "));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen_resp.body).unwrap()["model"],
+        "gpt-5-mini"
+    );
+    assert!(
+        seen_rev_json
+            .request_line
+            .starts_with("POST /v1/chat/completions ")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen_rev_json.body).unwrap()["model"],
+        "gpt-5"
+    );
+    assert!(
+        seen_rev_sse
+            .request_line
+            .starts_with("POST /v1/chat/completions ")
+    );
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+
+    let lines: Vec<Value> = fs::read_to_string(&usage_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["route"] == "embeddings" && e["usage"]["input_tokens"] == 11),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|e| e["route"] == "responses"
+            && e["usage"]["input_tokens"] == 14
+            && e["usage"]["output_tokens"] == 6),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|e| e["route"] == "messages"
+            && e["mode"] == "translated"
+            && e["usage"]["input_tokens"] == 18),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|e| e["route"] == "messages"
+            && e["mode"] == "translated"
+            && e["usage"]["input_tokens"] == 9),
+        "{lines:#?}"
+    );
+}

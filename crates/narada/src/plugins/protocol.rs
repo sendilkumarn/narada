@@ -99,6 +99,8 @@ pub(super) fn context(
     let route = match operation {
         Operation::ChatCompletions => "chat_completions",
         Operation::Messages => "messages",
+        Operation::Embeddings => "embeddings",
+        Operation::Responses => "responses",
     };
     let mut out = String::with_capacity(256);
     let _ = write!(

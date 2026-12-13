@@ -133,13 +133,14 @@ impl Attempt {
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(AWS_EVENT_STREAM));
             is_sse || is_aws_es
         });
-        // Native OpenAI chat is the only OpenAI format; translated providers
-        // are observed before translation.
-        let format = match self.provider.dialect() {
-            Dialect::OpenAi => Format::OpenAiChat,
-            Dialect::Anthropic => Format::AnthropicMessages,
-            Dialect::Gemini => Format::GeminiGenerateContent,
-            Dialect::Bedrock => Format::BedrockConverse,
+        // Native OpenAI chat/responses and translated providers are observed
+        // before client translation.
+        let format = match (self.provider.dialect(), self.operation) {
+            (Dialect::OpenAi, Operation::Responses) => Format::OpenAiResponses,
+            (Dialect::OpenAi, _) => Format::OpenAiChat,
+            (Dialect::Anthropic, _) => Format::AnthropicMessages,
+            (Dialect::Gemini, _) => Format::GeminiGenerateContent,
+            (Dialect::Bedrock, _) => Format::BedrockConverse,
         };
         let strip = self.strip_usage && streaming;
         let report = Arc::new(Report {
@@ -326,6 +327,8 @@ impl Draft {
             route: match attempt.operation {
                 Operation::ChatCompletions => "chat_completions",
                 Operation::Messages => "messages",
+                Operation::Embeddings => "embeddings",
+                Operation::Responses => "responses",
             },
             provider: attempt.provider.name(),
             mode: attempt.mode,

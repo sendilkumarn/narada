@@ -500,7 +500,7 @@ fn new_organizations_are_validated_relative_to_the_body() {
         (
             json!({"id": "o", "routes": ["messages", "value-sentinel"]}),
             "routes[1]",
-            "chat_completions or messages",
+            "chat_completions, messages, embeddings, or responses",
         ),
         (
             json!({"id": "o", "models": []}),
@@ -540,7 +540,7 @@ fn new_organizations_are_validated_relative_to_the_body() {
         organization_body(json!({"id": "acme", "routes": []})),
     )
     .unwrap_err();
-    assert_invalid(&error, "routes", "1 to 2 routes", "acme");
+    assert_invalid(&error, "routes", "1 to 4 routes", "acme");
 
     let full = Catalog::from_spec(
         CatalogSpec {
@@ -1116,7 +1116,7 @@ fn patches_replace_present_fields_clear_nulls_and_keep_the_rest() {
     assert_invalid(
         &error,
         "routes[0]",
-        "chat_completions or messages",
+        "chat_completions, messages, embeddings, or responses",
         "value-sentinel",
     );
 

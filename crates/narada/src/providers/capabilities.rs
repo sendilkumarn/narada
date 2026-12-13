@@ -83,6 +83,8 @@ impl Provider {
 pub(crate) enum Operation {
     ChatCompletions,
     Messages,
+    Embeddings,
+    Responses,
 }
 
 impl Operation {
@@ -90,6 +92,8 @@ impl Operation {
         match self {
             Self::ChatCompletions => "/v1/chat/completions",
             Self::Messages => "/v1/messages",
+            Self::Embeddings => "/v1/embeddings",
+            Self::Responses => "/v1/responses",
         }
     }
 }
@@ -130,7 +134,11 @@ const ALL_FEATURES: &[Feature] = &[
 ];
 
 const OPENAI_CAPABILITIES: Capabilities = Capabilities {
-    operations: &[Operation::ChatCompletions],
+    operations: &[
+        Operation::ChatCompletions,
+        Operation::Embeddings,
+        Operation::Responses,
+    ],
     features: ALL_FEATURES,
 };
 
@@ -159,6 +167,8 @@ mod tests {
         assert_eq!(Provider::Anthropic.name(), "anthropic");
         assert_eq!(Operation::ChatCompletions.path(), "/v1/chat/completions");
         assert_eq!(Operation::Messages.path(), "/v1/messages");
+        assert_eq!(Operation::Embeddings.path(), "/v1/embeddings");
+        assert_eq!(Operation::Responses.path(), "/v1/responses");
     }
 
     #[test]
@@ -174,18 +184,24 @@ mod tests {
         for (provider, native, other) in [
             (
                 Provider::OpenAi,
-                Operation::ChatCompletions,
+                &[
+                    Operation::ChatCompletions,
+                    Operation::Embeddings,
+                    Operation::Responses,
+                ][..],
                 Operation::Messages,
             ),
             (
                 Provider::Anthropic,
-                Operation::Messages,
+                &[Operation::Messages][..],
                 Operation::ChatCompletions,
             ),
         ] {
             let capabilities = provider.capabilities();
-            assert_eq!(capabilities.operations, [native]);
-            assert!(capabilities.supports_operation(native));
+            assert_eq!(capabilities.operations, native);
+            for &op in native {
+                assert!(capabilities.supports_operation(op));
+            }
             assert!(!capabilities.supports_operation(other));
             assert_eq!(capabilities.features.len(), features.len());
             for feature in features {

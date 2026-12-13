@@ -331,23 +331,37 @@ async fn chat_requests_translate_for_an_anthropic_dialect_provider_without_auth(
 
 #[tokio::test]
 async fn custom_providers_serve_only_aliases_of_their_dialect() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gateway = gateway(
-        upstream(groq(), listener.local_addr().unwrap(), Auth::Bearer, &[]),
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_gateway = gateway(
+        upstream(
+            relay(),
+            relay_listener.local_addr().unwrap(),
+            Auth::Bearer,
+            &[],
+        ),
         log_only_meter(),
     );
-    // The Messages route cannot reach an OpenAI dialect deployment, so
-    // without a native Anthropic provider it is not served.
-    let response = gateway
-        .clone()
+    // Embeddings cannot reach an Anthropic-dialect deployment, so without an
+    // OpenAI-dialect provider it is not mounted.
+    let response = relay_gateway
         .oneshot(
-            authorized_request(Provider::Anthropic, "", false)
-                .body(Body::from(alias_messages().to_string()))
+            Request::post(Operation::Embeddings.path())
+                .header(header::AUTHORIZATION, format!("Bearer {GATEWAY_KEY}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": ALIAS, "input": "hello"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_error(response, Provider::OpenAi, GatewayError::NotFound).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = gateway(
+        upstream(groq(), listener.local_addr().unwrap(), Auth::Bearer, &[]),
+        log_only_meter(),
+    );
     // A model that is not an alias never reaches a custom provider.
     let mut direct = alias_chat(false);
     direct["model"] = json!(UPSTREAM_MODEL);
