@@ -283,6 +283,7 @@ fn payload(provider: Provider, stream: bool) -> Value {
             "messages": [{"role": "user", "content": PROMPT}],
             "stream": stream,
         }),
+        Dialect::Gemini | Dialect::Bedrock => unreachable!(),
     }
 }
 
@@ -298,6 +299,7 @@ fn keyed(provider: Provider, key: &str, body: &Value) -> Request {
     let builder = match provider.dialect() {
         Dialect::OpenAi => builder.header(header::AUTHORIZATION, format!("Bearer {key}")),
         Dialect::Anthropic => builder.header("x-api-key", key),
+        Dialect::Gemini | Dialect::Bedrock => unreachable!(),
     };
     builder.body(Body::from(body.to_string())).unwrap()
 }
@@ -318,6 +320,7 @@ fn usage(provider: Provider, input: u64, output: u64) -> String {
             "model": ANTHROPIC_MODEL,
             "usage": {"input_tokens": input, "output_tokens": output},
         }),
+        Dialect::Gemini | Dialect::Bedrock => unreachable!(),
     }
     .to_string()
 }
@@ -327,6 +330,7 @@ fn no_usage(provider: Provider) -> String {
     match provider.dialect() {
         Dialect::OpenAi => json!({"model": OPENAI_MODEL}),
         Dialect::Anthropic => json!({"type": "message", "model": ANTHROPIC_MODEL}),
+        Dialect::Gemini | Dialect::Bedrock => unreachable!(),
     }
     .to_string()
 }

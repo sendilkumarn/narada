@@ -56,12 +56,15 @@ components:
           enum: [daily, monthly, total, null]
     StatusResponse:
       type: object
-      required: [version, uptime_seconds, storage, providers, custom_providers, catalog]
+      required: [version, uptime_seconds, role, storage, providers, custom_providers, catalog]
       properties:
         version:
           type: string
         uptime_seconds:
           type: integer
+        role:
+          type: string
+          enum: [admin, read_only]
         storage:
           type: boolean
         backend:

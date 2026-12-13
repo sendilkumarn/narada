@@ -1,4 +1,5 @@
 mod connection;
+mod tls;
 
 use std::{
     future::Future,
@@ -172,6 +173,21 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         .map(|inference| inference.with_plugins(plugins).with_cache(cache));
 
     let server = &config.server;
+    let mut reload_targets = Vec::new();
+    let server_tls = if server.tls().is_enabled() {
+        let (reloadable, rx) = tls::ReloadableTls::new(server.tls().clone(), "server")?;
+        reload_targets.push(reloadable);
+        Some(rx)
+    } else {
+        None
+    };
+    let admin_tls = if !config.admin().keys().is_empty() && config.admin().tls().is_enabled() {
+        let (reloadable, rx) = tls::ReloadableTls::new(config.admin().tls().clone(), "admin")?;
+        reload_targets.push(reloadable);
+        Some(rx)
+    } else {
+        None
+    };
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
     let address = server.address();
     let listener = TcpListener::bind(address)
@@ -192,9 +208,15 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         inference,
         &metrics,
     );
-    tracing::info!(%address, "HTTP listener bound");
+    tracing::info!(
+        %address,
+        tls = server_tls.is_some(),
+        mtls = server.tls().client_ca_path().is_some(),
+        "HTTP listener bound"
+    );
 
     let (stop_admin, admin_stopped) = watch::channel(false);
+    let _tls_reloader = tls::spawn_sighup_reloader(reload_targets, admin_stopped.clone());
     // Admin keys start the admin listener, with or without storage.
     let admin = if config.admin().keys().is_empty() {
         None
@@ -203,7 +225,13 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         let listener = TcpListener::bind(address)
             .await
             .with_context(|| format!("cannot bind admin listener to {address}"))?;
-        tracing::info!(%address, storage = control.is_some(), "Admin listener bound");
+        tracing::info!(
+            %address,
+            storage = control.is_some(),
+            tls = admin_tls.is_some(),
+            mtls = config.admin().tls().client_ca_path().is_some(),
+            "Admin listener bound"
+        );
         let router = admin::router(admin::Admin {
             keys: AdminKeys::new(config.admin().keys()),
             control,
@@ -224,6 +252,7 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
             TcpAcceptor::new(listener),
             router,
             connections,
+            admin_tls,
             admin_stopped,
             server.shutdown_timeout(),
         )))
@@ -241,10 +270,11 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         stop_admin.send_replace(true);
         result
     };
-    let result = serve(
+    let result = serve_with_tls(
         TcpAcceptor::new(listener),
         app,
         connections,
+        server_tls,
         readiness,
         signal,
         server.shutdown_timeout(),
@@ -613,6 +643,7 @@ fn configure_custom(
         base_url: settings.base_url(),
         auth: settings.auth(),
         api_key: settings.api_key().map(Secret::expose),
+        aws_credentials: settings.aws_credentials(),
         headers: settings.headers(),
     })
     .with_context(|| format!("cannot configure the {} provider", provider.name()))?;
@@ -717,11 +748,12 @@ async fn serve_admin(
     listener: TcpAcceptor,
     app: Router,
     connections: ConnectionSettings,
+    tls: Option<watch::Receiver<tokio_rustls::TlsAcceptor>>,
     mut stop: watch::Receiver<bool>,
     shutdown_timeout: Duration,
 ) -> io::Result<()> {
     let mut graceful = stop.clone();
-    let server = connection::serve(listener, app, connections, async move {
+    let server = connection::serve_with_tls(listener, app, connections, tls, async move {
         let _ = graceful.wait_for(|stopped| *stopped).await;
     });
     let mut server = pin!(server);
@@ -737,6 +769,7 @@ async fn serve_admin(
 
 /// Serves until the shutdown signal, then drains within `shutdown_timeout`.
 /// Returns the end of that grace period when a signal started the shutdown.
+#[cfg(test)]
 async fn serve<L: Listener>(
     listener: L,
     app: Router,
@@ -748,11 +781,41 @@ async fn serve<L: Listener>(
 where
     L::Addr: Clone + Send + Sync + 'static,
 {
+    serve_with_tls(
+        listener,
+        app,
+        connections,
+        None,
+        readiness,
+        shutdown_signal,
+        shutdown_timeout,
+    )
+    .await
+}
+
+async fn serve_with_tls<L: Listener>(
+    listener: L,
+    app: Router,
+    connections: ConnectionSettings,
+    tls: Option<watch::Receiver<tokio_rustls::TlsAcceptor>>,
+    readiness: Readiness,
+    shutdown_signal: impl Future<Output = io::Result<()>>,
+    shutdown_timeout: Duration,
+) -> io::Result<Option<Instant>>
+where
+    L::Addr: Clone + Send + Sync + 'static,
+{
     let (stop, stop_requested) = oneshot::channel();
     let graceful = async move {
         let _ = stop_requested.await;
     };
-    let mut server = pin!(connection::serve(listener, app, connections, graceful));
+    let mut server = pin!(connection::serve_with_tls(
+        listener,
+        app,
+        connections,
+        tls,
+        graceful
+    ));
 
     readiness.set_ready(true);
     tokio::select! {

@@ -8,6 +8,12 @@ max_request_body_bytes = 1048576
 header_read_timeout_seconds = 30
 request_body_timeout_seconds = 60
 max_connections = 10000
+# Optional native inbound TLS (and optional mTLS). Send SIGHUP on Unix to reload
+# certificates without dropping connections.
+# [server.tls]
+# cert_path = "/etc/narada/tls/server.crt"
+# key_path = "/etc/narada/tls/server.key"
+# client_ca_path = "/etc/narada/tls/client-ca.crt" # optional mTLS
 
 [logging]
 level = "info"
@@ -27,16 +33,32 @@ response_header_timeout_seconds = 600
 pool_idle_timeout_seconds = 90
 pool_max_idle_per_host = 32
 
-# Custom providers speak the OpenAI or Anthropic protocol (dialect) at their
-# own base URL. Names are 1-32 characters from a-z, 0-9, and '_', starting
-# with a letter. The credential comes only from the environment,
-# NARADA_PROVIDER_<NAME>_API_KEY (here NARADA_PROVIDER_GROQ_API_KEY), and
-# must be unset with auth = "none". Static headers are non-secret. Name the
-# provider in model alias deployments and pricing entries.
+# Custom providers speak a supported protocol (dialect: openai, anthropic,
+# gemini, bedrock) at their own base URL. Set `preset` to inherit default
+# dialect, base_url, and auth for common cloud and local providers (gemini,
+# gemini_native, bedrock, qwen, qwen_cn, ollama, vllm, lmstudio, llamacpp,
+# groq, openrouter, deepseek, together, fireworks), or set dialect, base_url,
+# and auth explicitly. Any explicit field overrides the preset default.
+# Names are 1-32 characters from a-z, 0-9, and '_', starting with a letter.
+# Credentials come only from the environment: NARADA_PROVIDER_<NAME>_API_KEY
+# (or _ACCESS_KEY_ID / _SECRET_ACCESS_KEY / optional _SESSION_TOKEN for
+# aws-sigv4). Override base_url via NARADA_PROVIDER_<NAME>_BASE_URL and AWS
+# region via NARADA_PROVIDER_<NAME>_REGION. See docs/providers.md.
+# [providers.custom.ollama]
+# preset = "ollama"              # http://127.0.0.1:11434/v1, auth = "none"
+#
+# [providers.custom.qwen]
+# preset = "qwen"                # NARADA_PROVIDER_QWEN_API_KEY
+#
+# [providers.custom.gemini]
+# preset = "gemini_native"       # x-goog-api-key via NARADA_PROVIDER_GEMINI_API_KEY
+#
+# [providers.custom.bedrock]
+# preset = "bedrock"             # aws-sigv4 via NARADA_PROVIDER_BEDROCK_ACCESS_KEY_ID / _SECRET_ACCESS_KEY
+# region = "us-east-1"
+#
 # [providers.custom.groq]
-# dialect = "openai"             # openai | anthropic
-# base_url = "https://api.groq.com/openai/v1" # https, or http for loopback hosts.
-# auth = "bearer"                # bearer | x-api-key | none
+# preset = "groq"                # Or omit preset and set dialect/base_url/auth
 # headers = { "x-team" = "gateway" }
 # connect_timeout_seconds = 10
 # response_header_timeout_seconds = 600
@@ -105,6 +127,11 @@ usage_queue_capacity = 10000
 # host = "127.0.0.1"
 # port = 9090
 # metrics_public = false
+#
+# [admin.tls]
+# cert_path = "/etc/narada/tls/admin.crt"
+# key_path = "/etc/narada/tls/admin.key"
+# client_ca_path = "/etc/narada/tls/admin-client-ca.crt" # optional mTLS
 #
 # [[admin.keys]]
 # id = "ops"

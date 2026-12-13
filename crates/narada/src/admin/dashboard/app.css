@@ -50,6 +50,16 @@ body {
 
 .bar h1 { font-size: 1.15rem; margin: 0; }
 
+.badge {
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--fg);
+}
+
 nav { display: flex; flex-wrap: wrap; gap: 0.25rem; flex: 1; }
 
 nav a {

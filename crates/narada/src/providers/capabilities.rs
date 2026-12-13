@@ -4,6 +4,8 @@
 pub(crate) enum Dialect {
     OpenAi,
     Anthropic,
+    Gemini,
+    Bedrock,
 }
 
 impl Dialect {
@@ -11,6 +13,8 @@ impl Dialect {
         match self {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Bedrock => "bedrock",
         }
     }
 
@@ -18,6 +22,8 @@ impl Dialect {
         match self {
             Self::OpenAi => &OPENAI_CAPABILITIES,
             Self::Anthropic => &ANTHROPIC_CAPABILITIES,
+            Self::Gemini => &GEMINI_CAPABILITIES,
+            Self::Bedrock => &BEDROCK_CAPABILITIES,
         }
     }
 }
@@ -130,6 +136,16 @@ const OPENAI_CAPABILITIES: Capabilities = Capabilities {
 
 const ANTHROPIC_CAPABILITIES: Capabilities = Capabilities {
     operations: &[Operation::Messages],
+    features: ALL_FEATURES,
+};
+
+const GEMINI_CAPABILITIES: Capabilities = Capabilities {
+    operations: &[],
+    features: ALL_FEATURES,
+};
+
+const BEDROCK_CAPABILITIES: Capabilities = Capabilities {
+    operations: &[],
     features: ALL_FEATURES,
 };
 
