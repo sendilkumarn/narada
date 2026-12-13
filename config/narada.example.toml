@@ -27,16 +27,26 @@ response_header_timeout_seconds = 600
 pool_idle_timeout_seconds = 90
 pool_max_idle_per_host = 32
 
-# Custom providers speak the OpenAI or Anthropic protocol (dialect) at their
-# own base URL. Names are 1-32 characters from a-z, 0-9, and '_', starting
-# with a letter. The credential comes only from the environment,
-# NARADA_PROVIDER_<NAME>_API_KEY (here NARADA_PROVIDER_GROQ_API_KEY), and
-# must be unset with auth = "none". Static headers are non-secret. Name the
-# provider in model alias deployments and pricing entries.
+# Custom providers speak a supported protocol (dialect) at their own base URL.
+# Set `preset` to inherit default dialect, base_url, and auth for common cloud
+# and local providers (gemini, qwen, qwen_cn, ollama, vllm, lmstudio, llamacpp,
+# groq, openrouter, deepseek, together, fireworks), or set dialect, base_url,
+# and auth explicitly. Any explicit field overrides the preset default.
+# Names are 1-32 characters from a-z, 0-9, and '_', starting with a letter.
+# Credentials come only from NARADA_PROVIDER_<NAME>_API_KEY (must be unset with
+# auth = "none"). Override base_url via NARADA_PROVIDER_<NAME>_BASE_URL.
+# Static headers are non-secret. See docs/providers.md.
+# [providers.custom.ollama]
+# preset = "ollama"              # http://127.0.0.1:11434/v1, auth = "none"
+#
+# [providers.custom.qwen]
+# preset = "qwen"                # NARADA_PROVIDER_QWEN_API_KEY
+#
+# [providers.custom.gemini]
+# preset = "gemini"              # NARADA_PROVIDER_GEMINI_API_KEY
+#
 # [providers.custom.groq]
-# dialect = "openai"             # openai | anthropic
-# base_url = "https://api.groq.com/openai/v1" # https, or http for loopback hosts.
-# auth = "bearer"                # bearer | x-api-key | none
+# preset = "groq"                # Or omit preset and set dialect/base_url/auth
 # headers = { "x-team" = "gateway" }
 # connect_timeout_seconds = 10
 # response_header_timeout_seconds = 600

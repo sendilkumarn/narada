@@ -81,6 +81,14 @@ pub(crate) fn credential_env(name: &str) -> &'static str {
     ))
 }
 
+/// The environment variable of a custom provider's base URL override.
+pub(crate) fn base_url_env(name: &str) -> &'static str {
+    intern(&format!(
+        "NARADA_PROVIDER_{}_BASE_URL",
+        name.to_ascii_uppercase()
+    ))
+}
+
 /// Returns a `'static` copy of `value`, shared by equal values.
 ///
 /// Custom provider names and the setting names derived from them are
