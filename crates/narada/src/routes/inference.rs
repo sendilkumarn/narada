@@ -1713,6 +1713,10 @@ mod tests {
         for provider in PROVIDERS {
             let gateway = app(provider, upstream.local_addr().unwrap(), 1024, DEADLINE);
             let mut paths = vec![(path(Provider::OpenAi), Provider::OpenAi)];
+            if provider == Provider::OpenAi {
+                paths.push(("/v1/embeddings", Provider::OpenAi));
+                paths.push(("/v1/responses", Provider::OpenAi));
+            }
             if provider == Provider::Anthropic {
                 paths.push((path(Provider::Anthropic), Provider::Anthropic));
             }
@@ -1724,9 +1728,12 @@ mod tests {
                     .unwrap();
                 assert_error(response, policy, GatewayError::MethodNotAllowed).await;
             }
-            let mut absent = vec!["/v1/messages/count_tokens", "/v1/embeddings"];
+            let mut absent = vec!["/v1/messages/count_tokens"];
             if provider == Provider::OpenAi {
                 absent.push(path(Provider::Anthropic));
+            } else {
+                absent.push("/v1/embeddings");
+                absent.push("/v1/responses");
             }
             for path in absent {
                 let response = gateway
