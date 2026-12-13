@@ -1,0 +1,505 @@
+openapi: 3.1.0
+info:
+  title: Narada Admin API
+  version: 0.1.0
+  description: |
+    Control-plane REST API for managing organizations, teams, virtual keys,
+    model aliases, pricing, usage aggregates, audit logs, and gateway status.
+
+    Authentication uses `Authorization: Bearer <admin-key>`. Keys configured
+    with `role = "read_only"` may call `GET` and `HEAD` endpoints only;
+    mutating requests return `403 permission_denied`.
+servers:
+  - url: http://127.0.0.1:9090
+    description: Local default admin listener
+security:
+  - BearerAdminKey: []
+components:
+  securitySchemes:
+    BearerAdminKey:
+      type: http
+      scheme: bearer
+      description: Admin API key configured in `[admin.keys]` or `NARADA_ADMIN_KEYS`.
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            field:
+              type: [string, "null"]
+    Limits:
+      type: object
+      properties:
+        requests_per_minute:
+          type: [integer, "null"]
+        tokens_per_minute:
+          type: [integer, "null"]
+        max_concurrent_requests:
+          type: [integer, "null"]
+        budget_usd:
+          type: [string, "null"]
+        budget_period:
+          type: [string, "null"]
+          enum: [daily, monthly, total, null]
+        token_quota:
+          type: [integer, "null"]
+        token_quota_period:
+          type: [string, "null"]
+          enum: [daily, monthly, total, null]
+    StatusResponse:
+      type: object
+      required: [version, uptime_seconds, role, storage, providers, custom_providers, catalog]
+      properties:
+        version:
+          type: string
+        uptime_seconds:
+          type: integer
+        role:
+          type: string
+          enum: [admin, read_only]
+        storage:
+          type: boolean
+        backend:
+          type: [string, "null"]
+          enum: [sqlite, postgres, null]
+        providers:
+          type: array
+          items:
+            type: string
+        custom_providers:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              dialect:
+                type: string
+              enabled:
+                type: boolean
+        catalog:
+          type: object
+          properties:
+            organizations:
+              type: integer
+            teams:
+              type: integer
+            keys:
+              type: integer
+            models:
+              type: integer
+            pricing:
+              type: integer
+        node_id:
+          type: string
+        catalog_version:
+          type: [integer, "null"]
+        nodes:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              version:
+                type: [integer, "null"]
+              heartbeat_age_seconds:
+                type: integer
+    Organization:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        routes:
+          type: [array, "null"]
+          items:
+            type: string
+        models:
+          type: [array, "null"]
+          items:
+            type: string
+        limits:
+          oneOf:
+            - $ref: "#/components/schemas/Limits"
+            - type: "null"
+    Team:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        routes:
+          type: [array, "null"]
+          items:
+            type: string
+        models:
+          type: [array, "null"]
+          items:
+            type: string
+        limits:
+          oneOf:
+            - $ref: "#/components/schemas/Limits"
+            - type: "null"
+    VirtualKey:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        disabled:
+          type: boolean
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        routes:
+          type: [array, "null"]
+          items:
+            type: string
+        models:
+          type: [array, "null"]
+          items:
+            type: string
+        limits:
+          oneOf:
+            - $ref: "#/components/schemas/Limits"
+            - type: "null"
+    ModelAlias:
+      type: object
+      required: [name, deployments]
+      properties:
+        name:
+          type: string
+        strategy:
+          type: string
+          enum: [priority, least_latency, least_in_flight, cost]
+        deployments:
+          type: array
+          items:
+            type: object
+            required: [provider, model]
+            properties:
+              provider:
+                type: string
+              model:
+                type: string
+              priority:
+                type: integer
+              weight:
+                type: integer
+              tags:
+                type: array
+                items:
+                  type: string
+        rules:
+          type: array
+          items:
+            type: object
+    PricingEntry:
+      type: object
+      required: [provider, model, effective_from, input_per_million, output_per_million]
+      properties:
+        id:
+          type: integer
+        provider:
+          type: string
+        model:
+          type: string
+        effective_from:
+          type: string
+          format: date-time
+        input_per_million:
+          type: string
+        output_per_million:
+          type: string
+        cache_read_per_million:
+          type: [string, "null"]
+        cache_write_per_million:
+          type: [string, "null"]
+paths:
+  /metrics:
+    get:
+      summary: Prometheus metrics exposition
+      description: Requires admin key unless `admin.metrics_public = true`.
+      responses:
+        "200":
+          description: Prometheus text exposition format 0.0.4
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          description: Unauthorized
+  /admin/v1/status:
+    get:
+      summary: Gateway status, providers, catalog counts, and cluster nodes
+      responses:
+        "200":
+          description: Current status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+  /admin/v1/organizations:
+    get:
+      summary: List organizations
+      responses:
+        "200":
+          description: Organization list
+    post:
+      summary: Create an organization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Organization"
+      responses:
+        "201":
+          description: Created
+        "403":
+          description: Forbidden for read_only keys
+  /admin/v1/organizations/{organization}:
+    parameters:
+      - name: organization
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Get an organization
+      responses:
+        "200":
+          description: Organization details
+    patch:
+      summary: Update an organization
+      responses:
+        "200":
+          description: Updated
+    delete:
+      summary: Delete an organization
+      responses:
+        "204":
+          description: Deleted
+  /admin/v1/organizations/{organization}/teams:
+    parameters:
+      - name: organization
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: List teams in an organization
+      responses:
+        "200":
+          description: Team list
+    post:
+      summary: Create a team
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Team"
+      responses:
+        "201":
+          description: Created
+  /admin/v1/organizations/{organization}/teams/{team}:
+    parameters:
+      - name: organization
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Get a team
+      responses:
+        "200":
+          description: Team details
+    patch:
+      summary: Update a team
+      responses:
+        "200":
+          description: Updated
+    delete:
+      summary: Delete a team
+      responses:
+        "204":
+          description: Deleted
+  /admin/v1/organizations/{organization}/teams/{team}/keys:
+    parameters:
+      - name: organization
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: team
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: List virtual keys in a team
+      responses:
+        "200":
+          description: Virtual key list
+    post:
+      summary: Create a virtual key (returns raw key once if no sha256 supplied)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VirtualKey"
+      responses:
+        "201":
+          description: Created
+  /admin/v1/keys/{key}:
+    parameters:
+      - name: key
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Get a virtual key by id
+      responses:
+        "200":
+          description: Virtual key details
+    patch:
+      summary: Update or disable a virtual key
+      responses:
+        "200":
+          description: Updated
+    delete:
+      summary: Revoke and delete a virtual key
+      responses:
+        "204":
+          description: Deleted
+  /admin/v1/models:
+    get:
+      summary: List configured model aliases
+      responses:
+        "200":
+          description: Model alias list
+  /admin/v1/models/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Get a model alias
+      responses:
+        "200":
+          description: Model alias details
+    put:
+      summary: Create or replace a model alias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ModelAlias"
+      responses:
+        "200":
+          description: Replaced
+        "201":
+          description: Created
+    delete:
+      summary: Delete a model alias
+      responses:
+        "204":
+          description: Deleted
+  /admin/v1/pricing:
+    get:
+      summary: List pricing entries
+      responses:
+        "200":
+          description: Pricing list
+    post:
+      summary: Add an immutable pricing entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PricingEntry"
+      responses:
+        "201":
+          description: Created
+  /admin/v1/pricing/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    delete:
+      summary: Delete a pricing entry by id
+      responses:
+        "204":
+          description: Deleted
+  /admin/v1/usage:
+    get:
+      summary: Query aggregated token usage and cost
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+        - name: to
+          in: query
+          schema:
+            type: string
+        - name: group_by
+          in: query
+          schema:
+            type: string
+            enum: [organization, team, key, provider, model, day]
+        - name: organization
+          in: query
+          schema:
+            type: string
+        - name: team
+          in: query
+          schema:
+            type: string
+        - name: key_id
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Aggregated usage rows
+  /admin/v1/audit:
+    get:
+      summary: Paginate control-plane audit events
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+        - name: before
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Audit event page

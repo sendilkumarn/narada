@@ -671,6 +671,7 @@ fn usage_event(attempt: u32) -> UsageEvent {
         key_id: Arc::from("static"),
         organization: None,
         team: None,
+        tag: None,
         route: "chat_completions",
         provider: "openai",
         mode: "native",

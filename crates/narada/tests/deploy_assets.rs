@@ -141,3 +141,32 @@ fn kubernetes_configmap_toml_is_accepted_by_narada() {
         "Kubernetes configmap TOML failed validation: {stderr}"
     );
 }
+
+#[test]
+fn openapi_spec_documents_every_admin_route() {
+    let admin_src = fs::read_to_string(repo_root().join("crates/narada/src/admin/mod.rs")).unwrap();
+    let openapi = fs::read_to_string(repo_root().join("docs/openapi.yaml")).unwrap();
+
+    assert!(openapi.starts_with("openapi: 3.1.0\n"));
+
+    let mut routes = HashSet::new();
+    for line in admin_src.lines() {
+        let trimmed = line.trim();
+        for needle in ["\"/admin/v1/", "\"/metrics\""] {
+            if let Some(start) = trimmed.find(needle) {
+                let rest = &trimmed[start + 1..];
+                if let Some(end) = rest.find('"') {
+                    routes.insert(rest[..end].to_owned());
+                }
+            }
+        }
+    }
+    assert!(!routes.is_empty(), "expected admin routes in admin/mod.rs");
+    for route in &routes {
+        let expected_key = format!("  {route}:");
+        assert!(
+            openapi.lines().any(|line| line == expected_key),
+            "docs/openapi.yaml is missing admin route {route}"
+        );
+    }
+}

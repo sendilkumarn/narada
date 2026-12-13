@@ -214,6 +214,7 @@ impl BufferedInference {
                 meter: caller.meter.clone(),
                 request_id: caller.request_id,
                 principal: caller.principal.clone(),
+                tag: caller.tag.clone(),
                 operation: self.operation,
                 provider,
                 mode: if translated.is_some() {

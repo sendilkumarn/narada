@@ -160,6 +160,7 @@ pub(crate) mod tests {
             key_id: Arc::from("k1"),
             organization: Some(Arc::from("acme")),
             team: Some(Arc::from("search")),
+            tag: None,
             route: "chat_completions",
             provider: "openai",
             mode: "native",

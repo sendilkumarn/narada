@@ -506,6 +506,7 @@ pub(crate) struct Metrics {
     storage_errors: [[AtomicU64; Operation::ALL.len()]; BACKENDS.len()],
     cluster_nodes: AtomicU64,
     catalog_reloads: [AtomicU64; ReloadTrigger::ALL.len()],
+    cache_lookups: [AtomicU64; 2],
 }
 
 impl std::fmt::Debug for Metrics {
@@ -548,6 +549,7 @@ impl Metrics {
             storage_errors: Default::default(),
             cluster_nodes: AtomicU64::new(0),
             catalog_reloads: Default::default(),
+            cache_lookups: Default::default(),
         }
     }
 
@@ -731,6 +733,11 @@ impl Metrics {
     /// Counts a catalog reloaded from the database.
     pub(crate) fn catalog_reloaded(&self, trigger: ReloadTrigger) {
         self.catalog_reloads[trigger as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a deterministic response cache lookup (`hit` or `miss`).
+    pub(crate) fn cache_lookup(&self, hit: bool) {
+        self.cache_lookups[usize::from(hit)].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders every metric. `open_breakers` counts the open circuit
@@ -1075,6 +1082,28 @@ impl Metrics {
                     }
                 }
             }
+        }
+        let cache_misses = load(&self.cache_lookups[0]);
+        let cache_hits = load(&self.cache_lookups[1]);
+        if cache_misses > 0 || cache_hits > 0 {
+            family(
+                &mut out,
+                "narada_cache_lookups_total",
+                "counter",
+                "Deterministic response cache lookups, by result.",
+            );
+            sample(
+                &mut out,
+                "narada_cache_lookups_total",
+                &[("result", "hit")],
+                cache_hits,
+            );
+            sample(
+                &mut out,
+                "narada_cache_lookups_total",
+                &[("result", "miss")],
+                cache_misses,
+            );
         }
 
         family(

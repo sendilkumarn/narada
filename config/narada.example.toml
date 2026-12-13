@@ -73,6 +73,14 @@ max_attempts = 3
 breaker_failure_threshold = 5
 breaker_cooldown_seconds = 30
 
+# Opt-in bounded in-memory response cache for deterministic non-streaming
+# Chat Completions requests (temperature == 0). Tenant-scoped and off by default.
+# [cache]
+# enabled = false
+# max_entries = 1024             # 1-100000
+# max_entry_bytes = 65536        # 1024-4194304
+# ttl_seconds = 300              # 1-86400
+
 # Output tokens estimated for a request that sets no positive output limit.
 [limits]
 default_output_tokens = 4096
