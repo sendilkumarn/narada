@@ -609,6 +609,7 @@ fn configure_custom(
         base_url: settings.base_url(),
         auth: settings.auth(),
         api_key: settings.api_key().map(Secret::expose),
+        aws_credentials: settings.aws_credentials(),
         headers: settings.headers(),
     })
     .with_context(|| format!("cannot configure the {} provider", provider.name()))?;

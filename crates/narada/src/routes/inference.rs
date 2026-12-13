@@ -670,7 +670,7 @@ fn native_provider(operation: Operation) -> Provider {
 fn request_stream_usage_for(provider: Provider, body: &[u8]) -> Option<Vec<u8>> {
     match provider.dialect() {
         Dialect::OpenAi => request_stream_usage(body),
-        Dialect::Anthropic => None,
+        Dialect::Anthropic | Dialect::Gemini | Dialect::Bedrock => None,
     }
 }
 
@@ -1055,6 +1055,7 @@ mod tests {
                     Dialect::Anthropic => Adapter::Anthropic(
                         Anthropic::new(&format!("http://{address}"), ANTHROPIC_KEY).unwrap(),
                     ),
+                    Dialect::Gemini | Dialect::Bedrock => unreachable!(),
                 };
                 let transport = Transport::new(&TransportSettings {
                     connect_timeout: DEADLINE,
@@ -1081,6 +1082,7 @@ mod tests {
         match provider.dialect() {
             Dialect::OpenAi => Operation::ChatCompletions.path(),
             Dialect::Anthropic => Operation::Messages.path(),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
     }
 
@@ -1243,6 +1245,7 @@ mod tests {
             Dialect::Anthropic => {
                 json!({"type": "error", "error": {"type": kind, "message": message}})
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let body: Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(body, expected);
@@ -1300,6 +1303,7 @@ mod tests {
                     ),
                 ][..],
             ),
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1397,6 +1401,7 @@ mod tests {
                 assert!(headers.get_all("x-api-key").iter().eq([ANTHROPIC_KEY]));
                 assert!(!headers.contains_key(header::AUTHORIZATION));
             }
+            Dialect::Gemini | Dialect::Bedrock => unreachable!(),
         }
         assert_eq!(headers[REQUEST_ID_HEADER], request_id);
         for dropped in [

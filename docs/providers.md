@@ -4,9 +4,9 @@ Narada ships with two built-in providers (`openai` and `anthropic`) and
 supports up to 64 custom providers configured under
 `[providers.custom.<name>]`.
 
-Custom providers speak a supported dialect (`openai` or `anthropic`), work with
-model aliases, routing rules, failover, pricing, limits, usage metering, and
-`GET /v1/models`, and never store credentials in TOML.
+Custom providers speak a supported dialect (`openai`, `anthropic`, `gemini`, or
+`bedrock`), work with model aliases, routing rules, failover, pricing, limits,
+usage metering, and `GET /v1/models`, and never store credentials in TOML.
 
 ## Built-in providers
 
@@ -25,6 +25,8 @@ overrides the base URL from the environment.
 | Preset | Dialect | Default `base_url` | Default `auth` | Notes |
 | --- | --- | --- | --- | --- |
 | `gemini` | `openai` | `https://generativelanguage.googleapis.com/v1beta/openai` | `bearer` | Google Gemini OpenAI-compatible API |
+| `gemini_native` | `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `x-goog-api-key` | Google Gemini native `generateContent` / `streamGenerateContent` |
+| `bedrock` | `bedrock` | `https://bedrock-runtime.<region>.amazonaws.com` | `aws-sigv4` | Amazon Bedrock Runtime `Converse` / `ConverseStream` (default `region = "us-east-1"`) |
 | `qwen` | `openai` | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` | `bearer` | Alibaba Qwen (DashScope International) |
 | `qwen_cn` | `openai` | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `bearer` | Alibaba Qwen (DashScope China) |
 | `ollama` | `openai` | `http://127.0.0.1:11434/v1` | `none` | Local Ollama server |
@@ -43,8 +45,15 @@ For every custom provider `<name>` (1 to 32 lowercase characters from
 `a-z`, `0-9`, and `_`, starting with a letter):
 
 - `NARADA_PROVIDER_<NAME>_API_KEY` provides the upstream credential when
-  `auth` is `bearer` or `x-api-key`. Setting it when `auth = "none"` is a
-  startup error so unused secrets are not silently ignored.
+  `auth` is `bearer`, `x-api-key`, or `x-goog-api-key`. Setting it when
+  `auth = "none"` is a startup error so unused secrets are not silently ignored.
+- For `auth = "aws-sigv4"` (Amazon Bedrock):
+  - `NARADA_PROVIDER_<NAME>_ACCESS_KEY_ID` (required)
+  - `NARADA_PROVIDER_<NAME>_SECRET_ACCESS_KEY` (required)
+  - `NARADA_PROVIDER_<NAME>_SESSION_TOKEN` (optional, for temporary STS credentials)
+  - `NARADA_PROVIDER_<NAME>_REGION` (overrides TOML `region`; for
+    `preset = "bedrock"`, also updates the default `bedrock-runtime.<region>.amazonaws.com`
+    base URL unless `base_url` is set explicitly)
 - `NARADA_PROVIDER_<NAME>_BASE_URL` overrides `base_url` (useful for pointing
   local providers at a different loopback port or routing through an internal
   HTTPS proxy).
@@ -108,6 +117,43 @@ auth = "bearer"
 ```
 
 Then supply `NARADA_PROVIDER_LOCAL_VLLM_API_KEY`.
+
+### Native Gemini and Amazon Bedrock failover
+
+```toml
+[providers.custom.gemini_native]
+preset = "gemini_native"
+
+[providers.custom.bedrock]
+preset = "bedrock"
+region = "us-east-1"
+
+[[models]]
+name = "multicloud"
+strategy = "priority"
+
+[[models.deployments]]
+provider = "gemini_native"
+model = "gemini-2.5-flash"
+priority = 0
+
+[[models.deployments]]
+provider = "bedrock"
+model = "anthropic.claude-3-5-sonnet-20241022-v2:0"
+priority = 1
+```
+
+Supply credentials via environment variables:
+
+```bash
+export NARADA_GATEWAY_API_KEYS="replace-with-gateway-key"
+export NARADA_PROVIDER_GEMINI_NATIVE_API_KEY="replace-with-gemini-key"
+export NARADA_PROVIDER_BEDROCK_ACCESS_KEY_ID="replace-with-aws-access-key-id"
+export NARADA_PROVIDER_BEDROCK_SECRET_ACCESS_KEY="replace-with-aws-secret-key"
+# Optional for temporary credentials:
+# export NARADA_PROVIDER_BEDROCK_SESSION_TOKEN="replace-with-session-token"
+narada serve --config narada.toml
+```
 
 ### Custom provider without a preset
 
