@@ -225,6 +225,13 @@ impl AliasTable {
         self.aliases.contains_key(alias)
     }
 
+    /// Configured alias names, sorted lexicographically for stable discovery responses.
+    pub(crate) fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.aliases.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
+    }
+
     /// The strategy of `alias`.
     pub(crate) fn strategy(&self, alias: &str) -> Option<Strategy> {
         self.aliases.get(alias).map(|alias| alias.strategy)

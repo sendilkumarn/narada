@@ -1404,3 +1404,118 @@ hooks = ["request"]
         "{stderr}"
     );
 }
+
+#[test]
+fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
+    let dir = TempDir::new("models-discovery");
+    let db = dir.0.join("narada.db");
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = free_port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+
+    let mut server = Server::start(
+        &[
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+            (
+                "NARADA_OPENAI_BASE_URL",
+                &format!("http://{}/v1", upstream.local_addr().unwrap()),
+            ),
+            ("NARADA_STORAGE_SQLITE_PATH", db.to_str().unwrap()),
+            (
+                "NARADA_ADMIN_KEYS",
+                &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
+            ),
+            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+        ],
+        None,
+    );
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+
+    assert_eq!(
+        admin_request(
+            admin,
+            "POST",
+            "/admin/v1/organizations",
+            Some(r#"{"id":"acme"}"#)
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        admin_request(
+            admin,
+            "POST",
+            "/admin/v1/organizations/acme/teams",
+            Some(r#"{"id":"search"}"#)
+        )
+        .status,
+        201
+    );
+    let full_key = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams/search/keys",
+        Some(r#"{"id":"full"}"#),
+    )
+    .json()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let limited_key = admin_request(
+        admin,
+        "POST",
+        "/admin/v1/organizations/acme/teams/search/keys",
+        Some(r#"{"id":"limited","models":["fast*"]}"#),
+    )
+    .json()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let get_models = |token: &str| {
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: narada.test\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = server.send(req.as_bytes());
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        resp.json()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // Initially empty before aliases are added.
+    assert!(get_models(&full_key).is_empty());
+
+    // Live catalog swaps immediately appear in GET /v1/models.
+    assert_eq!(
+        admin_request(
+            admin,
+            "PUT",
+            "/admin/v1/models/smart",
+            Some(r#"{"deployments":[{"provider":"openai","model":"gpt-5"}]}"#),
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        admin_request(
+            admin,
+            "PUT",
+            "/admin/v1/models/fast-mini",
+            Some(r#"{"deployments":[{"provider":"openai","model":"gpt-5-mini"}]}"#),
+        )
+        .status,
+        201
+    );
+
+    assert_eq!(get_models(&full_key), ["fast-mini", "smart"]);
+    assert_eq!(get_models(&limited_key), ["fast-mini"]);
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+}
