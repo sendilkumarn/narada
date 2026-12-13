@@ -60,6 +60,8 @@ pub(super) struct Attempt {
     pub(super) meter: Meter,
     pub(super) request_id: Uuid,
     pub(super) principal: Principal,
+    /// Optional sanitized custom attribution tag (`x-narada-tag` / `x-narada-user`).
+    pub(super) tag: Option<Arc<str>>,
     pub(super) operation: Operation,
     pub(super) provider: Provider,
     pub(super) mode: &'static str,
@@ -94,6 +96,7 @@ impl Attempt {
             meter,
             request_id,
             principal,
+            tag: None,
             operation,
             provider,
             mode,
@@ -310,6 +313,7 @@ impl Draft {
             key_id: Arc::from(principal.key_id()),
             organization: principal.organization().map(Arc::from),
             team: principal.team().map(Arc::from),
+            tag: attempt.tag,
             route: match attempt.operation {
                 Operation::ChatCompletions => "chat_completions",
                 Operation::Messages => "messages",

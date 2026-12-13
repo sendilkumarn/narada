@@ -377,7 +377,6 @@ fn assert_no_connection(listener: &TcpListener) {
     );
 }
 
-#[cfg(feature = "wasm")]
 fn metric_value(exposition: &str, series: &str) -> Option<String> {
     exposition.lines().find_map(|line| {
         let rest = line.strip_prefix(series)?;
@@ -1518,4 +1517,125 @@ fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
 
     let (status, log) = server.stop();
     assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+}
+
+#[test]
+fn deterministic_cache_and_usage_tag_attribution_workflow() {
+    let dir = TempDir::new("cache-and-tags");
+    let usage_log = dir.0.join("usage.jsonl");
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = free_port();
+    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
+    let gateway_key = "placeholder-cache-gateway-key";
+
+    let config_path = dir.write(
+        "narada.toml",
+        format!(
+            r#"
+[metering]
+usage_log_path = "{}"
+
+[cache]
+enabled = true
+max_entries = 16
+max_entry_bytes = 65536
+ttl_seconds = 60
+"#,
+            usage_log.display()
+        ),
+    );
+
+    let mut server = Server::start(
+        &[
+            ("NARADA_GATEWAY_API_KEYS", gateway_key),
+            ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
+            (
+                "NARADA_OPENAI_BASE_URL",
+                &format!("http://{}/v1", upstream.local_addr().unwrap()),
+            ),
+            (
+                "NARADA_ADMIN_KEYS",
+                &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
+            ),
+            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
+        ],
+        Some(&config_path),
+    );
+    server
+        .wait_for_line(|line| line.contains("Admin listener bound"))
+        .expect("admin listener bound");
+
+    // Only ONE upstream call should happen across two identical temperature=0 requests.
+    let mock = answer_once(
+        upstream,
+        200,
+        r#"{"id":"chatcmpl-cached","object":"chat.completion","model":"gpt-5","choices":[{"index":0,"message":{"role":"assistant","content":"deterministic"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#,
+    );
+
+    let body = json!({
+        "model": "gpt-5",
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "2+2?"}]
+    })
+    .to_string();
+    let auth = format!("Bearer {gateway_key}");
+
+    let req1 = post_json(
+        "/v1/chat/completions",
+        &[
+            ("Authorization", auth.as_str()),
+            ("x-narada-tag", "checkout/svc:user-42"),
+        ],
+        &body,
+    );
+    let resp1 = server.send(&req1);
+    assert_eq!(resp1.status, 200, "{}", resp1.body);
+    assert_eq!(resp1.header("x-narada-cache"), Some("MISS"));
+    assert_eq!(
+        resp1.json()["choices"][0]["message"]["content"],
+        "deterministic"
+    );
+    let _ = mock.join().unwrap();
+
+    // Second identical request is answered from cache without contacting upstream.
+    let resp2 = server.send(&req1);
+    assert_eq!(resp2.status, 200, "{}", resp2.body);
+    assert_eq!(resp2.header("x-narada-cache"), Some("HIT"));
+    assert_eq!(
+        resp2.json()["choices"][0]["message"]["content"],
+        "deterministic"
+    );
+
+    // Prometheus metrics record 1 miss and 1 hit.
+    let metrics = admin_request(admin, "GET", "/metrics", None);
+    assert_eq!(metrics.status, 200);
+    assert_eq!(
+        metric_value(
+            &metrics.body,
+            r#"narada_cache_lookups_total{result="miss"}"#
+        )
+        .as_deref(),
+        Some("1"),
+        "{}",
+        metrics.body
+    );
+    assert_eq!(
+        metric_value(&metrics.body, r#"narada_cache_lookups_total{result="hit"}"#).as_deref(),
+        Some("1"),
+        "{}",
+        metrics.body
+    );
+
+    let (status, log) = server.stop();
+    assert_eq!(status.code(), Some(0), "{}", log.join("\n"));
+
+    // Usage log contains the single upstream attempt with the sanitized custom tag.
+    let lines: Vec<Value> = fs::read_to_string(&usage_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(lines[0]["tag"], "checkout/svc:user-42");
+    assert_eq!(lines[0]["usage"]["input_tokens"], 10);
 }

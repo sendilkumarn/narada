@@ -164,8 +164,12 @@ pub(crate) async fn run(config: Config, traces: Option<Tracing>) -> Result<()> {
         config.server.max_request_body_bytes,
         &metrics,
     )?;
+    let cache = config
+        .cache
+        .enabled()
+        .then(|| Arc::new(crate::cache::ResponseCache::new(config.cache.settings())));
     let inference = configure_inference(&config, live.clone(), sink, &metrics)?
-        .map(|inference| inference.with_plugins(plugins));
+        .map(|inference| inference.with_plugins(plugins).with_cache(cache));
 
     let server = &config.server;
     let shutdown = shutdown::signal().context("cannot register shutdown signal handlers")?;
