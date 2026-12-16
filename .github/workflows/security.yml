@@ -22,7 +22,7 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Install cargo-deny
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-deny@0.22.0
       - name: Check advisories, licenses, bans, and sources
@@ -39,7 +39,7 @@ jobs:
       - name: Build container image
         run: docker build --tag narada:security-scan .
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: narada:security-scan
           format: table
