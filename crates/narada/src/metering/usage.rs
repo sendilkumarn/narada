@@ -109,7 +109,10 @@ fn gemini_usage(value: &Value) -> Result<Usage, InvalidUsage> {
     let object = value.as_object().ok_or(InvalidUsage)?;
     let prompt = counter(object, "promptTokenCount")?.unwrap_or(0);
     let cached = counter(object, "cachedContentTokenCount")?.unwrap_or(0);
-    let output = counter(object, "candidatesTokenCount")?.unwrap_or(0);
+    // Thinking tokens are counted apart from the candidates and billed as output.
+    let output = counter(object, "candidatesTokenCount")?
+        .unwrap_or(0)
+        .saturating_add(counter(object, "thoughtsTokenCount")?.unwrap_or(0));
     Ok(Usage {
         input_tokens: prompt.saturating_sub(cached),
         output_tokens: output,

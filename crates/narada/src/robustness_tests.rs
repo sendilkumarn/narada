@@ -593,3 +593,35 @@ fn usage_extractors_tolerate_arbitrary_chunked_bytes_without_panicking() {
         }
     }
 }
+
+/// The provider codecs share their entry point with the fuzz target.
+#[cfg(feature = "fuzzing")]
+#[test]
+fn provider_codecs_never_panic() {
+    let samples: Vec<Vec<u8>> = [
+        json!({"model": "m", "max_tokens": 9, "tools": [{"name": "f", "input_schema": {}}],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}),
+        json!({"responseId": "r", "candidates": [{"content": {"parts": [{"text": "a"},
+            {"functionCall": {"name": "f", "args": {}}}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 1, "thoughtsTokenCount": 2}}),
+        json!({"output": {"message": {"content": [{"toolUse": {"toolUseId": "t", "name": "f",
+            "input": {}}}]}}, "stopReason": "tool_use", "usage": {"inputTokens": 1}}),
+        json!({"id": "c", "choices": [{"message": {"tool_calls": [{"id": "t", "function":
+            {"name": "f", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+    ]
+    .iter()
+    .map(|sample| sample.to_string().into_bytes())
+    .collect();
+    let mut rng = Rng::new(0x9e0d);
+    for _ in 0..CASES {
+        let mut input = rng.pick(&samples).clone();
+        for _ in 0..=rng.below(4) {
+            let at = rng.below(input.len() + 1);
+            let end = (at + rng.below(8)).min(input.len());
+            let token = *rng.pick(TOKENS);
+            input.splice(at..end, token.iter().copied());
+        }
+        crate::fuzzing::provider_codecs(&input);
+        crate::fuzzing::usage_extractor(&input);
+    }
+}

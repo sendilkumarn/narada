@@ -62,6 +62,21 @@ Base URLs for custom providers must use `https://`, or `http://` only for
 loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). Credentials, query strings,
 and fragments in base URLs are rejected.
 
+## Gemini and Bedrock limitations
+
+- **Gemini thought signatures** are not carried through Chat Completions, which
+  has no field for them. Gemini models that require a signature on earlier tool
+  calls reject the follow-up request with the tool's result. Use
+  `preset = "gemini"` (Google's OpenAI-compatible endpoint) or a model without
+  that requirement for multi-turn tool use.
+- **Gemini tool schemas** are sent as `parametersJsonSchema`.
+- **Bedrock images** must be base64 data URLs. Image URLs are rejected with
+  `400 unsupported_feature`: Converse does not fetch them, and neither does
+  Narada.
+- **Bedrock credentials** are static for the life of the process; see
+  [SECURITY.md](../SECURITY.md#current-limitations). A long-lived IAM key or a
+  Bedrock API key (`auth = "bearer"`) avoids expiry.
+
 ## Examples
 
 ### Local Ollama + cloud failover to Qwen and Gemini

@@ -60,6 +60,10 @@ impl IntoResponse for ReverseRequestError {
 #[error("invalid OpenAI Chat Completions response")]
 pub(crate) struct ReverseDecodeError;
 
+#[derive(Debug, thiserror::Error)]
+#[error("provider SSE stream ended before a finish reason")]
+struct TruncatedStream;
+
 /// Decodes an Anthropic Messages JSON request into [`ChatRequest`] IR.
 pub(crate) fn decode_anthropic_request(
     body: &[u8],
@@ -216,8 +220,11 @@ pub(crate) fn decode_anthropic_request(
                                 Some(Value::String(s)) => s.clone(),
                                 Some(Value::Array(arr)) => arr
                                     .iter()
-                                    .filter_map(|item| item.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
+                                    .map(|item| item.get("text").and_then(Value::as_str))
+                                    .collect::<Option<Vec<_>>>()
+                                    .ok_or(ReverseRequestError(
+                                        "tool_result content must be text for this model",
+                                    ))?
                                     .join("\n"),
                                 _ => String::new(),
                             };
@@ -226,6 +233,9 @@ pub(crate) fn decode_anthropic_request(
                                 content,
                             });
                         }
+                        // Thinking from an earlier Anthropic-served turn has
+                        // no Chat Completions counterpart.
+                        Some("thinking" | "redacted_thinking") => {}
                         _ => {
                             return Err(ReverseRequestError("Unsupported content block type"));
                         }
@@ -265,6 +275,14 @@ pub(crate) fn decode_anthropic_request(
             let t_obj = raw_tool
                 .as_object()
                 .ok_or(ReverseRequestError("Each tool must be an object"))?;
+            if !matches!(
+                t_obj.get("type").and_then(Value::as_str),
+                None | Some("custom")
+            ) {
+                return Err(ReverseRequestError(
+                    "Anthropic-defined tools are not supported for this model",
+                ));
+            }
             let name = t_obj
                 .get("name")
                 .and_then(Value::as_str)
@@ -339,8 +357,15 @@ pub(crate) fn decode_anthropic_request(
     })
 }
 
+/// OpenAI rejects longer `user` values.
+const MAX_USER_BYTES: usize = 64;
+
 /// Encodes [`ChatRequest`] IR into an OpenAI Chat Completions JSON request.
-pub(crate) fn encode_openai_request(request: &ChatRequest) -> Vec<u8> {
+///
+/// `openai_api` is whether the target is OpenAI itself, whose reasoning models
+/// accept only `max_completion_tokens`. Many compatible servers know only
+/// `max_tokens`.
+pub(crate) fn encode_openai_request(request: &ChatRequest, openai_api: bool) -> Vec<u8> {
     let mut openai_messages: Vec<Value> = Vec::new();
 
     for sys in &request.system {
@@ -429,7 +454,12 @@ pub(crate) fn encode_openai_request(request: &ChatRequest) -> Vec<u8> {
     let mut body = Map::new();
     body.insert("model".to_owned(), json!(request.model));
     body.insert("messages".to_owned(), Value::Array(openai_messages));
-    body.insert("max_tokens".to_owned(), json!(request.max_tokens));
+    let max_tokens = if openai_api {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    body.insert(max_tokens.to_owned(), json!(request.max_tokens));
     if let Some(temperature) = request.temperature {
         body.insert("temperature".to_owned(), json!(temperature));
     }
@@ -471,7 +501,9 @@ pub(crate) fn encode_openai_request(request: &ChatRequest) -> Vec<u8> {
     if let Some(parallel) = request.parallel_tool_calls {
         body.insert("parallel_tool_calls".to_owned(), json!(parallel));
     }
-    if let Some(user) = &request.user {
+    if let Some(user) = &request.user
+        && user.len() <= MAX_USER_BYTES
+    {
         body.insert("user".to_owned(), json!(user));
     }
 
@@ -632,6 +664,20 @@ pub(crate) fn encode_anthropic_error(error: &ProviderError) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The Anthropic error type of an upstream error status.
+fn anthropic_error_type(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        400..=499 => "invalid_request_error",
+        529 => "overloaded_error",
+        _ => "api_error",
+    }
+}
+
 fn parse_openai_usage(value: &Value) -> Option<Usage> {
     let obj = value.as_object()?;
     let prompt = obj
@@ -706,7 +752,8 @@ pub(crate) async fn response_with_model(
                     .into_response(),
                 Err(_) => GatewayError::UpstreamError.render(ErrorDialect::Anthropic),
             }
-        } else if let Some(error) = decode_openai_error(&bytes) {
+        } else if let Some(mut error) = decode_openai_error(&bytes) {
+            error.kind = anthropic_error_type(parts.status).to_owned();
             (
                 parts.status,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -744,7 +791,7 @@ struct ReverseStreamState {
     finished: bool,
     text_block_index: Option<u32>,
     next_block_index: u32,
-    open_blocks: Vec<u32>,
+    open_block: Option<u32>,
     tool_blocks: Vec<(u32, u32)>,
     stop_reason: Option<StopReason>,
     usage: Usage,
@@ -758,7 +805,7 @@ impl ReverseStreamState {
             finished: false,
             text_block_index: None,
             next_block_index: 0,
-            open_blocks: Vec::new(),
+            open_block: None,
             tool_blocks: Vec::new(),
             stop_reason: None,
             usage: Usage::default(),
@@ -807,6 +854,20 @@ impl ReverseStreamState {
         let value: Value = serde_json::from_str(data).map_err(|_| ReverseDecodeError)?;
         let obj = value.as_object().ok_or(ReverseDecodeError)?;
 
+        if let Some(error) = obj.get("error").and_then(Value::as_object) {
+            self.finished = true;
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Upstream error");
+            write_sse(
+                out,
+                "error",
+                &json!({"type": "error", "error": {"type": "api_error", "message": message}}),
+            );
+            return Ok(true);
+        }
+
         if let Some(usage) = obj.get("usage").and_then(parse_openai_usage) {
             self.usage = usage;
         }
@@ -831,10 +892,8 @@ impl ReverseStreamState {
                     let block_idx = match self.text_block_index {
                         Some(idx) => idx,
                         None => {
-                            let idx = self.next_block_index;
-                            self.next_block_index = self.next_block_index.saturating_add(1);
+                            let idx = self.open_block(out);
                             self.text_block_index = Some(idx);
-                            self.open_blocks.push(idx);
                             write_sse(
                                 out,
                                 "content_block_start",
@@ -872,10 +931,8 @@ impl ReverseStreamState {
                         {
                             idx
                         } else {
-                            let idx = self.next_block_index;
-                            self.next_block_index = self.next_block_index.saturating_add(1);
+                            let idx = self.open_block(out);
                             self.tool_blocks.push((tool_idx, idx));
-                            self.open_blocks.push(idx);
                             let call_id = c_obj
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -932,18 +989,33 @@ impl ReverseStreamState {
         Ok(false)
     }
 
+    /// Closes the open block, as Messages streams one block at a time, and
+    /// returns the index of the next.
+    fn open_block(&mut self, out: &mut Vec<u8>) -> u32 {
+        self.close_block(out);
+        let index = self.next_block_index;
+        self.next_block_index = index.saturating_add(1);
+        self.open_block = Some(index);
+        index
+    }
+
+    fn close_block(&mut self, out: &mut Vec<u8>) {
+        self.text_block_index = None;
+        if let Some(index) = self.open_block.take() {
+            write_sse(
+                out,
+                "content_block_stop",
+                &json!({"type": "content_block_stop", "index": index}),
+            );
+        }
+    }
+
     fn finish(&mut self, out: &mut Vec<u8>) {
         if self.finished || !self.started {
             return;
         }
         self.finished = true;
-        for idx in self.open_blocks.drain(..) {
-            write_sse(
-                out,
-                "content_block_stop",
-                &json!({"type": "content_block_stop", "index": idx}),
-            );
-        }
+        self.close_block(out);
         write_sse(
             out,
             "message_delta",
@@ -1040,6 +1112,11 @@ impl HttpBody for ReverseStreamBody {
                 }
                 None => {
                     self.upstream = None;
+                    // Some compatible servers omit `[DONE]`, but a stream
+                    // without a finish reason was cut off.
+                    if self.state.stop_reason.is_none() {
+                        return Poll::Ready(Some(Err(TruncatedStream.into())));
+                    }
                     let mut out = Vec::new();
                     self.state.finish(&mut out);
                     if !out.is_empty() {
@@ -1097,7 +1174,7 @@ mod tests {
             "tool_choice": {"type": "tool", "name": "get_weather"}
         });
         let ir = decode_anthropic_request(input.to_string().as_bytes(), 4096).unwrap();
-        let encoded: Value = serde_json::from_slice(&encode_openai_request(&ir)).unwrap();
+        let encoded: Value = serde_json::from_slice(&encode_openai_request(&ir, false)).unwrap();
         assert_eq!(
             encoded["messages"][0],
             json!({"role": "system", "content": "Be brief."})
@@ -1178,5 +1255,96 @@ mod tests {
         assert!(text.contains("\"stop_reason\":\"end_turn\""), "{text}");
         assert!(text.contains("\"output_tokens\":4"), "{text}");
         assert!(text.contains("event: message_stop\n"), "{text}");
+    }
+
+    async fn stream(sse: &str) -> Result<String, String> {
+        translate_openai_to_anthropic_stream(Body::from(sse.to_owned()), "alias".to_owned())
+            .collect()
+            .await
+            .map(|body| String::from_utf8(body.to_bytes().to_vec()).unwrap())
+            .map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_off_before_a_finish_reason_is_an_error() {
+        let chunk = r#"data: {"id":"c","choices":[{"delta":{"content":"Hel"}}]}"#;
+        assert!(stream(&format!("{chunk}\n\n")).await.is_err());
+        assert!(stream("").await.is_err());
+        // A finish reason without `[DONE]` still completes.
+        let end = r#"data: {"id":"c","choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        let text = stream(&format!("{chunk}\n\n{end}\n\n")).await.unwrap();
+        assert!(text.contains("message_stop"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_error_chunk_becomes_an_error_event() {
+        let text = stream("data: {\"error\":{\"message\":\"overloaded\"}}\n\n")
+            .await
+            .unwrap();
+        assert!(text.starts_with("event: error\n"), "{text}");
+        assert!(!text.contains("message_stop"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn content_blocks_never_overlap() {
+        let text = stream(concat!(
+            r#"data: {"id":"c","choices":[{"delta":{"content":"Hi"}}]}"#,
+            "\n\n",
+            r#"data: {"id":"c","choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"id":"c","choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        ))
+        .await
+        .unwrap();
+        let blocks: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("event: content_block_"))
+            .filter(|kind| *kind != "delta")
+            .collect();
+        assert_eq!(blocks, ["start", "stop", "start", "stop", "start", "stop"]);
+    }
+
+    #[test]
+    fn requests_use_the_token_limit_field_the_target_accepts() {
+        let body = json!({
+            "model": "alias", "max_tokens": 9, "messages": [{"role": "user", "content": "Hi"}],
+            "metadata": {"user_id": "u".repeat(65)},
+        });
+        let ir = decode_anthropic_request(body.to_string().as_bytes(), 1).unwrap();
+        for (openai_api, present, absent) in [
+            (true, "max_completion_tokens", "max_tokens"),
+            (false, "max_tokens", "max_completion_tokens"),
+        ] {
+            let sent: Value =
+                serde_json::from_slice(&encode_openai_request(&ir, openai_api)).unwrap();
+            assert_eq!(sent[present], 9);
+            assert!(sent.get(absent).is_none());
+            assert!(sent.get("user").is_none(), "over OpenAI's length limit");
+        }
+    }
+
+    #[test]
+    fn content_that_cannot_be_translated_is_rejected_not_dropped() {
+        let decode = |content: Value, tools: Value| {
+            let body = json!({
+                "model": "alias", "max_tokens": 9, "tools": tools,
+                "messages": [{"role": "user", "content": content}],
+            });
+            decode_anthropic_request(body.to_string().as_bytes(), 1)
+        };
+        let image = json!([{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+        ]}]);
+        assert!(decode(image, json!([])).is_err());
+        let server_tool = json!([{"type": "web_search_20250305", "name": "web_search"}]);
+        assert!(decode(json!("Hi"), server_tool).is_err());
+        // Thinking from earlier Anthropic turns is not portable and is left out.
+        let thinking = json!([
+            {"type": "thinking", "thinking": "hm", "signature": "s"},
+            {"type": "text", "text": "Hi"},
+        ]);
+        let ir = decode(thinking, json!([])).unwrap();
+        assert_eq!(ir.messages[0].content, [Part::Text("Hi".to_owned())]);
     }
 }

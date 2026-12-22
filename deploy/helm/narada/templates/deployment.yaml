@@ -34,6 +34,9 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if or .Values.serviceAccount.create .Values.serviceAccount.name }}
+      serviceAccountName: {{ include "narada.serviceAccountName" . }}
+      {{- end }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
@@ -81,6 +84,7 @@ spec:
             httpGet:
               path: /ready
               port: http
+              scheme: {{ .Values.probeScheme }}
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 2
@@ -89,6 +93,7 @@ spec:
             httpGet:
               path: /health
               port: http
+              scheme: {{ .Values.probeScheme }}
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 2
@@ -103,10 +108,16 @@ spec:
             - name: config
               mountPath: /etc/narada
               readOnly: true
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "narada.fullname" . }}-config
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

@@ -22,11 +22,11 @@ impl TranslationErrorCode {
             Self::InvalidRequest => ("invalid_request", "Invalid request"),
             Self::UnsupportedParameter => (
                 "unsupported_parameter",
-                "Parameter is not supported for Anthropic models",
+                "Parameter is not supported by the target provider",
             ),
             Self::UnsupportedFeature => (
                 "unsupported_feature",
-                "Feature is not supported for Anthropic models",
+                "Feature is not supported by the target provider",
             ),
             Self::ModelNotSupported => (
                 "model_not_supported",
@@ -90,13 +90,13 @@ mod tests {
             (
                 UnsupportedParameter,
                 "unsupported_parameter",
-                "Parameter is not supported for Anthropic models",
+                "Parameter is not supported by the target provider",
                 Some("tools[0].function.strict"),
             ),
             (
                 UnsupportedFeature,
                 "unsupported_feature",
-                "Feature is not supported for Anthropic models",
+                "Feature is not supported by the target provider",
                 Some("reasoning_effort"),
             ),
             (

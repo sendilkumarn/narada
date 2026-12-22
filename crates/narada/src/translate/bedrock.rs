@@ -14,6 +14,16 @@ use crate::translate::{
 #[error("invalid Bedrock Converse response")]
 pub(crate) struct BedrockDecodeError;
 
+/// Whether the request has an image given by URL. Converse accepts only image
+/// bytes or S3 locations, and Narada never fetches client-supplied URLs.
+pub(crate) fn has_image_url(request: &ChatRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|part| matches!(part, Part::Image(Image::Url(_))))
+}
+
 /// Encodes a provider-neutral [`ChatRequest`] as a Bedrock `Converse` JSON body.
 pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
     let mut body = Map::new();
@@ -55,11 +65,8 @@ pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
                             }
                         })
                     }
-                    Part::Image(Image::Url(url)) => {
-                        // Bedrock Converse image source requires bytes or S3;
-                        // fall back cleanly to a text reference if URL supplied.
-                        json!({"text": url})
-                    }
+                    // Callers reject URL images first (`has_image_url`).
+                    Part::Image(Image::Url(url)) => json!({"text": url}),
                     Part::ToolCall {
                         id,
                         name,
@@ -395,18 +402,21 @@ impl BedrockStreamDecoder {
         Ok(events)
     }
 
-    pub(crate) fn finish(&mut self) -> Vec<StreamEvent> {
-        if self.stopped || !self.started {
-            return Vec::new();
+    /// The final events at EOF, or `None` when the stream ended before
+    /// `messageStop`.
+    pub(crate) fn finish(&mut self) -> Option<Vec<StreamEvent>> {
+        if self.stopped {
+            return Some(Vec::new());
         }
+        let reason = self.stop_reason?;
         self.stopped = true;
-        vec![
+        Some(vec![
             StreamEvent::Stop {
-                reason: self.stop_reason.or(Some(StopReason::EndTurn)),
+                reason: Some(reason),
                 usage: self.usage,
             },
             StreamEvent::End,
-        ]
+        ])
     }
 }
 
@@ -522,5 +532,20 @@ mod tests {
             }
         ));
         assert_eq!(all_events[3], StreamEvent::End);
+    }
+
+    #[test]
+    fn a_stream_without_message_stop_is_truncated() {
+        let mut decoder = BedrockStreamDecoder::new("id".to_owned());
+        assert!(decoder.finish().is_none());
+        decoder
+            .decode_event(&EventMessage {
+                message_type: Some("event".to_owned()),
+                event_type: Some("messageStop".to_owned()),
+                exception_type: None,
+                payload: br#"{"stopReason":"end_turn"}"#.to_vec(),
+            })
+            .unwrap();
+        assert_eq!(decoder.finish().unwrap().len(), 2);
     }
 }

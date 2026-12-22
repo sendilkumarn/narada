@@ -84,4 +84,12 @@ of version 0.1.0.
 - Admin API RBAC (`admin` and `read_only` keys, ADR-015)
 - OpenAI-compatible `GET /v1/models` discovery endpoint with tenant allowlist filtering
 - Kubernetes Kustomize manifests (`deploy/kubernetes/`), Helm chart (`deploy/helm/narada/`), Prometheus alerts, Grafana dashboard, and incident runbooks (`docs/runbooks.md`)
+- Native Gemini and Bedrock providers, provider presets, embeddings, Responses, and Messages-to-Chat-Completions translation
+- Inbound TLS and mTLS, response cache, usage tags, and an OpenAPI description of the management API
 - Automated release packaging, weekly `cargo-deny` + Trivy security scans, nightly soak & cluster stress workflows, and standalone fuzzing targets (`fuzz/`)
+
+## Candidates for later (not specified)
+
+- Refreshing AWS credentials (instance, pod, and web identity roles) for Bedrock
+- Gemini thought signatures across tool-use turns
+- Usage tags in the database and usage queries

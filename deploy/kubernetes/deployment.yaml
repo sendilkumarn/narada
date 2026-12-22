@@ -17,10 +17,6 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: narada
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "9090"
-        prometheus.io/path: "/metrics"
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
@@ -40,7 +36,7 @@ spec:
               app.kubernetes.io/name: narada
       containers:
         - name: narada
-          image: ghcr.io/narada-sh/narada:latest
+          image: ghcr.io/narada-sh/narada:0.1.0
           imagePullPolicy: IfNotPresent
           args:
             - serve

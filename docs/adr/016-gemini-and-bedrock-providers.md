@@ -58,6 +58,11 @@ size, compile times, transitive dependency surface, and supply-chain risk.
    cache write tokens) are metered before client translation for both JSON and
    streaming responses.
 
+6. **Truncation and pricing:** a stream that ends before Gemini's
+   `finishReason` or Bedrock's `messageStop` fails instead of ending as a
+   complete answer. Gemini thinking tokens count as output. Bedrock responses
+   name no model, so the deployment's configured model selects the price.
+
 ## Consequences
 
 - Zero new crates added to `Cargo.toml` / `Cargo.lock`; binary size and

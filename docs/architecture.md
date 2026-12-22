@@ -316,8 +316,8 @@ events in logs and an optional rotating file, and in-memory per-process rate,
 concurrency, budget, and quota limits with reconciliation. Optional SQLite
 storage, the management API on a separate admin listener, persisted usage and
 budgets, and the audit log are implemented, as are the dashboard, Prometheus
-metrics, and opt-in trace export. Distributed operation is planned for
-Milestone 11.
+metrics, and opt-in trace export. With PostgreSQL storage, several nodes
+share the catalog and limits (see [deployment](deployment.md)).
 
 ### Provider protocols and transport
 
@@ -350,7 +350,7 @@ Implemented usage events associate provider-reported token counts
 with request and attempt identifiers and the principal, and price them with
 versioned TOML pricing so costs stay attributable to the applicable rules. The
 per-attempt completion hook reconciles reservations with metered usage.
-Coordinated limits across processes are planned.
+With PostgreSQL storage, limits are enforced across processes (ADR-013).
 
 Webhooks (`webhooks/`, Milestone 12) stream usage and audit events to operator
 receivers. They are fed through narrow interfaces: the usage sink fans events

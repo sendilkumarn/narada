@@ -55,6 +55,9 @@ point-in-time recovery.
 
 ### TLS
 
+For clients, either terminate TLS at the load balancer or set `[server.tls]` on
+each node (see the [README](../README.md#inbound-tls)). For the database:
+
 `storage.postgres_tls` defaults to `verify-full`: the certificate chain and
 host name are verified against the platform root store, as for providers. A
 private CA must be installed in that store (in the container image, add it to

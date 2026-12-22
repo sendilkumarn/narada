@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::translate::ir::{
     ChatRequest, ChatResponse, Image, OutputPart, Part, ProviderError, Role, StopReason,
@@ -28,15 +29,9 @@ pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
     }
 
     // Track tool call ID -> function name so ToolResult can emit Gemini's
-    // `functionResponse.name`.
+    // `functionResponse.name`. Filled in conversation order, so a reused ID
+    // resolves to the latest preceding call.
     let mut tool_names: HashMap<&str, &str> = HashMap::new();
-    for message in &request.messages {
-        for part in &message.content {
-            if let Part::ToolCall { id, name, .. } = part {
-                tool_names.insert(id.as_str(), name.as_str());
-            }
-        }
-    }
 
     let contents: Vec<Value> = request
         .messages
@@ -58,10 +53,15 @@ pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
                         "fileData": {"fileUri": url}
                     }),
                     Part::ToolCall {
-                        name, arguments, ..
-                    } => json!({
-                        "functionCall": {"name": name, "args": arguments}
-                    }),
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        tool_names.insert(id.as_str(), name.as_str());
+                        json!({
+                            "functionCall": {"name": name, "args": arguments}
+                        })
+                    }
                     Part::ToolResult { call_id, content } => {
                         let name = tool_names
                             .get(call_id.as_str())
@@ -109,7 +109,9 @@ pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
                     decl.insert("description".to_owned(), json!(desc));
                 }
                 if !tool.parameters.is_null() {
-                    decl.insert("parameters".to_owned(), tool.parameters.clone());
+                    // `parameters` accepts only an OpenAPI subset and rejects
+                    // common keywords such as `additionalProperties`.
+                    decl.insert("parametersJsonSchema".to_owned(), tool.parameters.clone());
                 }
                 Value::Object(decl)
             })
@@ -140,14 +142,10 @@ pub(crate) fn encode_request(request: &ChatRequest) -> Vec<u8> {
 pub(crate) fn decode_response(bytes: &[u8]) -> Result<ChatResponse, GeminiDecodeError> {
     let value: Value = serde_json::from_slice(bytes).map_err(|_| GeminiDecodeError)?;
     let object = value.as_object().ok_or(GeminiDecodeError)?;
-    let id = object
-        .get("responseId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("gemini")
-        .to_owned();
+    let id = response_id(object);
 
     let mut output = Vec::new();
+    let mut blocked = prompt_blocked(object);
     let mut raw_finish: Option<&str> = None;
     let mut has_tool_calls = false;
 
@@ -157,6 +155,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> Result<ChatResponse, GeminiDecode
         .and_then(|arr| arr.first())
         .and_then(Value::as_object)
     {
+        blocked = false;
         raw_finish = candidate.get("finishReason").and_then(Value::as_str);
         if let Some(parts) = candidate
             .get("content")
@@ -166,7 +165,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> Result<ChatResponse, GeminiDecode
         {
             let mut call_index = 0u32;
             for part in parts {
-                let Some(part_obj) = part.as_object() else {
+                let Some(part_obj) = part.as_object().filter(|part| !is_thought(part)) else {
                     continue;
                 };
                 if let Some(text) = part_obj.get("text").and_then(Value::as_str)
@@ -182,7 +181,7 @@ pub(crate) fn decode_response(bytes: &[u8]) -> Result<ChatResponse, GeminiDecode
                         .cloned()
                         .unwrap_or_else(|| Value::Object(Map::new()));
                     output.push(OutputPart::ToolCall {
-                        id: format!("call_{call_index}"),
+                        id: tool_call_id(call, &id, call_index),
                         name: name.to_owned(),
                         arguments: args.to_string(),
                     });
@@ -193,7 +192,11 @@ pub(crate) fn decode_response(bytes: &[u8]) -> Result<ChatResponse, GeminiDecode
         }
     }
 
-    let stop_reason = map_finish_reason(raw_finish, has_tool_calls);
+    let stop_reason = if blocked {
+        Some(StopReason::Refusal)
+    } else {
+        map_finish_reason(raw_finish, has_tool_calls)
+    };
     let usage = object
         .get("usageMetadata")
         .and_then(parse_usage_metadata)
@@ -220,6 +223,37 @@ pub(crate) fn decode_error(bytes: &[u8]) -> Option<ProviderError> {
     Some(ProviderError { kind, message })
 }
 
+/// Whether the prompt itself was blocked; such responses have no candidates.
+fn prompt_blocked(response: &Map<String, Value>) -> bool {
+    response
+        .get("promptFeedback")
+        .and_then(|feedback| feedback.get("blockReason"))
+        .is_some_and(Value::is_string)
+}
+
+/// Whether a part summarizes the model's thinking instead of its answer.
+fn is_thought(part: &Map<String, Value>) -> bool {
+    part.get("thought").and_then(Value::as_bool) == Some(true)
+}
+
+/// Gemini's own call ID, or one that is unique across the responses of a
+/// conversation.
+fn tool_call_id(call: &Map<String, Value>, response_id: &str, index: u32) -> String {
+    match call.get("id").and_then(Value::as_str) {
+        Some(id) if !id.is_empty() => id.to_owned(),
+        _ => format!("call_{response_id}_{index}"),
+    }
+}
+
+/// The response ID, or a random one when the response has none.
+fn response_id(response: &Map<String, Value>) -> String {
+    response
+        .get("responseId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| Uuid::new_v4().simple().to_string(), str::to_owned)
+}
+
 fn map_finish_reason(reason: Option<&str>, has_tool_calls: bool) -> Option<StopReason> {
     match reason? {
         "STOP" if has_tool_calls => Some(StopReason::ToolUse),
@@ -244,10 +278,8 @@ pub(crate) fn parse_usage_metadata(value: &Value) -> Option<Usage> {
         .get("cachedContentTokenCount")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let output = obj
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let count = |key: &str| obj.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let output = count("candidatesTokenCount").saturating_add(count("thoughtsTokenCount"));
     Some(Usage {
         input_tokens: prompt.saturating_sub(cached),
         output_tokens: output,
@@ -259,6 +291,7 @@ pub(crate) fn parse_usage_metadata(value: &Value) -> Option<Usage> {
 /// Incremental decoder for Gemini `streamGenerateContent?alt=sse` JSON chunks.
 #[derive(Default)]
 pub(crate) struct GeminiStreamDecoder {
+    id: String,
     started: bool,
     stopped: bool,
     has_tool_calls: bool,
@@ -297,14 +330,9 @@ impl GeminiStreamDecoder {
         let mut events = Vec::new();
         if !self.started {
             self.started = true;
-            let id = object
-                .get("responseId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("gemini")
-                .to_owned();
+            self.id = response_id(object);
             events.push(StreamEvent::Start {
-                id,
+                id: self.id.clone(),
                 usage: self.usage,
             });
         }
@@ -322,7 +350,7 @@ impl GeminiStreamDecoder {
                 .and_then(Value::as_array)
             {
                 for part in parts {
-                    let Some(part_obj) = part.as_object() else {
+                    let Some(part_obj) = part.as_object().filter(|part| !is_thought(part)) else {
                         continue;
                     };
                     if let Some(text) = part_obj.get("text").and_then(Value::as_str)
@@ -342,7 +370,7 @@ impl GeminiStreamDecoder {
                             .unwrap_or_else(|| Value::Object(Map::new()));
                         events.push(StreamEvent::ToolCallStart {
                             index: idx,
-                            id: format!("call_{idx}"),
+                            id: tool_call_id(call, &self.id, idx),
                             name: name.to_owned(),
                         });
                         events.push(StreamEvent::ToolCallDelta {
@@ -358,25 +386,28 @@ impl GeminiStreamDecoder {
             ) {
                 self.last_finish_reason = Some(reason);
             }
+        } else if prompt_blocked(object) {
+            self.last_finish_reason = Some(StopReason::Refusal);
         }
 
         Ok(events)
     }
 
     /// Emits the final `Stop` and `End` events when the upstream SSE stream
-    /// reaches EOF cleanly.
-    pub(crate) fn finish(&mut self) -> Vec<StreamEvent> {
-        if self.stopped || !self.started {
-            return Vec::new();
+    /// reaches EOF, or `None` when it ended before a finish reason.
+    pub(crate) fn finish(&mut self) -> Option<Vec<StreamEvent>> {
+        if self.stopped {
+            return Some(Vec::new());
         }
+        let reason = self.last_finish_reason?;
         self.stopped = true;
-        vec![
+        Some(vec![
             StreamEvent::Stop {
-                reason: self.last_finish_reason.or(Some(StopReason::EndTurn)),
+                reason: Some(reason),
                 usage: self.usage,
             },
             StreamEvent::End,
-        ]
+        ])
     }
 }
 
@@ -501,7 +532,7 @@ mod tests {
             .unwrap();
         assert_eq!(e2, [StreamEvent::TextDelta("there".to_owned())]);
 
-        let tail = decoder.finish();
+        let tail = decoder.finish().unwrap();
         assert_eq!(tail.len(), 2);
         assert!(matches!(
             tail[0],
@@ -515,5 +546,59 @@ mod tests {
             }
         ));
         assert_eq!(tail[1], StreamEvent::End);
+    }
+
+    #[test]
+    fn a_stream_without_a_finish_reason_is_truncated() {
+        let mut decoder = GeminiStreamDecoder::default();
+        assert!(decoder.finish().is_none());
+        decoder
+            .decode_chunk(r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#)
+            .unwrap();
+        assert!(decoder.finish().is_none());
+    }
+
+    #[test]
+    fn thinking_is_billed_as_output_and_never_shown() {
+        let response = decode_response(
+            br#"{"responseId":"r","candidates":[{"content":{"parts":[
+                {"text":"pondering","thought":true},{"text":"42"}]},"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"thoughtsTokenCount":90}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.output, [OutputPart::Text("42".to_owned())]);
+        assert_eq!(response.usage.output_tokens, 92);
+    }
+
+    #[test]
+    fn a_blocked_prompt_is_a_refusal() {
+        let blocked = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        let response = decode_response(blocked.as_bytes()).unwrap();
+        assert_eq!(response.stop_reason, Some(StopReason::Refusal));
+        let mut decoder = GeminiStreamDecoder::default();
+        decoder.decode_chunk(blocked).unwrap();
+        assert!(matches!(
+            decoder.finish().unwrap()[0],
+            StreamEvent::Stop {
+                reason: Some(StopReason::Refusal),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tool_call_ids_are_unique_across_responses() {
+        let id = |response: &str| {
+            let body = format!(
+                r#"{{"responseId":"{response}","candidates":[{{"content":{{"parts":[
+                {{"functionCall":{{"name":"f","args":{{}}}}}}]}},"finishReason":"STOP"}}]}}"#
+            );
+            match decode_response(body.as_bytes()).unwrap().output.remove(0) {
+                OutputPart::ToolCall { id, .. } => id,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(id("r1"), "call_r1_0");
+        assert_ne!(id("r1"), id("r2"));
     }
 }

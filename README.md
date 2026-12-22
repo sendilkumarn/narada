@@ -3,52 +3,33 @@
 **One gateway. Every model.**
 
 > [!NOTE]
-> **Status: early development (Milestone 12 implemented on this branch, in
-> review).** Narada provides native OpenAI Chat Completions and Anthropic
-> Messages passthrough, OpenAI-to-Anthropic protocol translation, and model
-> routing with aliases, weighted and priority selection, retries, fallbacks,
-> and circuit breakers over per-provider pooled upstream transports. Gateway
-> access uses virtual API keys that belong to teams in organizations, with key
-> expiry, rotation through overlapping keys, and route and model permissions,
-> alongside static gateway API keys. It is not production-ready. Milestone 8
-> added request and token rate limits, concurrency limits, budgets with
-> reservations and reconciliation, and token quotas, on top of Milestone 7
-> metering (token usage, versioned pricing, cost, and usage events). Milestone
-> 9 added optional SQLite storage as the source of truth for the tenancy
-> catalog, a management API on a separate admin listener that changes it
-> without a restart, persisted usage with query endpoints, budgets and quotas
-> that survive restarts, and an audit log. Milestone 10 adds Prometheus
-> metrics, opt-in OpenTelemetry trace export, an embedded admin dashboard,
-> connection hardening (timeouts and a connection limit), SDK compatibility
-> tests, and a reproducible benchmark harness. Milestone 11 adds PostgreSQL
-> storage for running several nodes behind a load balancer, with catalog
-> changes propagated between nodes and limits, budgets, and quotas enforced
-> across the cluster. Milestone 12 adds custom OpenAI- and
-> Anthropic-compatible providers, routing strategies and rules, sandboxed
-> WebAssembly request and response hooks, and signed usage and audit
-> webhooks. See the [roadmap](ROADMAP.md).
+> **Status: pre-release.** Every [roadmap](ROADMAP.md) milestone is
+> implemented, and no version has been released yet. Read the
+> [deployment limitations](SECURITY.md#current-limitations) before serving
+> production traffic.
 
-Narada is an open-source AI gateway project written in Rust. Its goal is to
-give applications unified access to model providers with intelligent routing,
-secure inference, and centralized AI governance. Planned integrations span
-hosted and self-hosted models, including OpenAI, Anthropic, Ollama, and vLLM.
+Narada is an open-source AI gateway written in Rust. It gives applications
+unified access to model providers with intelligent routing, secure inference,
+and centralized governance, as a single binary.
 
-Narada provides an HTTP server, typed configuration, structured logs, request
-IDs, body limits, health checks, bounded graceful shutdown, gateway
-authentication with static and virtual keys, route and model permissions,
-provider-specific error dialects, native OpenAI Chat
-Completions and Anthropic Messages passthrough, OpenAI-to-Anthropic protocol
-translation, and model routing with aliases, retries, fallbacks, and circuit
-breakers, plus token and cost metering with usage events, rate limits,
-concurrency limits, budgets, and token quotas, optional SQLite storage with
-a management API, Prometheus metrics, opt-in trace export, and an admin
-dashboard. Use this
-build for local development and evaluation. See
-[the security policy](SECURITY.md) for deployment limitations.
+- **APIs:** OpenAI Chat Completions, Embeddings, and Responses, Anthropic
+  Messages, and `GET /v1/models`.
+- **Providers:** OpenAI and Anthropic, native Google Gemini and Amazon Bedrock,
+  and any OpenAI- or Anthropic-compatible service, with
+  [presets](docs/providers.md) for hosted and local ones such as Ollama and
+  vLLM.
+- **Translation** in both directions between Chat Completions and Messages.
+- **Routing:** aliases, strategies, rules, retries, fallbacks, and circuit
+  breakers.
+- **Governance:** virtual keys in teams and organizations, permissions, rate and
+  concurrency limits, budgets, quotas, metering, and an audit log.
+- **Operations:** SQLite or clustered PostgreSQL storage, a management API and
+  dashboard, inbound TLS and mTLS, Prometheus metrics, OpenTelemetry traces,
+  signed webhooks, WebAssembly plugins, and an optional response cache.
 
 Narada runs as a single Tokio process with an Axum router. The
 [architecture guide](docs/architecture.md) covers the current process
-boundaries and the planned data and control planes.
+boundaries and the data and control planes.
 
 ## Build and run
 
@@ -88,6 +69,12 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `server.header_read_timeout_seconds` | `NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS` | `30` | Integer 1–300 seconds; also closes idle keep-alive connections (both listeners) |
 | `server.request_body_timeout_seconds` | `NARADA_SERVER_REQUEST_BODY_TIMEOUT_SECONDS` | `60` | Integer 1–3600 seconds (both listeners) |
 | `server.max_connections` | `NARADA_SERVER_MAX_CONNECTIONS` | `10000` | Integer 1–1000000; applies to each listener |
+| `server.tls.cert_path`, `server.tls.key_path` | `NARADA_SERVER_TLS_CERT_PATH`, `NARADA_SERVER_TLS_KEY_PATH` | unset | PEM file paths; set both to serve HTTPS (see [Inbound TLS](#inbound-tls)) |
+| `server.tls.client_ca_path` | `NARADA_SERVER_TLS_CLIENT_CA_PATH` | unset | PEM CA bundle; requires client certificates (mTLS) |
+| `cache.enabled` | `NARADA_CACHE_ENABLED` | `false` | `true` or `false` (see [Response cache](#response-cache)) |
+| `cache.max_entries` | `NARADA_CACHE_MAX_ENTRIES` | `1024` | Integer 1–100000 |
+| `cache.max_entry_bytes` | `NARADA_CACHE_MAX_ENTRY_BYTES` | `65536` | Integer 1024–4194304 |
+| `cache.ttl_seconds` | `NARADA_CACHE_TTL_SECONDS` | `300` | Integer 1–86400 |
 | `logging.level` | `NARADA_LOGGING_LEVEL` | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `logging.format` | `NARADA_LOGGING_FORMAT` | `json` | `json`, `text` |
 | — (environment-only) | `NARADA_GATEWAY_API_KEYS` | unset | Comma-separated unique static keys; each 16–256 visible ASCII characters (`0x21`–`0x7E`) other than `,` |
@@ -137,6 +124,7 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `admin.host` | `NARADA_ADMIN_HOST` | `127.0.0.1` | IPv4 or IPv6 address literal |
 | `admin.port` | `NARADA_ADMIN_PORT` | `9090` | Integer 1–65535, different from `server.port` when the hosts overlap |
 | `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id` and `sha256`. Environment: comma-separated `id:sha256` |
+| `admin.tls.cert_path`, `admin.tls.key_path`, `admin.tls.client_ca_path` | `NARADA_ADMIN_TLS_CERT_PATH`, `NARADA_ADMIN_TLS_KEY_PATH`, `NARADA_ADMIN_TLS_CLIENT_CA_PATH` | unset | As for `server.tls`, for the admin listener |
 | `admin.metrics_public` | `NARADA_ADMIN_METRICS_PUBLIC` | `false` | `true` or `false`; `true` serves `/metrics` without an admin key |
 | `telemetry.otlp_endpoint` | `NARADA_TELEMETRY_OTLP_ENDPOINT` | unset | Absolute `http` or `https` OTLP/HTTP traces URL (used as given, for example `http://127.0.0.1:4318/v1/traces`) without credentials, query, or fragment; empty or unset disables export |
 | `telemetry.otlp_headers` | `NARADA_TELEMETRY_OTLP_HEADERS` | unset | Secret. Comma-separated `name=value` pairs with valid header names and visible ASCII values; set it through the environment |
@@ -368,7 +356,8 @@ OpenAI Chat Completions clients can call Anthropic models through
 (for example `anthropic/claude-sonnet-5-5`). Narada strips the `anthropic/`
 prefix, translates the request into an Anthropic Messages call to
 `{base_url}/v1/messages`, and translates the response or stream back into Chat
-Completions format. Translation never applies to `/v1/messages`.
+Completions format. Messages clients can reach OpenAI-compatible models through an alias
+(see [Messages to Chat Completions](#messages-to-chat-completions)).
 
 When Anthropic is disabled, `POST /v1/chat/completions` streams request bodies
 to OpenAI unparsed and unbuffered. When Anthropic is enabled, the chat route
@@ -469,6 +458,48 @@ standard Narada envelope.
 | Non-prefixed model when OpenAI is disabled | 400 | `model_not_supported` | `invalid_request_error` | `model` |
 | Anthropic error response (`{"type":"error","error":{"type","message"}}`) | upstream status | the Anthropic error type | the Anthropic error type | `null` |
 | Anthropic non-2xx response that is not that JSON shape | 502 | `upstream_error` | `api_error` | `null` |
+
+### Messages to Chat Completions
+
+When an alias that serves `POST /v1/messages` selects a deployment of an OpenAI-dialect
+provider, Narada translates the Messages request into Chat Completions and the
+JSON or streamed answer back into Messages format.
+
+- `max_tokens` is sent to OpenAI as `max_completion_tokens`, which its reasoning
+  models require, and to custom providers as `max_tokens`.
+- `thinking` and `redacted_thinking` blocks in the history are left out. The
+  request fields `thinking`, `top_k`, `cache_control`, and a tool result's
+  `is_error` have no counterpart and are ignored. `metadata.user_id` is sent as
+  `user` when it is at most 64 bytes.
+- Anthropic-defined tools (such as web search), images inside tool results, and
+  other content blocks are rejected with `400 invalid_request_error`.
+- An upstream error keeps its status and message and gets the matching
+  Anthropic error type. A stream cut off before a finish reason ends with an
+  error, not as a complete message.
+
+## Embeddings and Responses
+
+`POST /v1/embeddings` and `POST /v1/responses` are native passthrough routes to
+OpenAI-dialect providers, directly or through an alias. They use the same keys,
+permissions, limits, retries, and metering as Chat Completions, and are never
+translated. They exist only when OpenAI or an OpenAI-dialect custom provider
+can serve them.
+
+## Response cache
+
+`[cache] enabled = true` keeps successful non-streaming Chat Completions answers
+in memory for `ttl_seconds` when the request sets `temperature` to `0`. Entries
+are scoped to the caller's team (to the key for static keys, and for all keys
+when plugins are configured) and to the applied routing rule, and match only an
+identical JSON body. `x-narada-cache` is `HIT` or `MISS`. Clients opt out with
+`cache-control: no-store` or `no-cache`.
+
+A hit passes authentication, permissions, and admission, so it counts against
+request rates, but it costs nothing and writes no usage event. Answers larger
+than `max_entry_bytes` are served uncached. The cache is per process, is never
+written to disk, can hold up to `max_entries` × `max_entry_bytes`, and can serve
+an answer up to `ttl_seconds` old after an alias is changed. It holds
+completions in memory, so leave it off where that is not acceptable.
 
 ## Custom providers
 
@@ -909,8 +940,8 @@ them to the request's principal, and emits versioned usage events to the
 structured logs and, optionally, to a bounded rotating JSONL file. It uses
 only what providers report: there are no tokenizers or token estimates, and
 costs are in USD. Limits and budgets build on these
-costs (see [Limits and budgets](#limits-and-budgets)); storage and queries are
-planned for a later milestone.
+costs (see [Limits and budgets](#limits-and-budgets)), and
+[storage](#storage-and-management-api) makes usage queryable.
 
 ### Pricing
 
@@ -965,6 +996,13 @@ below. Usage has four counters: `input_tokens` (uncached input),
   `usage.cache_read_input_tokens`, and `usage.cache_creation_input_tokens`.
   Streams use `message_start.message.usage`, then each `message_delta.usage`;
   these are cumulative, so later values replace earlier ones per field.
+- **OpenAI Responses:** `usage.input_tokens`, `usage.output_tokens`, and
+  `usage.input_tokens_details.cached_tokens`.
+- **Gemini:** `usageMetadata`. Output is `candidatesTokenCount` plus
+  `thoughtsTokenCount`, because thinking is billed as output.
+- **Bedrock:** `usage` with its cache read and write counters. Bedrock names no
+  model in responses, so the recorded `model` is `null` and pricing matches the
+  deployment's configured model.
 
 The recorded `model` is the one the provider reports in the response, if it
 is 1–256 visible ASCII characters, and otherwise `null`. Narada never records
@@ -1027,6 +1065,12 @@ fields flattened (`usage` becomes four fields). The upstream-exchange log
 events carry `attempt_id`, which joins them to the usage event. Prompts,
 completions, keys, and client model strings never appear in events.
 
+A client can attribute a request with an `x-narada-tag` header (or
+`x-narada-user`): 1 to 64 characters from `A-Z`, `a-z`, `0-9`, and `._:@/-`.
+Invalid values are ignored. The value appears as `tag` in log events, the usage
+file, and webhooks. It is not stored in the database or available in usage
+queries, and it is logged, so do not put secrets in it.
+
 ### Usage file
 
 Set `metering.usage_log_path` to also append each event to a file as one JSON
@@ -1043,9 +1087,9 @@ Before a write would make the file exceed `metering.usage_log_max_bytes`, the
 writer rotates it: `path.(n-1)` becomes `path.n`, down to `path` becoming
 `path.1`, and files beyond `metering.usage_log_max_files` are deleted. Write
 errors log a `warn` without paths and drop the event. On shutdown the writer
-drains the queue and flushes within the shutdown grace period. Until storage
-arrives in a later milestone, the file is the record of usage; collect it with
-your own log tooling.
+drains the queue and flushes within the shutdown grace period. Without
+[storage](#storage-and-management-api), the file is the record of usage; collect
+it with your own log tooling.
 
 ## Limits and budgets
 
@@ -1712,6 +1756,14 @@ parsers for client, provider, and operator data (SSE, usage extraction, request
 translation, decimals and dates) and check that they neither panic nor grow
 unbounded output, and that results do not depend on how input is chunked.
 They run with `cargo test`.
+
+### Inbound TLS
+
+Set `cert_path` and `key_path` under `[server.tls]` or `[admin.tls]` to serve
+HTTPS on that listener, and `client_ca_path` to require client certificates.
+On Unix, `SIGHUP` reloads the files without dropping connections; if they
+cannot be loaded, Narada logs a warning and keeps the previous certificate.
+Without TLS configured, `SIGHUP` ends the process as usual.
 
 ## Plugins
 
