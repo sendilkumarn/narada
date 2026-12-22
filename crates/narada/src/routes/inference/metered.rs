@@ -309,9 +309,17 @@ impl Draft {
             stream,
         } = self;
         let prices = &attempt.meter.prices;
+        // Bedrock responses never name a model, so price the deployment's.
+        let priced_model = extracted.model.as_deref().or_else(|| {
+            attempt
+                .routed
+                .as_ref()
+                .filter(|_| attempt.provider.dialect() == Dialect::Bedrock)
+                .map(|routed| &*routed.deployment_model)
+        });
         let priced = extracted
             .usage
-            .zip(extracted.model.as_deref())
+            .zip(priced_model)
             .filter(|_| !prices.is_empty())
             .and_then(|(usage, model)| prices.cost(attempt.provider, model, started, &usage));
         let principal = &attempt.principal;

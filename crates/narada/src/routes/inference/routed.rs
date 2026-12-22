@@ -18,7 +18,11 @@ use crate::{
         plan::{OsRng, PlanError},
         strategy::Strategy,
     },
-    translate::{ir::ChatRequest, openai::request::decode_alias},
+    translate::{
+        error::{TranslationError, TranslationErrorCode},
+        ir::ChatRequest,
+        openai::request::decode_alias,
+    },
 };
 
 impl BufferedInference {
@@ -135,7 +139,8 @@ impl BufferedInference {
                     chat.model = deployment.model.to_string();
                     (
                         openai.translated_request(
-                            translate::reverse::encode_openai_request(chat).into(),
+                            translate::reverse::encode_openai_request(chat, provider.is_built_in())
+                                .into(),
                             headers.get(REQUEST_ID_HEADER),
                         ),
                         Some((TranslatedKind::ReverseOpenAi, &*chat)),
@@ -177,6 +182,16 @@ impl BufferedInference {
                             Err(error) => return unsent(sent, error.into_response()),
                         },
                     };
+                    if translate::bedrock::has_image_url(chat) {
+                        return unsent(
+                            sent,
+                            TranslationError::new(
+                                TranslationErrorCode::UnsupportedFeature,
+                                Some("messages".to_owned()),
+                            )
+                            .into_response(),
+                        );
+                    }
                     chat.model = deployment.model.to_string();
                     let req = match bedrock.translated_request(
                         &deployment.model,

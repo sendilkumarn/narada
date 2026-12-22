@@ -36,12 +36,25 @@ pub mod fuzzing {
     use crate::{
         metering::usage::{Format, extractor},
         providers::capabilities::Provider,
-        translate::{anthropic, openai::request, sse::SseParser},
+        translate::{
+            anthropic, bedrock,
+            eventstream::{EventStreamDecoder, MAX_FRAME_BYTES},
+            gemini,
+            openai::request,
+            reverse,
+            sse::SseParser,
+        },
     };
 
-    /// Fuzzes both JSON and SSE usage extractors across OpenAI and Anthropic formats.
+    /// Fuzzes both JSON and SSE usage extractors of every provider format.
     pub fn usage_extractor(data: &[u8]) {
-        for format in [Format::OpenAiChat, Format::AnthropicMessages] {
+        for format in [
+            Format::OpenAiChat,
+            Format::OpenAiResponses,
+            Format::AnthropicMessages,
+            Format::GeminiGenerateContent,
+            Format::BedrockConverse,
+        ] {
             for streaming in [false, true] {
                 let mut ex = extractor(format, streaming);
                 let mid = data.len() / 2;
@@ -50,6 +63,45 @@ pub mod fuzzing {
                 let _ = ex.finish();
             }
         }
+    }
+
+    /// Fuzzes the Gemini, Bedrock, and reverse (Messages to Chat Completions)
+    /// codecs with one input as a request, a response, and stream events.
+    pub fn provider_codecs(data: &[u8]) {
+        let caps = Provider::Anthropic.capabilities();
+        if let Ok(chat) = request::decode_alias(data, 4096, caps) {
+            let _ = gemini::encode_request(&chat);
+            let _ = bedrock::encode_request(&chat);
+        }
+        if let Ok(chat) = reverse::decode_anthropic_request(data, 4096) {
+            let _ = reverse::encode_openai_request(&chat, true);
+        }
+        let _ = gemini::decode_response(data);
+        let _ = gemini::decode_error(data);
+        let _ = bedrock::decode_response(data, None);
+        let _ = bedrock::decode_error(data, None);
+        if let Ok(response) = reverse::decode_openai_response(data) {
+            let _ = reverse::encode_anthropic_response("model", &response);
+        }
+
+        if let Ok(text) = std::str::from_utf8(data) {
+            let mut decoder = gemini::GeminiStreamDecoder::default();
+            let _ = decoder.decode_chunk(text);
+            let _ = decoder.finish();
+        }
+        let mut frames = EventStreamDecoder::new(MAX_FRAME_BYTES);
+        let mut decoder = bedrock::BedrockStreamDecoder::new("id".to_owned());
+        let mut rest = data;
+        while let Ok(message) = frames.next_message(&mut rest) {
+            match message {
+                Some(message) => {
+                    let _ = decoder.decode_event(&message);
+                }
+                None if rest.is_empty() => break,
+                None => {}
+            }
+        }
+        let _ = decoder.finish();
     }
 
     /// Fuzzes OpenAI-to-Anthropic request decoding/encoding and SSE framing.

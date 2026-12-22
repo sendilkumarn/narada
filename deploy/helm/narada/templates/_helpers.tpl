@@ -32,3 +32,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: {{ include "narada.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
+
+{{- define "narada.serviceAccountName" -}}
+{{- default (include "narada.fullname" .) .Values.serviceAccount.name }}
+{{- end }}

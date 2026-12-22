@@ -20,8 +20,7 @@ kubectl create secret generic narada-secrets \
 
 ## Deploy
 
-Pin the container image tag in an overlay (do not run `:latest` in production),
-then apply:
+Set the image tag to your release in an overlay, then apply:
 
 ```sh
 kubectl apply -k deploy/kubernetes
@@ -39,5 +38,9 @@ kubectl apply -k deploy/kubernetes
   propagate while Narada drains in-flight streams within
   `server.shutdown_timeout_seconds` (30s) and `terminationGracePeriodSeconds`
   (45s).
+- `/metrics` (admin port) needs an admin key: give Prometheus a `read_only` key
+  as a bearer token, or set `admin.metrics_public = true` on a private network.
+- Each pod opens up to `storage.postgres_pool_size` database connections;
+  multiply by the HPA's `maxReplicas` when sizing `max_connections`.
 - Keep `narada-admin` private (ClusterIP / internal ingress with TLS); put TLS
   termination in front of `narada` (`:4000`) via your Ingress or Gateway API.

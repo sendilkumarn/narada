@@ -38,4 +38,21 @@ helm upgrade --install narada ./deploy/helm/narada \
 | `podDisruptionBudget.enabled` | `true` | Enable PodDisruptionBudget (`minAvailable: 1`) |
 | `ingress.enabled` | `false` | Expose inference HTTP port via Ingress (never exposes admin port) |
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor` for `/metrics` |
+| `serviceMonitor.authorizationSecret` | *(unset)* | Secret `name`/`key` holding a `read_only` admin key; required for scraping unless `admin.metrics_public = true` |
+| `probeScheme` | `HTTP` | Set `HTTPS` when `config` enables `[server.tls]` |
+| `extraVolumes`, `extraVolumeMounts` | `[]` | For example a TLS certificate Secret |
+| `serviceAccount.create` | `false` | Create a dedicated ServiceAccount |
 | `config` | *(embedded TOML)* | `narada.toml` mounted read-only at `/etc/narada/narada.toml` |
+
+## Metrics
+
+`/metrics` is on the admin port and needs an admin key. Generate a key with
+`narada keys generate`, add its hash to `NARADA_ADMIN_KEYS` as
+`metrics:<sha256>:read_only`, store the key itself in a Secret, and name that
+Secret in `serviceMonitor.authorizationSecret`.
+
+## Database connections
+
+Every replica opens up to `storage.postgres_pool_size` connections (default
+16), so 10 replicas can use 160. Size PostgreSQL's `max_connections` or lower
+the pool size or `autoscaling.maxReplicas` to match.

@@ -40,7 +40,7 @@ pub(crate) fn load_acceptor(config: &TlsConfig, label: &str) -> Result<TlsAccept
         .with_context(|| format!("cannot read or parse {label} TLS private key PEM"))?;
 
     let provider = ring_provider();
-    let builder = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .with_context(|| format!("cannot configure {label} TLS protocol versions"))?;
 
@@ -57,7 +57,7 @@ pub(crate) fn load_acceptor(config: &TlsConfig, label: &str) -> Result<TlsAccept
         if added == 0 {
             bail!("{label} TLS client CA file contains no valid CA certificates");
         }
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .with_context(|| format!("cannot build {label} TLS client certificate verifier"))?;
         builder

@@ -564,7 +564,13 @@ async fn buffered(
     let cache_key = if state.operation == Operation::ChatCompletions
         && let Some(cache) = &inference.cache
     {
-        match cache.cache_key(&principal, &parts.headers, &body) {
+        match cache.cache_key(
+            &principal,
+            &parts.headers,
+            &body,
+            rule,
+            inference.plugins.is_some(),
+        ) {
             Some(key) => {
                 if let Some(cached) = cache.get(&key) {
                     inference.metrics.cache_lookup(true);
@@ -611,7 +617,7 @@ async fn buffered(
         let response = state
             .route_alias(alias, rule, parts.headers, body, &caller, &exceeded)
             .await;
-        let response = maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
+        let response = maybe_store_cache(inference.cache.as_ref(), cache_key, response);
         return caller.admitted.hold(response);
     }
 
@@ -659,8 +665,7 @@ async fn buffered(
                 } else {
                     response
                 });
-                let response =
-                    maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
+                let response = maybe_store_cache(inference.cache.as_ref(), cache_key, response);
                 admitted.hold(response)
             }
             Err(response) => admitted.hold(response),
@@ -700,17 +705,18 @@ async fn buffered(
     .await
     {
         Ok(response) => {
-            let response = maybe_store_cache(inference.cache.as_deref(), cache_key, response).await;
+            let response = maybe_store_cache(inference.cache.as_ref(), cache_key, response);
             admitted.hold(response)
         }
         Err(error) => error.into_response(),
     }
 }
 
-async fn maybe_store_cache(
-    cache: Option<&ResponseCache>,
+/// Stores a successful JSON response in the cache as it streams through.
+fn maybe_store_cache(
+    cache: Option<&Arc<ResponseCache>>,
     key: Option<[u8; 32]>,
-    response: Response,
+    mut response: Response,
 ) -> Response {
     let (Some(cache), Some(key)) = (cache, key) else {
         return response;
@@ -723,18 +729,11 @@ async fn maybe_store_cache(
     if response.status() != StatusCode::OK || !is_json {
         return response;
     }
-    let (mut parts, body) = response.into_parts();
-    match to_bytes(body, 4 * 1024 * 1024).await {
-        Ok(bytes) => {
-            cache.insert(key, bytes.clone());
-            parts.headers.insert(
-                header::HeaderName::from_static(CACHE_STATUS_HEADER),
-                HeaderValue::from_static("MISS"),
-            );
-            Response::from_parts(parts, Body::from(bytes))
-        }
-        Err(_) => GatewayError::UpstreamError.into_response(),
-    }
+    response.headers_mut().insert(
+        header::HeaderName::from_static(CACHE_STATUS_HEADER),
+        HeaderValue::from_static("MISS"),
+    );
+    cache.fill(key, response)
 }
 
 /// An authenticated and admitted request.

@@ -24,3 +24,10 @@ path = "fuzz_targets/translate_openai_to_anthropic.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "provider_codecs"
+path = "fuzz_targets/provider_codecs.rs"
+test = false
+doc = false
+bench = false

@@ -2621,6 +2621,18 @@ mod tests {
             "NARADA_ADMIN_METRICS_PUBLIC",
             "NARADA_TELEMETRY_SERVICE_NAME",
             "NARADA_TELEMETRY_SAMPLE_RATIO",
+            "NARADA_CACHE_ENABLED",
+            "NARADA_CACHE_MAX_ENTRIES",
+            "NARADA_CACHE_MAX_ENTRY_BYTES",
+            "NARADA_CACHE_TTL_SECONDS",
+        ];
+        let tls_names = [
+            "NARADA_SERVER_TLS_CERT_PATH",
+            "NARADA_SERVER_TLS_KEY_PATH",
+            "NARADA_SERVER_TLS_CLIENT_CA_PATH",
+            "NARADA_ADMIN_TLS_CERT_PATH",
+            "NARADA_ADMIN_TLS_KEY_PATH",
+            "NARADA_ADMIN_TLS_CLIENT_CA_PATH",
         ];
         let example_names = [
             "NARADA_METERING_USAGE_LOG_PATH",
@@ -2644,6 +2656,7 @@ mod tests {
             default_names.as_slice(),
             example_names.as_slice(),
             cluster_names.as_slice(),
+            tls_names.as_slice(),
         ]
         .concat();
         commented_names.sort_unstable();
@@ -2664,6 +2677,16 @@ mod tests {
         assert_eq!(with_examples.storage().usage_retention_days(), Some(90));
         assert_eq!(with_examples.admin().keys().len(), 1);
         assert!(with_examples.check_serve().is_ok());
+        let with_tls: Vec<_> = commented
+            .iter()
+            .copied()
+            .filter(|(name, _)| tls_names.contains(name))
+            .collect();
+        let with_tls = Config::load_with_env(None, env_from(&with_tls)).unwrap();
+        for tls in [with_tls.server.tls(), with_tls.admin().tls()] {
+            assert!(tls.is_enabled());
+            assert!(tls.client_ca_path().is_some());
+        }
         let clustered: Vec<_> = commented
             .iter()
             .copied()
@@ -2710,6 +2733,10 @@ mod tests {
         let defaults_from_env = Config::load_with_env(None, env_from(&default_overrides)).unwrap();
         let config = Config::load_with_env(None, env_from(&pairs)).unwrap();
         let defaults = Config::default();
+        assert_eq!(
+            format!("{:?}", defaults_from_env.cache),
+            format!("{:?}", defaults.cache)
+        );
         assert_eq!(config.server.address(), defaults.server.address());
         assert_eq!(
             config.server.shutdown_timeout(),

@@ -1,0 +1,26 @@
+# Turns every optional template on, for CI rendering only.
+serviceAccount:
+  create: true
+ingress:
+  enabled: true
+  className: nginx
+  tls:
+    - hosts: [narada.example.com]
+      secretName: narada-ingress-tls
+serviceMonitor:
+  enabled: true
+  scheme: https
+  tlsConfig:
+    insecureSkipVerify: false
+  authorizationSecret:
+    name: narada-metrics
+    key: token
+probeScheme: HTTPS
+extraVolumes:
+  - name: tls
+    secret:
+      secretName: narada-tls
+extraVolumeMounts:
+  - name: tls
+    mountPath: /etc/narada-tls
+    readOnly: true

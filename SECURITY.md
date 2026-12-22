@@ -44,9 +44,16 @@ reviewers.
 
 ## Current limitations
 
-Narada is for development and evaluation. It binds to loopback by default and
-serves clients over plain HTTP without TLS termination. Keep the service on a
-trusted local interface or behind a TLS-terminating reverse proxy.
+Narada is pre-release software. It binds to loopback by default and serves
+plain HTTP unless TLS is configured (`[server.tls]`, `[admin.tls]`). Before
+exposing it to a network, enable TLS or put a TLS-terminating proxy in front.
+
+AWS credentials for Bedrock are read from the environment once, at startup.
+Narada does not refresh temporary credentials or use instance, pod, or web
+identity roles, so restart it before a session token expires.
+
+With `[cache]` enabled, completions stay in process memory for up to
+`cache.ttl_seconds`, shared by the keys of one team.
 
 Gateway authentication accepts static shared keys loaded from
 `NARADA_GATEWAY_API_KEYS` and virtual keys defined in TOML. The OpenAI route
@@ -145,9 +152,10 @@ while Narada runs; Narada does not support it, and changes made behind its back
 are neither validated nor audited.
 
 The admin listener binds to `127.0.0.1:9090` by default and runs whenever
-admin keys are configured, with or without storage. Do not expose it publicly. It serves plain HTTP, so
-if it must be reachable remotely, put a TLS-terminating reverse proxy in front
-of it and restrict who can connect. Admin keys are stored only as SHA-256
+admin keys are configured, with or without storage. Do not expose it publicly. If
+it must be reachable remotely, set `[admin.tls]` (ideally with
+`client_ca_path`) or put a TLS-terminating reverse proxy in front of it, and
+restrict who can connect. Admin keys are stored only as SHA-256
 hashes and are separate from gateway keys: gateway keys are never accepted on
 the admin listener, and admin keys never authenticate inference. Use keys from
 `narada keys generate`, and rotate an admin key by editing the configuration
@@ -170,8 +178,8 @@ place secrets in them.
 
 Rate limits, concurrency limits, budgets, and token quotas are guard rails, not
 billing. Their state (token buckets, in-flight counts, spend, and outstanding
-reservations) is held in memory per process and is not shared across replicas,
-so each replica enforces its own copy of every limit. A restart restores full
+reservations) is held in memory per process and, without PostgreSQL storage, is
+not shared across replicas, so each replica enforces its own copy of every limit. A restart restores full
 buckets and concurrency allowances. Without storage it also resets spend; with
 storage, budget and quota spend are rebuilt from stored usage, which undercounts
 events dropped from a full queue or lost in a crash. Divide limits across replicas, and use
@@ -226,18 +234,19 @@ webhook deliveries as a complete record; reconcile with the usage API.
 ## Threat model
 
 This section states what Narada's hardening is meant to withstand, and what it
-is not. Narada is still for development and evaluation; see
+is not. See also
 [Current limitations](#current-limitations).
 
 ### Listeners and exposure
 
-Narada runs two HTTP listeners, both on loopback by default and both plain
-HTTP without TLS.
+Narada runs two HTTP listeners, both on loopback by default. Each serves plain
+HTTP, or HTTPS with optional client certificate verification (mTLS) when its
+`tls` table is set.
 
 - **Inference listener** (`server.host`, port 4000): serves health, readiness,
   version, and the inference routes. Inference routes need a gateway key. If
-  clients must reach it over a network, put a TLS-terminating reverse proxy in
-  front and restrict who can connect.
+  clients must reach it over a network, enable TLS or put a TLS-terminating
+  reverse proxy in front, and restrict who can connect.
 - **Admin listener** (`admin.host`, port 9090): runs only when admin keys are
   configured. It serves the management API, `GET /admin/v1/status`,
   `/metrics`, and the dashboard. Everything except the dashboard's static
@@ -398,7 +407,8 @@ with the data the plugin sees.
 
 Narada does not protect against, or provide:
 
-- TLS termination, certificate management, or mutual TLS.
+- Certificate issuance or renewal. Narada loads and reloads the files it is
+  given.
 - Defense against volumetric denial of service, or per-client rate limiting of
   unauthenticated traffic on the inference listener.
 - Compromise of the host, the process, its environment, or its files by a
@@ -410,8 +420,8 @@ Narada does not protect against, or provide:
   inputs and outputs.
 - Protection of data once it reaches a model provider or a telemetry
   collector.
-- Coordinated limits, throttling, or breaker state across replicas, which are
-  planned for Milestone 11.
+- Coordination across replicas without PostgreSQL storage. Even with it,
+  circuit breakers, admin throttling, and the response cache are per process.
 - Tamper-proof audit or usage records; they are operational data, not billing
   or compliance evidence.
 - Hardening of the dependencies' own defects beyond the `cargo deny` advisory

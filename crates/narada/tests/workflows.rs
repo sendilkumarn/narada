@@ -1703,6 +1703,13 @@ name = "gemini-fast"
 provider = "gemini_native"
 model = "gemini-2.5-flash"
 
+[[pricing]]
+provider = "bedrock"
+model = "anthropic.claude-*"
+effective_from = 2026-01-01T00:00:00Z
+input_per_million = "3"
+output_per_million = "15"
+
 [[models]]
 name = "bedrock-claude"
 
@@ -1748,7 +1755,7 @@ model = "anthropic.claude-3-5-sonnet-20241022-v2:0"
             200,
             "application/json",
             "x-goog-request-id: goog-req-1\r\n",
-            br#"{"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"Hello from Gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5}}"#.to_vec(),
+            br#"{"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"Hello from Gemini"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"thoughtsTokenCount":3}}"#.to_vec(),
         );
         let sse = concat!(
             "data: {\"responseId\":\"g2\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Streamed \"}]}}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2}}\n\n",
@@ -1877,6 +1884,22 @@ model = "anthropic.claude-3-5-sonnet-20241022-v2:0"
     assert!(b_stream_resp.body.contains("Streamed Bedrock"));
     assert!(b_stream_resp.body.contains("data: [DONE]"));
 
+    // Converse takes no image URLs: rejected without contacting Bedrock.
+    let image = json!({
+        "model": "bedrock-claude",
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        ]}]
+    })
+    .to_string();
+    let rejected = server.send(&post_json(
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {gateway_key}"))],
+        &image,
+    ));
+    assert_eq!(rejected.status, 400, "{}", rejected.body);
+    assert_eq!(rejected.json()["error"]["code"], "unsupported_feature");
+
     let (b_req1, b_req2) = bedrock_handle.join().unwrap();
     assert!(
         b_req1
@@ -1926,6 +1949,13 @@ model = "anthropic.claude-3-5-sonnet-20241022-v2:0"
         lines
             .iter()
             .any(|e| e["provider"] == "bedrock" && e["usage"]["input_tokens"] == 15),
+        "{lines:#?}"
+    );
+    // Bedrock names no model in responses; the deployment's model is priced.
+    assert!(
+        lines
+            .iter()
+            .any(|e| e["provider"] == "bedrock" && e["cost_usd"] == "0.000135"),
         "{lines:#?}"
     );
     assert!(

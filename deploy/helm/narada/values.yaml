@@ -15,15 +15,23 @@ existingSecret: narada-secrets
 
 extraEnv: []
 
+# Extra volumes and mounts, for example a TLS certificate Secret.
+extraVolumes: []
+extraVolumeMounts: []
+
+# Scheme of the readiness and liveness probes. Set HTTPS when `config` enables
+# [server.tls]. Kubelet probes present no client certificate, so do not combine
+# them with client_ca_path (mTLS) on the inference listener.
+probeScheme: HTTP
+
 serviceAccount:
   create: false
   name: ""
   automountServiceAccountToken: false
 
-podAnnotations:
-  prometheus.io/scrape: "true"
-  prometheus.io/port: "9090"
-  prometheus.io/path: "/metrics"
+# /metrics needs an admin key unless `config` sets admin.metrics_public = true,
+# so annotation-based scraping (prometheus.io/scrape) works only with that.
+podAnnotations: {}
 
 podLabels: {}
 
@@ -84,6 +92,14 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   labels: {}
+  # HTTPS when `config` enables [admin.tls]; tlsConfig is then passed through.
+  scheme: http
+  tlsConfig: {}
+  # Secret key holding a read_only admin key (the key itself, not its hash),
+  # in the release namespace. Required unless admin.metrics_public = true.
+  authorizationSecret:
+    name: ""
+    key: ""
 
 nodeSelector: {}
 tolerations: []

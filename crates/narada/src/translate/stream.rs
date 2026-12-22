@@ -141,7 +141,7 @@ impl GeminiTranslatedBody {
     fn encode_frame(&mut self, mut bytes: &[u8], output: &mut Vec<u8>) -> Result<bool, BoxError> {
         while let Some(event) = self.parser.next_event(&mut bytes)? {
             if event.data == "[DONE]" {
-                for ev in self.decoder.finish() {
+                for ev in self.decoder.finish().ok_or(TruncatedStream)? {
                     output.extend(self.encoder.encode(&ev));
                 }
                 return Ok(true);
@@ -197,8 +197,11 @@ impl HttpBody for GeminiTranslatedBody {
                 }
                 None => {
                     self.upstream = None;
+                    let Some(events) = self.decoder.finish() else {
+                        return Poll::Ready(Some(Err(TruncatedStream.into())));
+                    };
                     let mut output = Vec::new();
-                    for ev in self.decoder.finish() {
+                    for ev in events {
                         output.extend(self.encoder.encode(&ev));
                     }
                     if !output.is_empty() {
@@ -302,8 +305,11 @@ impl HttpBody for BedrockTranslatedBody {
                     if !self.framing.is_empty() {
                         return Poll::Ready(Some(Err(TruncatedStream.into())));
                     }
+                    let Some(events) = self.decoder.finish() else {
+                        return Poll::Ready(Some(Err(TruncatedStream.into())));
+                    };
                     let mut output = Vec::new();
-                    for ev in self.decoder.finish() {
+                    for ev in events {
                         output.extend(self.encoder.encode(&ev));
                     }
                     if !output.is_empty() {

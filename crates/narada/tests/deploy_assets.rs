@@ -186,6 +186,7 @@ fn helm_chart_assets_and_default_config_are_valid() {
         "pdb.yaml",
         "hpa.yaml",
         "ingress.yaml",
+        "serviceaccount.yaml",
         "servicemonitor.yaml",
         "NOTES.txt",
     ] {
