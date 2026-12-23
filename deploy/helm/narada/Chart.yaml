@@ -1,6 +1,6 @@
 apiVersion: v2
 name: narada
-description: Open-source Rust AI gateway (modular monolith, single binary)
+description: Open-source Rust AI gateway for unified model routing, protocol translation, and governance
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
@@ -13,4 +13,10 @@ keywords:
   - proxy
   - openai
   - anthropic
+  - gemini
+  - bedrock
+  - routing
+  - governance
   - rust
+annotations:
+  licenses: Apache-2.0

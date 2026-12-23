@@ -11,10 +11,11 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/narada-sh/narada"
+homepage = "https://github.com/narada-sh/narada"
 readme = "README.md"
-keywords = ["ai", "gateway", "llm", "proxy", "inference"]
+keywords = ["ai-gateway", "llm", "proxy", "openai", "anthropic"]
 categories = ["web-programming::http-server", "network-programming"]
-# Milestone 1 is for development and evaluation, not a crates.io release.
+# Pre-release; not published to crates.io yet.
 publish = false
 
 [workspace.dependencies]
@@ -53,7 +54,7 @@ uuid = { version = "1", features = ["v4"] }
 # Milestone 12 WebAssembly hooks (`wasm` feature): the Cranelift compiler and
 # the runtime only; no WASI, component model, GC, async, cache, or
 # parallel compilation.
-wasmtime = { version = "48.0.11", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "48.0.12", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1.254"
 
 [workspace.lints.rust]

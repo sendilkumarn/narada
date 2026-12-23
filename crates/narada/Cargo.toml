@@ -1,11 +1,12 @@
 [package]
 name = "narada"
-description = "An open-source AI gateway written in Rust"
+description = "Open-source Rust AI gateway for unified model routing, protocol translation, and governance"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true

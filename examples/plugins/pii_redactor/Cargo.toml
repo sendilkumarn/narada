@@ -1,10 +1,12 @@
-# Reference Narada WebAssembly plugin: PII redactor (emails & US SSNs).
+# Reference Narada WebAssembly plugin: PII redactor (US SSNs).
 # Standalone Cargo project, excluded from the Narada workspace.
 [package]
 name = "narada-plugin-pii-redactor"
+description = "Example Narada WebAssembly plugin that redacts US SSN patterns in request and response bodies"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/narada-sh/narada"
 publish = false
 
 [lib]

@@ -8,6 +8,12 @@ RUN cargo build --release --locked --package narada --bin narada --features wasm
 
 FROM debian:bookworm-slim
 
+LABEL org.opencontainers.image.title="Narada" \
+      org.opencontainers.image.description="Open-source Rust AI gateway for unified model routing, protocol translation, and governance" \
+      org.opencontainers.image.source="https://github.com/narada-sh/narada" \
+      org.opencontainers.image.url="https://github.com/narada-sh/narada" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*

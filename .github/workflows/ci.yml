@@ -38,12 +38,14 @@ jobs:
         run: cargo test --workspace --locked
       - name: Run tests (all features)
         run: cargo test --workspace --all-features --locked
-      - name: Test and build example Wasm plugin
+      - name: Test and build example Wasm plugins
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo fmt --manifest-path examples/plugins/Cargo.toml --all -- --check
-          cargo test --manifest-path examples/plugins/Cargo.toml --locked
-          cargo build --manifest-path examples/plugins/Cargo.toml --target wasm32-unknown-unknown --release --locked
+          for manifest in examples/plugins/Cargo.toml examples/plugins/pii_redactor/Cargo.toml; do
+            cargo fmt --manifest-path "$manifest" --all -- --check
+            cargo test --manifest-path "$manifest" --locked
+            cargo build --manifest-path "$manifest" --target wasm32-unknown-unknown --release --locked
+          done
       - name: Build release
         run: cargo build --workspace --release --locked
       - name: Benchmark smoke suite

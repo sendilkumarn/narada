@@ -2,9 +2,11 @@
 # standalone project, excluded from the Narada workspace.
 [package]
 name = "narada-plugin-private-key-guard"
+description = "Example Narada WebAssembly plugin that blocks requests containing PEM private keys"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/narada-sh/narada"
 publish = false
 
 [lib]
