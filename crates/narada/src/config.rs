@@ -2586,9 +2586,19 @@ mod tests {
             "NARADA_OPENAI_API_KEY",
             "NARADA_ANTHROPIC_API_KEY",
             "NARADA_PROVIDER_GROQ_API_KEY",
+            "NARADA_PROVIDER_GEMINI_API_KEY",
+            "NARADA_PROVIDER_BEDROCK_ACCESS_KEY_ID",
+            "NARADA_PROVIDER_BEDROCK_SECRET_ACCESS_KEY",
+            "NARADA_PROVIDER_BEDROCK_SESSION_TOKEN",
             "NARADA_TELEMETRY_OTLP_HEADERS",
             "NARADA_WEBHOOK_BILLING_SECRET",
             "NARADA_STORAGE_POSTGRES_URL",
+        ];
+        // Custom-provider override examples (applied only when the matching
+        // [providers.custom.<name>] table is configured in TOML).
+        let custom_provider_override_names = [
+            "NARADA_PROVIDER_OLLAMA_BASE_URL",
+            "NARADA_PROVIDER_BEDROCK_REGION",
         ];
         let default_names = [
             "NARADA_SERVER_HEADER_READ_TIMEOUT_SECONDS",
@@ -2653,6 +2663,7 @@ mod tests {
         let mut commented_names: Vec<_> = commented.iter().map(|(name, _)| *name).collect();
         let mut expected = [
             secret_names.as_slice(),
+            custom_provider_override_names.as_slice(),
             default_names.as_slice(),
             example_names.as_slice(),
             cluster_names.as_slice(),
@@ -2675,7 +2686,9 @@ mod tests {
         );
         assert!(with_examples.storage().is_enabled());
         assert_eq!(with_examples.storage().usage_retention_days(), Some(90));
-        assert_eq!(with_examples.admin().keys().len(), 1);
+        assert_eq!(with_examples.admin().keys().len(), 2);
+        assert_eq!(with_examples.admin().keys()[0].role(), AdminRole::Admin);
+        assert_eq!(with_examples.admin().keys()[1].role(), AdminRole::ReadOnly);
         assert!(with_examples.check_serve().is_ok());
         let with_tls: Vec<_> = commented
             .iter()
