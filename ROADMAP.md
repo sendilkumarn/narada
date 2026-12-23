@@ -3,11 +3,10 @@
 This roadmap is provisional. Specify and review each future milestone
 independently before implementation.
 
-## Milestone 1 — Project foundation
+## Milestone 1 — Project foundation (implemented)
 
 Cargo workspace, HTTP server, typed configuration, structured logging,
-testing, CI, Docker packaging, and project documentation. This is the scope
-of version 0.1.0.
+testing, CI, Docker packaging, and project documentation.
 
 ## Milestone 2 — OpenAI native integration (implemented)
 

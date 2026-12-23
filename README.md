@@ -2,6 +2,11 @@
 
 **One gateway. Every model.**
 
+[![CI](https://github.com/narada-sh/narada/actions/workflows/ci.yml/badge.svg)](https://github.com/narada-sh/narada/actions/workflows/ci.yml)
+[![Security audit](https://github.com/narada-sh/narada/actions/workflows/security.yml/badge.svg)](https://github.com/narada-sh/narada/actions/workflows/security.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](rust-toolchain.toml)
+
 > [!NOTE]
 > **Status: pre-release.** Every [roadmap](ROADMAP.md) milestone is
 > implemented, and no version has been released yet. Read the
@@ -10,26 +15,212 @@
 
 Narada is an open-source AI gateway written in Rust. It gives applications
 unified access to model providers with intelligent routing, secure inference,
-and centralized governance, as a single binary.
+and centralized governance — packaged as a single binary with zero runtime
+dependencies and `#![forbid(unsafe_code)]`.
 
 - **APIs:** OpenAI Chat Completions, Embeddings, and Responses, Anthropic
   Messages, and `GET /v1/models`.
-- **Providers:** OpenAI and Anthropic, native Google Gemini and Amazon Bedrock,
-  and any OpenAI- or Anthropic-compatible service, with
-  [presets](docs/providers.md) for hosted and local ones such as Ollama and
-  vLLM.
-- **Translation** in both directions between Chat Completions and Messages.
-- **Routing:** aliases, strategies, rules, retries, fallbacks, and circuit
-  breakers.
-- **Governance:** virtual keys in teams and organizations, permissions, rate and
-  concurrency limits, budgets, quotas, metering, and an audit log.
-- **Operations:** SQLite or clustered PostgreSQL storage, a management API and
-  dashboard, inbound TLS and mTLS, Prometheus metrics, OpenTelemetry traces,
-  signed webhooks, WebAssembly plugins, and an optional response cache.
+- **Providers:** Built-in OpenAI and Anthropic, native Google Gemini and Amazon
+  Bedrock, and any OpenAI- or Anthropic-compatible service, with
+  [presets](docs/providers.md) for hosted and local runtimes (Ollama, vLLM,
+  LM Studio, llama.cpp, Groq, OpenRouter, DeepSeek, Qwen, Together, Fireworks).
+- **Protocol fidelity & translation:** Native passthrough wherever client and
+  provider dialects match, plus bidirectional streaming translation between Chat
+  Completions and Messages and translation to native Gemini and Bedrock.
+- **Routing & resilience:** Model aliases, priority/weighted, least-latency,
+  least-in-flight, and cost strategies, deployment tags and tenant/header rules,
+  bounded retries, fallbacks, and per-deployment circuit breakers.
+- **Multi-tenant governance:** Organizations, teams, SHA-256 virtual keys,
+  route and model allowlists, RPM/TPM/concurrency/budget/token-quota limits,
+  versioned pricing, usage metering, and an immutable audit log.
+- **Operations & extensibility:** Stateless TOML, SQLite, or clustered
+  PostgreSQL storage, an RBAC management API ([OpenAPI 3.1](docs/openapi.yaml))
+  and embedded dashboard, inbound TLS/mTLS with `SIGHUP` reload, Prometheus
+  metrics, OpenTelemetry traces, HMAC-signed webhooks, sandboxed WebAssembly
+  plugins, and an opt-in response cache.
 
-Narada runs as a single Tokio process with an Axum router. The
-[architecture guide](docs/architecture.md) covers the current process
-boundaries and the data and control planes.
+**Jump to:**
+[Quickstart](#quickstart) ·
+[Architecture](#architecture) ·
+[Deployment modes](#deployment-modes) ·
+[API & provider matrix](#api-and-provider-matrix) ·
+[Documentation](#documentation) ·
+[Configuration](#configuration) ·
+[Routing](#routing) ·
+[Governance](#virtual-keys) ·
+[Observability](#observability) ·
+[Plugins](#plugins)
+
+## Quickstart
+
+Build the binary (Rust 1.95+) or run the container image, then send a request
+using any OpenAI or Anthropic SDK:
+
+```sh
+cargo build --release --locked -p narada
+
+export NARADA_GATEWAY_API_KEYS="replace-with-a-16-char-gateway-key"
+export NARADA_OPENAI_API_KEY="sk-your-openai-key"
+./target/release/narada serve
+```
+
+```sh
+curl -sS http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $NARADA_GATEWAY_API_KEYS" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello from Narada"}]}'
+```
+
+Or try it locally with Docker (`docker build -t narada:local .`) or against a
+local Ollama server with no cloud API keys (see
+[docs/providers.md](docs/providers.md#examples)).
+
+## Architecture
+
+Narada is a **modular monolith** running as a single Tokio process with two
+logically separated planes bound to independent HTTP listeners:
+
+- **Data plane (`:4000`, inference listener):** Handles client inference
+  traffic, authentication, policy enforcement, limit admission, routing,
+  optional response caching, native passthrough or protocol translation,
+  metering, and upstream transport.
+- **Control plane (`:9090`, admin listener, opt-in):** Serves the management
+  REST API (`/admin/v1/*`), the embedded static dashboard (`/dashboard/`), and
+  Prometheus `/metrics`. Admin keys (`admin` or `read_only`) never authenticate
+  inference, and gateway keys are never accepted on the admin listener.
+- **Atomic live snapshots:** The data plane reads an immutable in-memory
+  catalog snapshot (`Arc` swap) per request. Management mutations commit to
+  storage and the audit log in a single transaction before swapping the
+  snapshot, so inference auth, policy, routing, and pricing never block on the
+  database.
+
+```mermaid
+flowchart TB
+    Clients["AI Applications & SDKs (OpenAI, Anthropic, HTTP)"]
+    Operators["Operators, CI & Scrapers"]
+
+    subgraph DataPlane["Data Plane (:4000 — HTTP / TLS / mTLS)"]
+        Ingress["Connection Limits, Timeouts, Request ID & Body Cap"]
+        Auth["Auth (Static Keys & SHA-256 Virtual Keys)"]
+        ReqHook["Request Wasm Hooks (optional)"]
+        Policy["Org / Team / Key Allowlists & Limit Admission"]
+        Cache["Response Cache (opt-in)"]
+        Router["Alias Resolver, Tag Rules, Strategy & Circuit Breakers"]
+        Protocol["Native Passthrough or Bidirectional Translation"]
+        Transport["Per-Provider Pooled HTTP/TLS Transport"]
+        Post["Response Wasm Hooks, Token/Cost Metering & Limit Reconciliation"]
+
+        Ingress --> Auth --> ReqHook --> Policy --> Cache --> Router --> Protocol --> Transport
+        Transport --> Post
+    end
+
+    subgraph Providers["Upstream Model Providers"]
+        P_OpenAI["OpenAI"]
+        P_Anthropic["Anthropic"]
+        P_Gemini["Google Gemini"]
+        P_Bedrock["Amazon Bedrock"]
+        P_Custom["Local & Custom (Ollama, vLLM, Groq, OpenRouter, ...)"]
+    end
+
+    subgraph ControlPlane["Control Plane (:9090 — HTTP / TLS / mTLS)"]
+        AdminAuth["Admin RBAC (admin / read_only) & Auth Throttle"]
+        AdminAPI["Management API (/admin/v1) & Embedded Dashboard"]
+        Metrics["Prometheus /metrics"]
+        Control["Control Service & Atomic Live Snapshot Swap"]
+
+        AdminAuth --> AdminAPI --> Control
+        AdminAuth --> Metrics
+    end
+
+    subgraph StateAndObs["Storage & Observability"]
+        Storage["Storage: Stateless TOML | SQLite | PostgreSQL Cluster"]
+        Obs["Structured Logs, Usage JSONL, OTLP Traces & Signed Webhooks"]
+    end
+
+    Clients --> Ingress
+    Operators --> AdminAuth
+    Transport --> P_OpenAI
+    Transport --> P_Anthropic
+    Transport --> P_Gemini
+    Transport --> P_Bedrock
+    Transport --> P_Custom
+
+    Control -. "Immutable snapshot (keys, aliases, pricing, limits)" .-> Policy
+    Control -. "Immutable snapshot" .-> Router
+    Control <--> Storage
+    Post --> Obs
+    Post --> Storage
+    Control --> Obs
+```
+
+### Deployment modes
+
+Narada runs the same binary in three operational modes, from zero-dependency
+local evaluation to horizontally scaled clusters:
+
+```mermaid
+flowchart LR
+    LB["Load Balancer (checks GET /ready)"]
+    N1["Narada Node A (:4000 / :9090)"]
+    N2["Narada Node B (:4000 / :9090)"]
+    PG["PostgreSQL 14+ (Catalog, Usage, Audit, Leases & LISTEN/NOTIFY)"]
+
+    LB --> N1
+    LB --> N2
+    N1 <--> PG
+    N2 <--> PG
+```
+
+| Mode | Configuration | State & Coordination | Best for |
+| --- | --- | --- | --- |
+| **Stateless** | TOML + environment variables | In-memory limits, circuit breakers, optional rotating usage JSONL | Local dev, immutable GitOps configs, single-team proxies |
+| **Single node** | `storage.sqlite_path` | Embedded SQLite (WAL), live Admin API & dashboard, persisted usage/budgets/audit, online `narada db backup` | Single-host production without external database ops |
+| **Cluster** | `NARADA_STORAGE_POSTGRES_URL` | Shared PostgreSQL 14+, `LISTEN/NOTIFY` + polling catalog sync, node heartbeats & `/ready` gating, cluster-wide rate/concurrency leases & exact budget ledgers | Multi-replica HA deployments ([Compose](examples/distributed/), [Kubernetes](deploy/kubernetes/), [Helm](deploy/helm/narada/)) |
+
+### API and provider matrix
+
+| Client endpoint | `openai` dialect | `anthropic` dialect | `gemini` / `bedrock` dialect |
+| --- | --- | --- | --- |
+| `POST /v1/chat/completions` | Native passthrough | Translated | Translated |
+| `POST /v1/messages` | Translated | Native passthrough | Not eligible |
+| `POST /v1/embeddings` | Native passthrough | Not eligible | Not eligible |
+| `POST /v1/responses` | Native passthrough | Not eligible | Not eligible |
+| `GET /v1/models` | Lists configured aliases visible to the caller's policy | — | — |
+
+### Security and isolation boundaries
+
+- **Memory safety & bounds:** `#![forbid(unsafe_code)]` across the workspace;
+  bounded request bodies, header/body timeouts, connection caps, bounded queues,
+  and graceful draining on `SIGINT`/`SIGTERM`.
+- **Credential hygiene:** Provider keys, static gateway keys, PostgreSQL URLs,
+  OTLP headers, and webhook secrets are read from the environment only and
+  redacted from logs, errors, spans, and `Debug` output. Prompts, completions,
+  raw URLs, query parameters, and `x-narada-*` headers are never logged or
+  forwarded upstream.
+- **Sandboxed plugins:** Optional WebAssembly hooks (`--features wasm`, enabled
+  in the Docker image) run core Wasm modules with zero imports (no WASI,
+  network, filesystem, or host functions), fresh instances per call, fuel caps,
+  memory limits, and wall-clock deadlines.
+
+For deep dives into module boundaries, snapshotting, and trade-offs, see
+[docs/architecture.md](docs/architecture.md), the
+[architecture decision records](docs/adr/), and the
+[security policy & threat model](SECURITY.md).
+
+## Documentation
+
+| Topic | Location |
+| --- | --- |
+| Architecture & module boundaries | [docs/architecture.md](docs/architecture.md) · [ADRs](docs/adr/) |
+| Providers & built-in presets (Gemini, Bedrock, Ollama, vLLM, ...) | [docs/providers.md](docs/providers.md) |
+| Cluster & production deployment | [docs/deployment.md](docs/deployment.md) · [Kubernetes](deploy/kubernetes/) · [Helm](deploy/helm/narada/) · [Docker Compose](examples/distributed/) |
+| Management API specification | [docs/openapi.yaml](docs/openapi.yaml) |
+| WebAssembly plugins & examples | [docs/plugins.md](docs/plugins.md) · [examples/plugins/](examples/plugins/) |
+| Observability, alerts & runbooks | [docs/runbooks.md](docs/runbooks.md) · [deploy/observability/](deploy/observability/) |
+| Security policy & threat model | [SECURITY.md](SECURITY.md) |
+| Benchmarks & methodology | [docs/benchmarks.md](docs/benchmarks.md) |
+| Example config & env vars | [config/narada.example.toml](config/narada.example.toml) · [.env.example](.env.example) |
+| Contributing, roadmap & changelog | [CONTRIBUTING.md](CONTRIBUTING.md) · [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) |
 
 ## Build and run
 
@@ -90,11 +281,14 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `providers.anthropic.response_header_timeout_seconds` | `NARADA_ANTHROPIC_RESPONSE_HEADER_TIMEOUT_SECONDS` | `600` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_idle_timeout_seconds` | `NARADA_ANTHROPIC_POOL_IDLE_TIMEOUT_SECONDS` | `90` | Integer 1–3600 seconds |
 | `providers.anthropic.pool_max_idle_per_host` | `NARADA_ANTHROPIC_POOL_MAX_IDLE_PER_HOST` | `32` | Integer 0–1024 |
-| `providers.custom.<name>.dialect` | — (TOML only) | required | `openai` or `anthropic` (see [Custom providers](#custom-providers)) |
-| `providers.custom.<name>.base_url` | — (TOML only) | required | Absolute `https` URL, or `http` for a loopback host, with a host and without user info, query, or fragment (trailing `/` removed) |
-| `providers.custom.<name>.auth` | — (TOML only) | required | `bearer`, `x-api-key`, or `none` |
+| `providers.custom.<name>.preset` | — (TOML only) | unset | Optional preset (`gemini`, `gemini_native`, `bedrock`, `qwen`, `qwen_cn`, `ollama`, `vllm`, `lmstudio`, `llamacpp`, `groq`, `openrouter`, `deepseek`, `together`, `fireworks`; see [docs/providers.md](docs/providers.md)) |
+| `providers.custom.<name>.dialect` | — (TOML only) | required (or via `preset`) | `openai`, `anthropic`, `gemini`, or `bedrock` (see [Custom providers](#custom-providers)) |
+| `providers.custom.<name>.base_url` | `NARADA_PROVIDER_<NAME>_BASE_URL` | required (or via `preset`) | Absolute `https` URL, or `http` for a loopback host, with a host and without user info, query, or fragment (trailing `/` removed) |
+| `providers.custom.<name>.auth` | — (TOML only) | required (or via `preset`) | `bearer`, `x-api-key`, `x-goog-api-key`, `aws-sigv4`, or `none` |
+| `providers.custom.<name>.region` | `NARADA_PROVIDER_<NAME>_REGION` | `us-east-1` (for `preset = "bedrock"`) | AWS region for `auth = "aws-sigv4"` |
 | `providers.custom.<name>.headers` | — (TOML only) | none | Up to 16 static, non-secret headers (see [Custom providers](#custom-providers)) |
-| — (environment-only) | `NARADA_PROVIDER_<NAME>_API_KEY` | unset | 1–1024 visible ASCII characters; must be unset with `auth = "none"` |
+| — (environment-only) | `NARADA_PROVIDER_<NAME>_API_KEY` | unset | 1–1024 visible ASCII characters (for `bearer`, `x-api-key`, `x-goog-api-key`); must be unset with `auth = "none"` |
+| — (environment-only) | `NARADA_PROVIDER_<NAME>_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN` | unset | AWS credentials for `auth = "aws-sigv4"` (`_SESSION_TOKEN` optional; see [docs/providers.md](docs/providers.md)) |
 | `providers.custom.<name>.connect_timeout_seconds` | — (TOML only) | `10` | Integer 1–300 seconds |
 | `providers.custom.<name>.response_header_timeout_seconds` | — (TOML only) | `600` | Integer 1–3600 seconds |
 | `providers.custom.<name>.pool_idle_timeout_seconds` | — (TOML only) | `90` | Integer 1–3600 seconds |
@@ -123,7 +317,7 @@ NARADA_LOGGING_FORMAT=text narada serve --config narada.toml
 | `cluster.flush_millis` | `NARADA_CLUSTER_FLUSH_MILLIS` | `1000` | Integer 50–60000 |
 | `admin.host` | `NARADA_ADMIN_HOST` | `127.0.0.1` | IPv4 or IPv6 address literal |
 | `admin.port` | `NARADA_ADMIN_PORT` | `9090` | Integer 1–65535, different from `server.port` when the hosts overlap |
-| `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id` and `sha256`. Environment: comma-separated `id:sha256` |
+| `admin.keys` | `NARADA_ADMIN_KEYS` | none | TOML: `[[admin.keys]]` with `id`, `sha256`, and optional `role` (`admin` or `read_only`, default `admin`). Environment: comma-separated `id:sha256` or `id:sha256:role` |
 | `admin.tls.cert_path`, `admin.tls.key_path`, `admin.tls.client_ca_path` | `NARADA_ADMIN_TLS_CERT_PATH`, `NARADA_ADMIN_TLS_KEY_PATH`, `NARADA_ADMIN_TLS_CLIENT_CA_PATH` | unset | As for `server.tls`, for the admin listener |
 | `admin.metrics_public` | `NARADA_ADMIN_METRICS_PUBLIC` | `false` | `true` or `false`; `true` serves `/metrics` without an admin key |
 | `telemetry.otlp_endpoint` | `NARADA_TELEMETRY_OTLP_ENDPOINT` | unset | Absolute `http` or `https` OTLP/HTTP traces URL (used as given, for example `http://127.0.0.1:4318/v1/traces`) without credentials, query, or fragment; empty or unset disables export |
@@ -485,6 +679,14 @@ permissions, limits, retries, and metering as Chat Completions, and are never
 translated. They exist only when OpenAI or an OpenAI-dialect custom provider
 can serve them.
 
+## Model discovery
+
+`GET /v1/models` returns the configured model aliases visible to the
+authenticated key in the OpenAI list format (`{"object":"list","data":[...]}`),
+filtered by the caller's organization, team, and key model allowlists and
+reflecting live catalog updates. It accepts `Authorization: Bearer <gateway key>`
+or `x-api-key: <gateway key>` and is mounted whenever gateway keys exist.
+
 ## Response cache
 
 `[cache] enabled = true` keeps successful non-streaming Chat Completions answers
@@ -503,15 +705,16 @@ completions in memory, so leave it off where that is not acceptable.
 
 ## Custom providers
 
-Many inference services speak the OpenAI Chat Completions or Anthropic
-Messages protocol. Declare one as a custom provider and name it in model alias
-deployments, like `openai` and `anthropic`:
+Many inference services speak the OpenAI Chat Completions, Anthropic Messages,
+Google Gemini, or Amazon Bedrock protocol. Declare one as a custom provider
+(optionally starting from a built-in [preset](docs/providers.md)) and name it
+in model alias deployments, like `openai` and `anthropic`:
 
 ```toml
 [providers.custom.groq]
-dialect = "openai"                  # "openai" or "anthropic"
+dialect = "openai"                  # "openai", "anthropic", "gemini", or "bedrock"
 base_url = "https://api.groq.com/openai/v1"
-auth = "bearer"                     # "bearer", "x-api-key", or "none"
+auth = "bearer"                     # "bearer", "x-api-key", "x-goog-api-key", "aws-sigv4", or "none"
 headers = { "x-team" = "gateway" }  # optional static, non-secret headers
 connect_timeout_seconds = 10
 response_header_timeout_seconds = 600
@@ -532,16 +735,27 @@ export NARADA_PROVIDER_GROQ_API_KEY=...  # environment only
 
 - **Name**: 1–32 characters from `a–z`, `0–9`, and `_`, starting with a
   letter, and not `openai` or `anthropic`. At most 64 custom providers.
+- **Preset** (optional): sets default `dialect`, `base_url`, and `auth` for
+  common hosted and local providers (such as `gemini`, `gemini_native`,
+  `bedrock`, `qwen`, `ollama`, `vllm`, `groq`, `openrouter`, `deepseek`).
+  Explicit TOML fields and `NARADA_PROVIDER_<NAME>_BASE_URL` override the
+  preset. See [docs/providers.md](docs/providers.md) for the full preset table.
 - **Dialect** selects the protocol: `openai` sends `POST {base_url}/chat/completions`
   (the base URL includes the version path, as for OpenAI); `anthropic` sends
-  `POST {base_url}/v1/messages` (the base URL excludes `/v1`).
+  `POST {base_url}/v1/messages` (the base URL excludes `/v1`); `gemini` calls
+  Google Gemini's native `generateContent` / `streamGenerateContent` API;
+  `bedrock` calls Amazon Bedrock Runtime `Converse` / `ConverseStream`.
 - **Auth**: `bearer` sends `authorization: Bearer <key>`, `x-api-key` sends
-  `x-api-key: <key>`, and `none` sends no credential. The key comes only from
-  `NARADA_PROVIDER_<NAME>_API_KEY` (the name uppercased, for example
-  `NARADA_PROVIDER_GROQ_API_KEY`); with `auth = "none"` that variable must be
-  unset, or startup fails.
+  `x-api-key: <key>`, `x-goog-api-key` sends `x-goog-api-key: <key>`,
+  `aws-sigv4` signs requests with AWS SigV4, and `none` sends no credential.
+  API keys come only from `NARADA_PROVIDER_<NAME>_API_KEY` (the name
+  uppercased, for example `NARADA_PROVIDER_GROQ_API_KEY`); with `auth = "none"`
+  that variable must be unset, or startup fails. For `aws-sigv4`, set
+  `NARADA_PROVIDER_<NAME>_ACCESS_KEY_ID`,
+  `NARADA_PROVIDER_<NAME>_SECRET_ACCESS_KEY`, and optionally `_SESSION_TOKEN`
+  and `_REGION`.
 - **Base URL**: `https`, or `http` only for a loopback host (`localhost`,
-  `127.0.0.0/8`, `[::1]`).
+  `127.0.0.0/8`, `[::1]`). Override via `NARADA_PROVIDER_<NAME>_BASE_URL`.
 - **Headers**: at most 16. Names are valid HTTP header names other than
   hop-by-hop headers, `authorization`, `x-api-key`, `host`, `content-length`,
   and `x-narada-*`, each at most once (case-insensitively). Values are 1–256
@@ -549,22 +763,25 @@ export NARADA_PROVIDER_GROQ_API_KEY=...  # environment only
   replace a forwarded client header or a generated protocol header of the
   same name. They are treated as non-secret configuration but are never
   logged.
-- A custom provider is **enabled** when its key is set (or `auth = "none"`)
-  and gateway access is configured as for the built-in providers. Startup
-  fails when an alias names a disabled custom provider, naming the missing
-  setting. Requests reach custom providers only through model aliases;
-  direct (non-alias) requests still use the built-in providers.
+- A custom provider is **enabled** when its credentials are set (or
+  `auth = "none"`) and gateway access is configured as for the built-in
+  providers. Startup fails when an alias names a disabled custom provider,
+  naming the missing setting. Requests reach custom providers only through
+  model aliases; direct (non-alias) requests still use the built-in providers.
 
 Requests on the route of the provider's dialect pass through natively with
 the same fidelity as the built-in provider of that dialect (request and
 response header allowlists, upstream request IDs, original statuses and
-bodies), using the custom base URL, auth, and headers. On the other route,
-`/v1/chat/completions` requests are translated to an `anthropic` dialect
-provider as in [Translation](#translation); `/v1/messages` deployments of an
-`openai` dialect provider are not eligible. Capabilities are those of the
-dialect. Usage extraction, pricing (`provider` in `[[pricing]]` entries may
-name a custom provider), metering, limits, circuit breakers, metrics (the
-`provider` label), and tracing (`narada.provider`) use the custom name.
+bodies), using the custom base URL, auth, and headers. On cross-dialect routes,
+`/v1/chat/completions` requests are translated to `anthropic`, `gemini`, and
+`bedrock` dialect providers (see [Translation](#translation) and
+[docs/providers.md](docs/providers.md)), and `/v1/messages` requests are
+translated to `openai` dialect providers (see
+[Messages to Chat Completions](#messages-to-chat-completions)). Capabilities
+are those of the dialect. Usage extraction, pricing (`provider` in
+`[[pricing]]` entries may name a custom provider), metering, limits, circuit
+breakers, metrics (the `provider` label), and tracing (`narada.provider`) use
+the custom name.
 
 Custom providers are configuration only: they are never stored in the
 database. Model aliases and price entries, in TOML or in the database, that
@@ -624,10 +841,11 @@ this order:
 
 Eligible deployments for a routed request depend on the route:
 
-| Route | `openai` dialect deployment | `anthropic` dialect deployment |
-| --- | --- | --- |
-| `/v1/chat/completions` | native passthrough | translation |
-| `/v1/messages` | not eligible | native passthrough |
+| Route | `openai` dialect | `anthropic` dialect | `gemini` / `bedrock` dialect |
+| --- | --- | --- | --- |
+| `/v1/chat/completions` | native passthrough | translation | translation |
+| `/v1/messages` | translation | native passthrough | not eligible |
+| `/v1/embeddings`, `/v1/responses` | native passthrough | not eligible | not eligible |
 
 If an alias has no eligible deployment for the route, Narada responds `400`: on
 `/v1/chat/completions`, code `model_not_supported` with `param: "model"` in the
@@ -639,8 +857,10 @@ with the message `"Model is not supported on this route"`.
 A route buffers and parses the request body, bounded by
 `server.max_request_body_bytes`, only when it needs to inspect `model`: on
 `/v1/chat/completions` always (see [OpenAI stream usage](#openai-stream-usage))
-and on `/v1/messages` when any alias has an Anthropic deployment. Otherwise
-the `/v1/messages` route streams request bodies unbuffered.
+and on `/v1/messages` when any alias has an eligible deployment (`anthropic` or
+`openai` dialect), or when model allowlists, token/cost limits, or plugins
+require inspection. Otherwise the `/v1/messages` route streams request bodies
+unbuffered.
 
 For a routed native attempt, Narada replaces only the top-level `model` field
 with the deployment's `model` and re-serializes the JSON (field order and

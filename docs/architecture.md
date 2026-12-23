@@ -1,10 +1,10 @@
 # Narada architecture
 
-Narada is an AI gateway project intended to sit between applications and
-model providers. It will give clients a common operational entry point while
-preserving provider-native semantics wherever possible.
+Narada is an open-source AI gateway that sits between applications and model
+providers. It gives clients a common operational entry point while preserving
+provider-native semantics wherever possible.
 
-## Implemented architecture (Milestones 1–11)
+## Implemented architecture
 
 One Rust executable runs one Tokio process. Startup parses CLI arguments,
 loads and validates typed configuration, initializes tracing, builds each
@@ -26,11 +26,13 @@ writes JSON or human-readable events locally. Readiness is false before
 serving and during shutdown. The process stops accepting connections and
 drains active work, including in-flight streams, within a deadline.
 
-The workspace has a single member, `narada`. A `narada-core` crate is deferred
-until multiple crates have a concrete shared responsibility. Milestone 9 added an
-optional embedded SQLite database. Milestone 10 adds a second workspace member,
-the unpublished `narada-bench` crate (see below), plus metrics and opt-in
-trace export. The implemented modules preserve clear boundaries:
+The workspace has two members: `narada` (the gateway executable) and
+`narada-bench` (the unpublished benchmark harness described below). A
+`narada-core` crate is deferred until multiple crates have a concrete shared
+responsibility. Optional storage supports embedded SQLite (single node) or
+PostgreSQL (clustered), alongside metrics, opt-in trace export, webhooks,
+WebAssembly plugins, inbound TLS, and an opt-in response cache. The implemented
+modules preserve clear boundaries:
 
 - `config`: Typed settings for `server`, `logging`, `gateway`,
   `providers.openai`, `providers.anthropic`, `providers.custom.<name>`
@@ -261,13 +263,12 @@ trace export. The implemented modules preserve clear boundaries:
 
 Both planes are logical boundaries within the modular monolith. The data
 plane owns inference HTTP handling, authentication, authorization, policy
-enforcement, routing, provider calls, streaming, and usage metering. The
-control plane is partially implemented in Milestone 9: with storage enabled it
-owns the tenancy catalog, model aliases, pricing, key lifecycle, usage queries,
-the audit log, and the management API. Milestone 10 adds the dashboard and metrics
-to it. Milestone 11 lets several processes share it through PostgreSQL: each
-node keeps its own snapshot and catches up by version, notification, and
-polling.
+enforcement, routing, provider calls, streaming, and usage metering. With
+storage enabled, the control plane owns the tenancy catalog, model aliases,
+pricing, key lifecycle, usage queries, the audit log, the management API,
+metrics, and the embedded dashboard. With PostgreSQL storage, several processes
+share the control plane: each node keeps its own snapshot and catches up by
+version, notification, and polling.
 
 ### Live snapshot
 
@@ -299,7 +300,7 @@ flowchart LR
     Adapter --> Transport["Shared HTTP transport"]
     Transport --> Provider["Model provider"]
     Admin["Operator"] --> Control["Control plane"]
-    Control --> Storage["SQLite storage"]
+    Control --> Storage["SQLite / PostgreSQL storage"]
     Control -->|Configuration| Ingress
     Control -->|Deployments and aliases| Router
     Adapter -->|Usage events| Control
@@ -321,22 +322,21 @@ share the catalog and limits (see [deployment](deployment.md)).
 
 ### Provider protocols and transport
 
-Native passthrough will preserve provider-specific fields, errors, and
-stream events when the client's protocol matches the selected provider.
-For a protocol mismatch, Narada will validate capabilities and translate
-requests, responses, and events through an internal representation.
-Adapters will own protocol details such as endpoints, upstream
-authentication, framing, and usage extraction. Shared transport will own
-connection pooling, TLS, deadlines, and cancellation.
+Native passthrough preserves provider-specific fields, errors, and stream
+events when the client's protocol matches the selected provider. For a protocol
+mismatch, Narada validates capabilities and translates requests, responses, and
+events through an internal representation. Adapters own protocol details such
+as endpoints, upstream authentication, framing, and usage extraction. Shared
+transport owns connection pooling, TLS, deadlines, and cancellation.
 
 ### Streaming, routing, and resilience
 
-Streaming will forward bytes or translate events incrementally, with
-backpressure and bounded buffering. Client disconnects and shutdown
-should cancel upstream work. Routing will resolve aliases to deployments,
-then apply priority or weights. Retries and fallbacks will account for
-whether execution or downstream streaming has started. Circuit breakers
-will limit repeated attempts against failing deployments.
+Streaming forwards bytes or translates events incrementally, with backpressure
+and bounded buffering. Client disconnects and shutdown cancel upstream work.
+Routing resolves aliases to deployments, then applies rules and the configured
+strategy (`priority`, `least_latency`, `least_in_flight`, or `cost`). Retries
+and fallbacks account for whether response headers or downstream streaming have
+started. Circuit breakers limit repeated attempts against failing deployments.
 
 ### Identity, policy, and usage
 

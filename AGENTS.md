@@ -12,10 +12,10 @@ historical specifications.
 
 ## Project and scope
 
-Narada is an open-source Rust AI gateway project. Milestone 1 establishes the
-CLI, configuration, HTTP lifecycle, and engineering foundation. The workspace
-contains the executable crate in `crates/narada`. Reference config lives in
-`config/`, architecture and specifications in `docs/`, and automation in
+Narada is an open-source Rust AI gateway project. The workspace contains the
+executable crate in `crates/narada` and the unpublished benchmark harness in
+`crates/narada-bench`. Reference config lives in `config/`, architecture and
+specifications in `docs/`, deployment assets in `deploy/`, and automation in
 `.github/`.
 
 Keep the modular monolith and single-binary deployment. Keep HTTP handlers
