@@ -36,7 +36,7 @@ spec:
               app.kubernetes.io/name: narada
       containers:
         - name: narada
-          image: ghcr.io/narada-sh/narada:0.1.0
+          image: ghcr.io/sendilkumarn/narada:0.1.0
           imagePullPolicy: IfNotPresent
           args:
             - serve

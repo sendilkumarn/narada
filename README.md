@@ -2,14 +2,14 @@
 
 **One gateway. Every model.**
 
-[![CI](https://github.com/narada-sh/narada/actions/workflows/ci.yml/badge.svg)](https://github.com/narada-sh/narada/actions/workflows/ci.yml)
-[![Security audit](https://github.com/narada-sh/narada/actions/workflows/security.yml/badge.svg)](https://github.com/narada-sh/narada/actions/workflows/security.yml)
+[![CI](https://github.com/sendilkumarn/narada/actions/workflows/ci.yml/badge.svg)](https://github.com/sendilkumarn/narada/actions/workflows/ci.yml)
+[![Security audit](https://github.com/sendilkumarn/narada/actions/workflows/security.yml/badge.svg)](https://github.com/sendilkumarn/narada/actions/workflows/security.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](rust-toolchain.toml)
 
 > [!NOTE]
-> **Status: pre-release.** Every [roadmap](ROADMAP.md) milestone is
-> implemented, and no version has been released yet. Read the
+> **Status: pre-1.0 (`v0.1.0`).** Every [roadmap](ROADMAP.md) milestone is
+> implemented. Read the
 > [deployment limitations](SECURITY.md#current-limitations) before serving
 > production traffic.
 

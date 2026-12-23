@@ -4,9 +4,9 @@ description: Open-source Rust AI gateway for unified model routing, protocol tra
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://github.com/narada-sh/narada
+home: https://github.com/sendilkumarn/narada
 sources:
-  - https://github.com/narada-sh/narada
+  - https://github.com/sendilkumarn/narada
 keywords:
   - ai-gateway
   - llm

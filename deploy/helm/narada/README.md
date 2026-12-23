@@ -32,7 +32,7 @@ helm upgrade --install narada ./deploy/helm/narada \
 | Key | Default | Description |
 | --- | --- | --- |
 | `replicaCount` | `2` | Initial replicas (used when `autoscaling.enabled = false`) |
-| `image.repository` | `ghcr.io/narada-sh/narada` | Container image repository |
+| `image.repository` | `ghcr.io/sendilkumarn/narada` | Container image repository |
 | `existingSecret` | `narada-secrets` | Kubernetes Secret mounted via `envFrom` |
 | `autoscaling.enabled` | `true` | Enable HorizontalPodAutoscaler (`2..10` replicas) |
 | `podDisruptionBudget.enabled` | `true` | Enable PodDisruptionBudget (`minAvailable: 1`) |

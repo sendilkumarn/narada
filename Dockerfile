@@ -10,8 +10,8 @@ FROM debian:bookworm-slim
 
 LABEL org.opencontainers.image.title="Narada" \
       org.opencontainers.image.description="Open-source Rust AI gateway for unified model routing, protocol translation, and governance" \
-      org.opencontainers.image.source="https://github.com/narada-sh/narada" \
-      org.opencontainers.image.url="https://github.com/narada-sh/narada" \
+      org.opencontainers.image.source="https://github.com/sendilkumarn/narada" \
+      org.opencontainers.image.url="https://github.com/sendilkumarn/narada" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update \

@@ -3,7 +3,7 @@
 ## Reporting vulnerabilities
 
 Report vulnerabilities privately through GitHub's
-[private vulnerability reporting form](https://github.com/narada-sh/narada/security/advisories/new),
+[private vulnerability reporting form](https://github.com/sendilkumarn/narada/security/advisories/new),
 also available from the repository's **Security** tab under **Report a
 vulnerability**. Keep exploitable details out of public issues, pull
 requests, and discussions.
@@ -44,7 +44,7 @@ reviewers.
 
 ## Current limitations
 
-Narada is pre-release software. It binds to loopback by default and serves
+Narada is pre-1.0 software. It binds to loopback by default and serves
 plain HTTP unless TLS is configured (`[server.tls]`, `[admin.tls]`). Before
 exposing it to a network, enable TLS or put a TLS-terminating proxy in front.
 
