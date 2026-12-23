@@ -57,6 +57,15 @@ fn free_port() -> u16 {
         .port()
 }
 
+fn free_port_pair() -> (u16, u16) {
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        first.local_addr().unwrap().port(),
+        second.local_addr().unwrap().port(),
+    )
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     digest::digest(&digest::SHA256, bytes)
         .as_ref()
@@ -89,8 +98,12 @@ struct Server {
 }
 
 impl Server {
-    fn start(settings: &[(&str, &str)], config: Option<&Path>) -> Self {
-        let port = free_port();
+    fn spawn(
+        port: u16,
+        admin_port: Option<u16>,
+        settings: &[(&str, &str)],
+        config: Option<&Path>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_narada"));
         command.arg("serve");
         if let Some(path) = config {
@@ -104,6 +117,9 @@ impl Server {
             .env("NARADA_LOGGING_FORMAT", "json")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        if let Some(admin_port) = admin_port {
+            command.env("NARADA_ADMIN_PORT", admin_port.to_string());
+        }
         for (name, value) in settings {
             command.env(name, value);
         }
@@ -117,20 +133,70 @@ impl Server {
                 }
             }
         });
-        let mut server = Self {
+        Self {
             child,
             address: SocketAddr::from(([127, 0, 0, 1], port)),
             lines: rx,
             reader: Some(reader),
             seen: Vec::new(),
-        };
-        let bound = server.wait_for_line(|line| line.contains("HTTP listener bound"));
-        assert!(
-            bound.is_some(),
-            "narada exited before binding:\n{}",
-            server.seen.join("\n")
-        );
-        server
+        }
+    }
+
+    fn drain_on_exit(&mut self) -> (ExitStatus, String) {
+        let status = self.child.wait().unwrap();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        while let Ok(line) = self.lines.try_recv() {
+            self.seen.push(line);
+        }
+        (status, self.seen.join("\n"))
+    }
+
+    fn start(settings: &[(&str, &str)], config: Option<&Path>) -> Self {
+        // Another concurrent test or process can take a probed port before Narada binds it.
+        for _ in 0..5 {
+            let port = free_port();
+            let mut server = Self::spawn(port, None, settings, config);
+            if server
+                .wait_for_line(|line| line.contains("HTTP listener bound"))
+                .is_some()
+            {
+                return server;
+            }
+            let (status, log) = server.drain_on_exit();
+            assert!(
+                log.contains("cannot bind HTTP listener"),
+                "narada exited with {status} before binding:\n{log}"
+            );
+        }
+        panic!("no free port was found for narada");
+    }
+
+    fn start_with_admin(settings: &[(&str, &str)], config: Option<&Path>) -> (Self, SocketAddr) {
+        // Hold both probes simultaneously so server and admin ports never collide,
+        // and retry if a concurrent test or process claims either port before bind.
+        for _ in 0..5 {
+            let (port, admin_port) = free_port_pair();
+            let mut server = Self::spawn(port, Some(admin_port), settings, config);
+            let http_bound = server
+                .wait_for_line(|line| line.contains("HTTP listener bound"))
+                .is_some();
+            let admin_bound = http_bound
+                && server
+                    .wait_for_line(|line| line.contains("Admin listener bound"))
+                    .is_some();
+            if admin_bound {
+                return (server, SocketAddr::from(([127, 0, 0, 1], admin_port)));
+            }
+            let (status, log) = server.drain_on_exit();
+            assert!(
+                log.contains("cannot bind HTTP listener")
+                    || log.contains("cannot bind admin listener"),
+                "narada exited with {status} before binding listeners:\n{log}"
+            );
+        }
+        panic!("no free port pair was found for narada");
     }
 
     fn wait_for_line(&mut self, matches: impl Fn(&str) -> bool) -> Option<String> {
@@ -390,10 +456,8 @@ fn sqlite_restart_preserves_catalog_usage_and_budget_limits() {
     let dir = TempDir::new("restart");
     let db = dir.0.join("narada.db");
     let upstream1 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port1 = free_port();
-    let admin1 = SocketAddr::from(([127, 0, 0, 1], admin_port1));
 
-    let mut server1 = Server::start(
+    let (server1, admin1) = Server::start_with_admin(
         &[
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
             (
@@ -405,13 +469,9 @@ fn sqlite_restart_preserves_catalog_usage_and_budget_limits() {
                 "NARADA_ADMIN_KEYS",
                 &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
             ),
-            ("NARADA_ADMIN_PORT", &admin_port1.to_string()),
         ],
         None,
     );
-    server1
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // Seed org, team, key with a tight total budget ($0.001), pricing, and alias.
     assert_eq!(
@@ -495,9 +555,7 @@ fn sqlite_restart_preserves_catalog_usage_and_budget_limits() {
 
     // Restart a brand new process against the exact same SQLite database.
     let upstream2 = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port2 = free_port();
-    let admin2 = SocketAddr::from(([127, 0, 0, 1], admin_port2));
-    let mut server2 = Server::start(
+    let (server2, admin2) = Server::start_with_admin(
         &[
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
             (
@@ -509,13 +567,9 @@ fn sqlite_restart_preserves_catalog_usage_and_budget_limits() {
                 "NARADA_ADMIN_KEYS",
                 &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
             ),
-            ("NARADA_ADMIN_PORT", &admin_port2.to_string()),
         ],
         None,
     );
-    server2
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound after restart");
 
     // Persisted usage is still queryable after restart.
     let usage2 = admin_request(admin2, "GET", "/admin/v1/usage?group_by=key", None);
@@ -537,10 +591,8 @@ fn dashboard_key_rotation_and_revocation_workflow() {
     let dir = TempDir::new("rotation");
     let db = dir.0.join("narada.db");
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
             (
@@ -552,13 +604,9 @@ fn dashboard_key_rotation_and_revocation_workflow() {
                 "NARADA_ADMIN_KEYS",
                 &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
             ),
-            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
         ],
         None,
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // Dashboard assets are served unauthenticated with strict security headers.
     let redirect = send_http(
@@ -762,8 +810,6 @@ fn signed_webhooks_deliver_usage_and_audit_batches_and_flush_on_sigterm() {
         deliveries
     });
 
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
     let config = dir.write(
         "narada.toml",
         format!(
@@ -773,7 +819,6 @@ sqlite_path = "{db}"
 
 [admin]
 host = "127.0.0.1"
-port = {admin_port}
 
 [[admin.keys]]
 id = "ops"
@@ -793,7 +838,7 @@ timeout_seconds = 5
         ),
     );
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
             (
@@ -804,9 +849,6 @@ timeout_seconds = 5
         ],
         Some(&config),
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // Emit audit events via Admin API and a usage event via inference.
     assert_eq!(
@@ -1030,8 +1072,6 @@ fn custom_anthropic_provider_serves_messages_and_chat_after_admin_alias_swap() {
     let dir = TempDir::new("custom-anthropic");
     let db = dir.0.join("narada.db");
     let relay = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
 
     let config = dir.write(
         "narada.toml",
@@ -1042,7 +1082,6 @@ sqlite_path = "{db}"
 
 [admin]
 host = "127.0.0.1"
-port = {admin_port}
 
 [[admin.keys]]
 id = "ops"
@@ -1060,13 +1099,10 @@ headers = {{ "x-team" = "gateway" }}
         ),
     );
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[("NARADA_PROVIDER_RELAY_API_KEY", CUSTOM_KEY)],
         Some(&config),
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // Create org, team, key (still NO aliases in the catalog).
     assert_eq!(
@@ -1195,8 +1231,6 @@ headers = {{ "x-team" = "gateway" }}
 fn wasm_plugin_workflow_denies_rewrites_and_records_metrics() {
     let dir = TempDir::new("wasm-plugin");
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
     let gateway_key = "placeholder-gateway-key-plugin";
 
     let deny =
@@ -1264,7 +1298,6 @@ fn wasm_plugin_workflow_denies_rewrites_and_records_metrics() {
             r#"
 [admin]
 host = "127.0.0.1"
-port = {admin_port}
 
 [[admin.keys]]
 id = "ops"
@@ -1283,7 +1316,7 @@ timeout_millis = 500
         ),
     );
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[
             ("NARADA_GATEWAY_API_KEYS", gateway_key),
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
@@ -1294,9 +1327,6 @@ timeout_millis = 500
         ],
         Some(&config),
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // 1. Denied request (contains '!' marker) never reaches upstream.
     let blocked_body = json!({
@@ -1409,10 +1439,8 @@ fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
     let dir = TempDir::new("models-discovery");
     let db = dir.0.join("narada.db");
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
             (
@@ -1424,13 +1452,9 @@ fn models_discovery_reflects_live_aliases_and_tenant_allowlists() {
                 "NARADA_ADMIN_KEYS",
                 &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
             ),
-            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
         ],
         None,
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     assert_eq!(
         admin_request(
@@ -1971,8 +1995,6 @@ fn deterministic_cache_and_usage_tag_attribution_workflow() {
     let dir = TempDir::new("cache-and-tags");
     let usage_log = dir.0.join("usage.jsonl");
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    let admin_port = free_port();
-    let admin = SocketAddr::from(([127, 0, 0, 1], admin_port));
     let gateway_key = "placeholder-cache-gateway-key";
 
     let config_path = dir.write(
@@ -1992,7 +2014,7 @@ ttl_seconds = 60
         ),
     );
 
-    let mut server = Server::start(
+    let (server, admin) = Server::start_with_admin(
         &[
             ("NARADA_GATEWAY_API_KEYS", gateway_key),
             ("NARADA_OPENAI_API_KEY", OPENAI_KEY),
@@ -2004,13 +2026,9 @@ ttl_seconds = 60
                 "NARADA_ADMIN_KEYS",
                 &format!("ops:{}", sha256_hex(ADMIN_KEY.as_bytes())),
             ),
-            ("NARADA_ADMIN_PORT", &admin_port.to_string()),
         ],
         Some(&config_path),
     );
-    server
-        .wait_for_line(|line| line.contains("Admin listener bound"))
-        .expect("admin listener bound");
 
     // Only ONE upstream call should happen across two identical temperature=0 requests.
     let mock = answer_once(
